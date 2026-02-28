@@ -1,2 +1,627 @@
-# secretaryproject
+# Secretary Project
 
+A powerful, local-first AI executive assistant that lives on your desktop. The Secretary Project combines a modern Electron GUI, voice interaction, and intelligent desktop automation to help manage your digital life.
+
+## 🚀 Quick Start for New Users
+
+### Option 1: Clone and Run (Recommended)
+
+1. **Clone the repository**
+   ```bash
+   git clone <your-repo-url>
+   cd secretaryproject
+   ```
+
+2. **Start infrastructure services**
+   ```bash
+   docker compose up -d
+   ```
+
+3. **Configure Ollama endpoint**
+   ```bash
+   cp .env.example .env
+
+   # If you use the Ollama service from docker compose (host port 11435)
+   # edit .env and set:
+   # OLLAMA_BASE_URL=http://localhost:11435
+   ```
+   If you run Ollama directly on your machine, use `http://localhost:11434` instead.
+
+4. **Setup Python environment**
+   ```bash
+   python -m venv .venv
+   source .venv/bin/activate
+   pip install -r requirements.txt
+   ```
+
+5. **Setup and run the GUI**
+   ```bash
+   cd desktop
+   npm install
+   npm run dev
+   ```
+
+### Option 2: Docker-First Approach
+
+If you prefer containerized infrastructure:
+
+1. **Clone and start full stack**
+   ```bash
+   git clone <your-repo-url>
+   cd secretaryproject
+   docker compose up -d
+   ```
+
+2. **Access the app**
+   - Ollama (compose): `http://localhost:11435`
+   - Qdrant: `http://localhost:6333`
+   - PostgreSQL: `localhost:5432`
+   - Electron GUI: Run `cd desktop && npm run dev` for the desktop interface
+   - Note: the current `docker-compose.yaml` does not expose a standalone Python HTTP API on `:8000`.
+
+## 📋 Prerequisites
+
+### System Requirements
+- **Python**: 3.10 or higher
+- **Node.js**: 18+ (for the GUI)
+- **Docker**: For running database services
+- **Ollama**: Either local (`http://localhost:11434`) or via Docker Compose (`http://localhost:11435`)
+- **OS**: macOS (primary support), Linux/Windows (partial support)
+
+### macOS Permissions (Required for automation/perception)
+- **Accessibility permissions**: For terminal/Python process to control mouse/keyboard
+- **Microphone permissions**: For voice features
+- **Screen recording permissions**: For computer vision features
+
+### Linux Permissions
+- **X11 display access**: For desktop automation
+- **PulseAudio**: For voice features
+- **Wayland support**: Partial (XWayland required)
+
+### Windows Permissions
+- **Administrator rights**: For some automation features
+- **Windows Defender exclusions**: May be needed for automation
+
+## 🔧 Configuration Reference
+
+### Environment Variables
+
+#### Core Settings
+```bash
+# LLM Configuration
+ASSISTANT_LLM_PROVIDER=ollama          # ollama, gemini
+OLLAMA_BASE_URL=http://localhost:11434  # local Ollama; use http://localhost:11435 for compose Ollama
+ASSISTANT_LLM_CLOUD=gemini              # Cloud fallback provider
+
+# Database Configuration  
+POSTGRES_HOST=localhost
+POSTGRES_PORT=5432
+POSTGRES_USER=ai_user
+POSTGRES_PASSWORD=ai_password
+POSTGRES_DB=ai_db
+
+# Vector Store Configuration
+QDRANT_HOST=localhost
+QDRANT_PORT=6333
+```
+
+#### Voice Settings
+```bash
+# Picovoice Configuration
+PORCUPINE_KEY=your_access_key_here
+VOICE_WAKE_SENSITIVITY=0.35           # 0.1 to 1.0
+
+# TTS Configuration
+SECRETARY_TTS_BACKEND=auto              # auto, coqui, system, none
+SECRETARY_TTS_COQUI_MODEL=tts_models/en/vctk/vits
+SECRETARY_TTS_COQUI_CLI=              # Path to coqui TTS CLI
+SECRETARY_TTS_COQUI_SPEAKER=          # Speaker ID for multi-speaker models
+SECRETARY_TTS_COQUI_LANGUAGE=         # Optional language override
+```
+
+#### Automation & Vision Settings
+```bash
+# Desktop Automation
+SECRETARY_VISION_ENABLED=false          # Enable AI vision (default: false for reliability)
+SECRETARY_VISION_MAX_DIM=1024           # Max image dimension for vision
+SECRETARY_VISION_JPEG_QUALITY=65        # JPEG compression quality
+SECRETARY_VISION_MIN_CONF=0.25          # Minimum confidence threshold
+
+# YOLO Configuration
+SECRETARY_YOLO_ENABLED=true             # Enable YOLO object detection
+SECRETARY_YOLO_MODEL=yolov8n.pt         # YOLO model file
+SECRETARY_YOLO_DEVICE=                  # Device: cuda, cpu, or empty for auto
+SECRETARY_YOLO_CONF=0.25                # Confidence threshold
+SECRETARY_YOLO_MAX_BOXES=20             # Maximum detection boxes
+
+# Color Detection
+SECRETARY_CORNER_COLOR_MIN_SCORE=55     # Minimum color match score
+```
+
+#### Memory & Context Settings
+```bash
+# Memory Configuration
+ASSISTANT_MEMORY_USER=default
+ASSISTANT_MEMORY_SUMMARY_INTERVAL=8
+ASSISTANT_MEMORY_SUMMARY_MAX_CHARS=900
+ASSISTANT_SEMANTIC_MEMORY_ENABLED=true
+
+# Context Window
+ASSISTANT_CONTEXT_WINDOW=32             # Chat history window
+ASSISTANT_MEMORY_SNIPPET_LIMIT=6        # Memory snippets to include
+ASSISTANT_FILE_CONTEXT_MAX_FILES=4       # Maximum files in context
+ASSISTANT_FILE_CONTEXT_MAX_CHARS=6000    # Maximum characters in context
+```
+
+#### TTS Settings
+```bash
+# Text-to-Speech (environment variables)
+SECRETARY_TTS_BACKEND=auto              # auto, coqui, system, none
+SECRETARY_TTS_COQUI_MODEL=tts_models/en/vctk/vits
+SECRETARY_TTS_COQUI_CLI=
+SECRETARY_TTS_COQUI_SPEAKER=
+SECRETARY_TTS_COQUI_LANGUAGE=
+```
+
+### .env File Example
+Create a `.env` file from the tracked template:
+
+```bash
+cp .env.example .env
+```
+
+Then adjust values for your environment (especially Ollama endpoint and voice key):
+
+```bash
+# Core Configuration
+ASSISTANT_LLM_PROVIDER=ollama
+OLLAMA_BASE_URL=http://localhost:11435
+
+# Database
+POSTGRES_HOST=localhost
+POSTGRES_PORT=5432
+POSTGRES_USER=ai_user
+POSTGRES_PASSWORD=ai_password
+POSTGRES_DB=ai_db
+
+# Vector Store
+QDRANT_HOST=localhost
+QDRANT_PORT=6333
+
+# Voice (Required for wake word)
+PORCUPINE_KEY=your_access_key_here
+
+# Automation (Reliability-focused)
+SECRETARY_VISION_ENABLED=false
+SECRETARY_YOLO_ENABLED=true
+
+# Memory
+ASSISTANT_MEMORY_USER=default
+```
+
+## 📁 Project Structure
+
+```
+secretaryproject/
+├── app/                          # Python backend
+│   ├── automation/               # Desktop automation modules
+│   │   ├── desktop.py           # Desktop control (mouse, keyboard, vision)
+│   │   ├── browser.py           # Browser automation
+│   │   ├── dispatcher.py        # Action dispatcher
+│   │   └── telemetry.py         # Usage tracking
+│   ├── gui/                     # GUI backend
+│   │   ├── secretary_service.py # Main service layer
+│   │   ├── secretary_bridge.py  # Electron bridge
+│   │   └── routing/            # Intent routing
+│   │       ├── classifier.py    # LLM intent classification
+│   │       ├── decision_engine.py # Route decisions
+│   │       └── capability_engine.py # Capability scoring
+│   ├── perception/              # Audio and visual perception
+│   │   ├── audio.py             # Audio processing (DragonEar)
+│   │   ├── screen.py            # Screen capture and analysis
+│   │   └── manager.py           # Perception coordination
+│   ├── persona/                 # Personality engine
+│   │   ├── engine.py            # Persona management
+│   │   ├── models.py            # Personality models
+│   │   └── behavior_loop.py     # Behavior generation
+│   ├── episodic/                # Memory system
+│   │   ├── manager.py           # Episode management
+│   ├── privacy/                 # Privacy and security
+│   │   ├── identity_store.py    # Identity management
+│   │   ├── sensitivity.py       # Data sensitivity analysis
+│   │   └── placeholder.py       # Data placeholder system
+│   ├── core/                    # Core utilities
+│   │   └── event_bus.py         # Event system
+│   ├── llm_client.py            # LLM client abstraction
+│   ├── memory_manager.py        # Memory management
+│   └── vector_store.py          # Vector store interface
+├── desktop/                     # Electron + React GUI
+│   ├── electron/               # Electron main process
+│   │   ├── main.cjs            # Main process entry
+│   │   └── preload.cjs         # Preload script
+│   ├── src/                    # React frontend
+│   │   ├── components/         # UI components
+│   │   ├── hooks/              # React hooks
+│   │   ├── utils/              # Utility functions
+│   │   └── App.jsx             # Main React app
+│   ├── package.json            # Node.js dependencies
+│   └── vite.config.js          # Vite configuration
+├── db/                          # Database schemas
+│   └── init.sql                # PostgreSQL initialization
+├── docs/                        # Documentation
+│   ├── ELECTRON_GUI_README.md  # Electron GUI migration guide
+│   ├── GUI_README.md           # Legacy Tkinter GUI docs
+│   └── generate_report.py      # Report generation
+├── tests/                       # Test files
+│   └── stress_test.py          # Performance testing
+├── docker-compose.yaml         # Infrastructure services
+├── requirements.txt            # Python dependencies
+├── .gitignore                  # Git ignore rules
+└── LICENSE                     # MIT License
+```
+
+## 🎯 Features Deep Dive
+
+### 🖥️ Modern GUI (Electron + React)
+
+The Secretary Project features a sophisticated desktop interface built with Electron and React:
+
+**Architecture:**
+- **Main Process**: Manages application lifecycle, window management, and Python bridge
+- **Renderer Process**: React-based UI with real-time updates
+- **Bridge Communication**: Secure IPC between Python backend and Electron frontend
+
+**Key Components:**
+- **Overview Domain**: System health monitoring, event bus control, activity timeline
+- **Assistant Domain**: Direct LLM interaction with streaming responses
+- **Voice Domain**: DragonEar integration with wake word detection
+- **Automation Domain**: Action cards for desktop and browser automation
+- **Event Bus Domain**: Real-time event monitoring and publishing
+- **Persona Domain**: Psychographic trait configuration with live preview
+- **Logs Domain**: PostgreSQL log viewer with metadata inspection
+
+**Development Commands:**
+```bash
+cd desktop
+npm run dev        # Development mode
+npm run build      # Production build
+npm run dist       # Package for distribution
+```
+
+### 🧠 Intelligence & Memory System
+
+**Local LLM Integration:**
+- **Primary**: Ollama with models like Llama 3, Mistral, CodeLlama
+- **Fallback**: Google Gemini for cloud processing
+- **Context Management**: Configurable window sizes and memory integration
+
+**Episodic Memory:**
+- **Vector Storage**: Qdrant for semantic search
+- **Memory Types**: Chat conversations, facts, summaries
+- **Privacy Controls**: Unrestricted mode for sensitive data
+- **Semantic Search**: Context-aware memory retrieval
+
+**Persona Engine:**
+- **Big Five Model**: Openness, Conscientiousness, Extraversion, Agreeableness, Neuroticism
+- **Behavioral Modifiers**: Verbosity, tone, risk tolerance
+- **Dynamic Generation**: Real-time system instruction creation
+- **Trait Persistence**: Save/load persona profiles
+
+### 🗣️ Voice Interaction (DragonEar)
+
+**Wake Word Detection:**
+- **Engine**: Picovoice Porcupine for reliable detection
+- **Models**: Pre-trained or custom wake words
+- **Sensitivity**: Configurable detection threshold
+
+**Speech-to-Text:**
+- **Engine**: OpenAI Whisper (local deployment)
+- **Models**: tiny, base, small, medium, large, large-v2, large-v3
+- **Languages**: Multi-language support
+- **Real-time**: Streaming transcription
+
+**Text-to-Speech:**
+- **Coqui TTS**: High-quality neural voices
+- **System Voices**: Platform-native synthesis
+- **Streaming**: Chunk-based audio generation
+- **Voice Selection**: Multiple speaker options
+
+**Integration Features:**
+- **Auto-send**: Automatic transcript submission
+- **Spoken Replies**: Audio response generation
+- **Device Selection**: Multiple input/output devices
+- **Background Processing**: Non-blocking audio handling
+
+### ⚡ Desktop Automation
+
+**Natural Language Control:**
+- **Command Parsing**: Regex and LLM-based intent recognition
+- **Action Routing**: Intelligent tool selection
+- **Parameter Extraction**: Dynamic argument parsing
+- **Error Handling**: Graceful failure modes
+
+**Computer Vision:**
+- **YOLOv8 Integration**: Object detection for UI elements
+- **Ollama Vision**: Multimodal understanding (LLaVA models)
+- **Heuristic Targeting**: Precise control for known OS elements
+- **Color Detection**: RGB and named color matching
+
+**Safety Features:**
+- **Human-in-the-loop**: Approval prompts for sensitive actions
+- **Action Logging**: Complete audit trail
+- **Permission System**: Granular capability controls
+- **Sandbox Mode**: Testing without execution
+
+**Supported Actions:**
+- **Mouse Control**: Move, click, drag, scroll
+- **Keyboard Input**: Text typing, hotkeys, shortcuts
+- **Application Launch**: App opening and management
+- **Browser Automation**: Navigation, form filling, scraping
+- **Screen Capture**: Screenshot and analysis
+- **Color Detection**: Pixel-based targeting
+
+## 🛠️ Development Guide
+
+### Setting Up Development Environment
+
+1. **Clone and Setup**
+   ```bash
+   git clone <your-repo-url>
+   cd secretaryproject
+   ```
+
+2. **Start Infrastructure**
+   ```bash
+   docker compose up -d
+   ```
+
+3. **Configure Ollama endpoint**
+   ```bash
+   cp .env.example .env
+
+   # If you use the Ollama service from docker compose (host port 11435)
+   # edit .env and set:
+   # OLLAMA_BASE_URL=http://localhost:11435
+   ```
+   If you run Ollama directly on your machine, use `http://localhost:11434` instead.
+
+4. **Python Environment**
+   ```bash
+   python -m venv .venv
+   source .venv/bin/activate
+   pip install -r requirements.txt
+   ```
+
+5. **GUI Development**
+   ```bash
+   cd desktop
+   npm install
+   npm run dev
+   ```
+
+### Code Structure
+
+**Backend Architecture:**
+- **Service Layer**: `app/gui/secretary_service.py` - Main orchestration
+- **Routing Layer**: `app/gui/routing/` - Intent classification and routing
+- **Automation Layer**: `app/automation/` - Desktop and browser control
+- **Perception Layer**: `app/perception/` - Audio and visual processing
+- **Memory Layer**: `app/episodic/` and `app/memory_manager.py`
+
+**Frontend Architecture:**
+- **React Components**: `desktop/src/components/`
+- **State Management**: React hooks and context
+- **Bridge Communication**: `desktop/electron/preload.cjs`
+- **Styling**: CSS modules and inline styles
+
+### Testing
+
+**Unit Tests:**
+```bash
+python -m pytest tests/
+```
+
+**Integration Tests:**
+```bash
+python tests/stress_test.py
+```
+
+**GUI Tests:**
+```bash
+cd desktop
+npm run build
+```
+
+### Debugging
+
+**Backend Debugging:**
+```bash
+# Enable debug logging
+export SECRETARY_DEBUG=true
+python -m app.gui.secretary_bridge
+```
+
+**Frontend Debugging:**
+```bash
+# Electron dev tools
+npm run dev  # Opens with dev tools
+```
+
+**Database Debugging:**
+```bash
+# Connect to PostgreSQL
+psql -h localhost -U ai_user -d ai_db
+```
+
+## 🔒 Security & Privacy
+
+### Data Handling
+- **Local Processing**: All LLM inference happens locally via Ollama
+- **Encrypted Storage**: Sensitive data encrypted at rest
+- **Memory Privacy**: Configurable data retention policies
+- **Audit Logging**: Complete action audit trail
+
+### Permission Model
+- **Explicit Approval**: All automation actions require user approval
+- **Capability Scoping**: Granular permission controls
+- **Sandbox Mode**: Testing without execution
+- **Audit Trail**: Complete action logging
+
+### Privacy Features
+- **Identity Protection**: Placeholder system for sensitive data
+- **Data Anonymization**: Automatic PII detection and masking
+- **Local-First**: No cloud dependencies for core functionality
+- **Opt-in Analytics**: Optional usage analytics
+
+## ⚡ Performance Optimization
+
+### Memory Management
+- **Vector Store Optimization**: Efficient similarity search
+- **Context Windowing**: Intelligent context management
+- **Memory Summarization**: Automatic memory compression
+- **Cache Management**: Intelligent caching strategies
+
+### Processing Optimization
+- **Async Processing**: Non-blocking operations
+- **Batch Processing**: Efficient bulk operations
+- **Resource Management**: CPU/GPU resource allocation
+- **Connection Pooling**: Database connection optimization
+
+### GUI Performance
+- **React Optimization**: Virtual DOM and memoization
+- **Electron Optimization**: Main/renderer process separation
+- **Bridge Optimization**: Efficient IPC communication
+- **Resource Loading**: Lazy loading and code splitting
+
+## 📊 Monitoring & Analytics
+
+### System Metrics
+- **Health Monitoring**: LLM, database, and vector store health
+- **Performance Metrics**: Response times and throughput
+- **Resource Usage**: CPU, memory, and disk utilization
+- **Error Tracking**: Error rates and types
+
+### Usage Analytics
+- **Action Tracking**: Automation action frequency
+- **Voice Usage**: Wake word and command statistics
+- **Memory Usage**: Memory retrieval effectiveness
+- **User Interaction**: GUI interaction patterns
+
+### Logging
+- **Structured Logging**: JSON-formatted logs
+- **Log Levels**: DEBUG, INFO, WARNING, ERROR
+- **Log Rotation**: Automatic log rotation
+- **Log Aggregation**: Centralized log collection
+
+## 🚨 Troubleshooting
+
+### Common Issues
+
+**LLM Connection Issues:**
+```bash
+# Check local Ollama status
+curl http://localhost:11434/api/tags
+
+# Check docker compose Ollama status
+curl http://localhost:11435/api/tags
+
+# Restart Ollama
+docker compose restart ollama
+```
+
+**Database Connection Issues:**
+```bash
+# Check PostgreSQL status
+docker compose logs postgres
+
+# Reset database
+docker compose down
+docker volume rm secretaryproject_postgres_data
+docker compose up -d
+```
+
+**Voice Recognition Issues:**
+```bash
+# Check audio devices
+python -c "import pyaudio; p = pyaudio.PyAudio(); print([p.get_device_info_by_index(i) for i in range(p.get_device_count())])"
+
+# Test wake word
+python -m app.perception.audio
+```
+
+**Automation Permission Issues:**
+```bash
+# macOS: Grant accessibility permissions
+# System Preferences > Security & Privacy > Privacy > Accessibility
+
+# Linux: Add user to input group
+sudo usermod -a -G input $USER
+```
+
+### Performance Issues
+
+**High Memory Usage:**
+- Reduce `ASSISTANT_MEMORY_SNIPPET_LIMIT`
+- Lower `ASSISTANT_CONTEXT_WINDOW`
+- Disable semantic memory if not needed
+
+**Slow Response Times:**
+- Use smaller LLM models
+- Reduce `ASSISTANT_FILE_CONTEXT_MAX_CHARS`
+- Optimize YOLO model selection
+
+**GUI Performance:**
+- Reduce event monitor refresh rate
+- Disable auto-scroll for event logs
+- Limit log retrieval count
+
+### Getting Help
+
+**Documentation:**
+- Check this README for configuration details
+- Review code comments and docstrings
+- Examine example configurations
+
+**Community:**
+- GitHub Issues: Report bugs and request features
+- Discussions: Ask questions and share experiences
+- Wiki: Community-contributed documentation
+
+**Debugging Tools:**
+- Enable debug logging
+- Use browser developer tools
+- Check system logs and metrics
+
+## 📚 Additional Resources
+
+### External Dependencies
+- **Ollama**: https://ollama.ai - Local LLM inference
+- **Qdrant**: https://qdrant.tech - Vector database
+- **PostgreSQL**: https://postgresql.org - Relational database
+- **Electron**: https://electronjs.org - Desktop app framework
+- **React**: https://reactjs.org - UI framework
+
+### Model Recommendations
+- **General Purpose**: `llama3:8b-instruct-q4_0`
+- **Code Tasks**: `codellama:7b-instruct-q4_0`
+- **Fast Inference**: `mistral:7b-instruct-q4_0`
+- **Vision Tasks**: `llava:7b-v1.6-mistral-q4_0`
+
+### Hardware Requirements
+- **Minimum**: 8GB RAM, 4 CPU cores, 10GB storage
+- **Recommended**: 16GB RAM, 8 CPU cores, 50GB storage, GPU for vision
+- **Optimal**: 32GB RAM, 16 CPU cores, 100GB storage, dedicated GPU
+
+### Scaling Considerations
+- **Single User**: Default configuration works well
+- **Multi-User**: Consider separate databases and models
+- **Enterprise**: Implement user management and resource quotas
+- **Cloud Deployment**: Container orchestration with Kubernetes
+
+---
+
+**License**: MIT License - See [LICENSE](LICENSE) file for details
+
+**Contributing**: We welcome contributions. Open an issue or submit a pull request.
+
+**Changelog**: No dedicated `CHANGELOG.md` is tracked yet; use Git history/releases for recent changes.
