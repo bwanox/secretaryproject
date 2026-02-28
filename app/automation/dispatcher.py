@@ -1,0 +1,273 @@
+from typing import Any, Dict, Optional
+import os
+import pathlib
+
+try:
+    from app.automation.browser import BrowserManager
+    BROWSER_IMPORT_ERROR: Optional[Exception] = None
+except Exception as exc:  # pragma: no cover - runtime environment dependent
+    BrowserManager = None
+    BROWSER_IMPORT_ERROR = exc
+
+from app.automation.desktop import DesktopController
+from app.automation.governor import SafetyGovernor
+from app.automation.registry import evaluate, get_threshold
+from app.automation.telemetry import record
+import time
+try:
+    from app.database import log_event
+    DB_IMPORT_ERROR: Optional[Exception] = None
+except Exception as exc:  # pragma: no cover - runtime environment dependent
+    log_event = None
+    DB_IMPORT_ERROR = exc
+
+class ActionDispatcher:
+    def __init__(self):
+        self.browser = None
+        self.desktop = DesktopController()
+        self.governor = SafetyGovernor()
+
+    def dispatch(self, command: Dict[str, Any]) -> str:
+        tool = command.get("tool")
+        action = command.get("action")
+        params = command.get("params")
+        if params is None:
+            params = command.get("arguments", {})
+
+        if tool == "open_app" and not action:
+            action = "open_application"
+
+        # sanitize string params to avoid accidental policy hits and malformed inputs
+        try:
+            clean_params = {}
+            for k, v in (params or {}).items():
+                if isinstance(v, str):
+                    clean_params[k] = v.strip().strip("`")
+                else:
+                    clean_params[k] = v
+            params = clean_params
+        except Exception:
+            pass
+
+        # hazard checks: enforce allowlist/blocklist and strict approval for destructive operations
+        severity, reason = self._hazard_check(tool, action, params)
+        if severity == "severe":
+            desc = f"{self._describe_action(tool, action, params)} [hazard: {reason}]"
+            if not self.governor.ask_permission_strict(desc):
+                self._log(tool, action, params, "DeniedByPolicy")
+                return f"Denied by policy: {reason}"
+        elif severity == "moderate":
+            desc = f"{self._describe_action(tool, action, params)} [confirm: {reason}]"
+            if not self.governor.ask_permission(desc):
+                self._log(tool, action, params, "Denied")
+                return "Denied by user."
+
+        meta = evaluate(str(tool or ""), str(action or ""), params)
+        threshold = get_threshold()
+        description = self._describe_action(tool, action, params)
+        if meta.get("risk", 0.0) >= threshold and meta.get("sensitive_hits"):
+            self._log(tool, action, params, "DeniedByPolicy")
+            return "Denied by policy."
+        if not self.governor.ask_permission(description):
+            self._log(tool, action, params, "Denied")
+            return "Denied by user."
+        try:
+            started = time.monotonic()
+            if tool == "browser":
+                result = self._handle_browser(action, params)
+            elif tool in ("desktop", "open_app"):
+                result = self._handle_desktop(action, params)
+            else:
+                result = f"Unknown tool: {tool}"
+            ok = "Error" not in str(result) and "Denied" not in str(result)
+            latency_ms = (time.monotonic() - started) * 1000.0
+            record(str(tool or ""), str(action or ""), ok, latency_ms)
+            self._log(tool, action, params, "Success" if ok else "Failed")
+            return result
+        except Exception as e:
+            self._log(tool, action, params, f"Failed: {e}")
+            return f"Action failed: {e}"
+
+    def _hazard_check(self, tool: Optional[str], action: Optional[str], params: Dict[str, Any]) -> "tuple[str, str]":
+        """
+        Returns (severity, reason)
+        severity: 'none' | 'moderate' | 'severe'
+        """
+        t = (tool or "").strip()
+        a = (action or "").strip()
+        # path constraints
+        def path_allowed(p: Optional[str]) -> bool:
+            if not p:
+                return False
+            try:
+                home = pathlib.Path(os.path.expanduser("~")).resolve()
+                path = pathlib.Path(p).expanduser().resolve()
+                # block system roots
+                blocked_prefixes = [pathlib.Path("/System"), pathlib.Path("/Library"), pathlib.Path("/usr"),
+                                    pathlib.Path("/etc"), pathlib.Path("/var"), pathlib.Path("/bin"),
+                                    pathlib.Path("/sbin"), pathlib.Path("/opt")]
+                if any(str(path).startswith(str(b)) for b in blocked_prefixes):
+                    return False
+                # allow only under home
+                return str(path).startswith(str(home))
+            except Exception:
+                return False
+
+        # dangerous text keywords
+        def text_hazard(text: str) -> bool:
+            lowered = (text or "").lower()
+            keywords = [
+                "rm -rf", "sudo", "killall", "shutdown", "reboot", "diskutil", "mkfs", "chmod -R /", "chown -R /",
+                "defaults write com.apple.finder", "csrutil", "launchctl remove", "launchctl unload"
+            ]
+            return any(k in lowered for k in keywords)
+
+        if t in ("desktop", "open_app"):
+            if a == "open_application":
+                return "moderate", "open application"
+            if a == "open_file":
+                if not path_allowed(str(params.get("path", "")).strip()):
+                    return "severe", "file path outside allowed home directories"
+            if a == "type_text":
+                if text_hazard(str(params.get("text", "")).strip()):
+                    return "severe", "dangerous command text detected"
+            if a == "close_application":
+                app = str(params.get("application", "")).strip()
+                return "moderate", f"closing application '{app}'"
+        # browser generally safe
+        return "none", ""
+
+    def _handle_browser(self, action, params):
+        if self.browser is None:
+            if BrowserManager is None:
+                error = BROWSER_IMPORT_ERROR or "playwright dependency unavailable"
+                return f"Error initializing browser automation: {error}"
+            self.browser = BrowserManager()
+
+        if action == "open_page":
+            return self.browser.open_page(params.get("url"))
+        elif action == "extract_content":
+            return self.browser.extract_content(params.get("selector", "body"))
+        elif action == "click_selector":
+            return self.browser.click_selector(params.get("selector"))
+        elif action == "search":
+            return self.browser.google_search(params.get("query"))
+        else:
+            return f"Unknown browser action: {action}"
+
+    def _handle_desktop(self, action, params):
+        if action == "type_text":
+            return self.desktop.type_text(params.get("text"), params.get("interval", 0.05))
+        elif action == "click_at":
+            return self.desktop.click_at(params.get("x"), params.get("y"))
+        elif action == "press_hotkey":
+            return self.desktop.press_hotkey(*params.get("keys", []))
+        elif action == "open_application":
+            return self.desktop.open_application(params.get("application"))
+        elif action == "close_application":
+            return self.desktop.close_application(params.get("application"))
+        elif action == "take_screenshot":
+            return self.desktop.take_screenshot(params.get("open", True) is not False, params.get("path"))
+        elif action == "open_file":
+            return self.desktop.open_file(params.get("path"))
+        elif action == "set_volume":
+            return self.desktop.set_volume(params.get("level"), params.get("delta"))
+        elif action == "create_directory":
+            return self.desktop.create_directory(params.get("name"), params.get("path"))
+        elif action == "move_to_color_target":
+            return self.desktop.move_to_color_target(params.get("color"), params.get("click", False), params.get("tolerance", 40), params.get("min_area", 300))
+        elif action == "move_to_corner_color":
+            return self.desktop.move_to_corner_color(params.get("color"), params.get("corner"), params.get("click", False), params.get("tolerance", 40), params.get("min_area", 200))
+        elif action == "move_to_text_target":
+            return self.desktop.move_to_text_target(params.get("text"), params.get("click", False), params.get("corner"), params.get("color"))
+        elif action == "move_to_icon_target":
+            return self.desktop.move_to_icon_target(params.get("name"), params.get("corner"), params.get("click", False))
+        elif action == "move_to_shape_hint":
+            return self.desktop.move_to_shape_hint(params.get("shape"), params.get("corner"), params.get("click", False))
+        elif action == "move_mouse":
+            return self.desktop.move_mouse(params.get("x"), params.get("y"))
+        elif action == "drag_mouse":
+            return self.desktop.drag_mouse(params.get("from_x"), params.get("from_y"), params.get("to_x"), params.get("to_y"))
+        elif action == "right_click":
+            return self.desktop.right_click(params.get("x"), params.get("y"))
+        elif action == "double_click":
+            return self.desktop.double_click(params.get("x"), params.get("y"))
+        elif action == "scroll":
+            return self.desktop.scroll(params.get("amount", 0))
+        elif action == "copy":
+            return self.desktop.copy()
+        elif action == "paste":
+            return self.desktop.paste()
+        elif action == "cut":
+            return self.desktop.cut()
+        elif action == "select_all":
+            return self.desktop.select_all()
+        else:
+            return f"Unknown desktop action: {action}"
+
+    def _describe_action(self, tool, action, params):
+        if tool == "browser":
+            if action == "search":
+                return f"Search Google for '{params.get('query', '')}'"
+            if action == "open_page":
+                return f"Open page: {params.get('url', '')}"
+            if action == "click_selector":
+                return f"Click element: {params.get('selector', '')}"
+            if action == "extract_content":
+                return f"Extract content from selector: {params.get('selector', 'body')}"
+        elif tool in ("desktop", "open_app"):
+            if action == "type_text":
+                return f"Type text: '{params.get('text', '')}'"
+            if action == "click_at":
+                return f"Click at ({params.get('x', '?')}, {params.get('y', '?')})"
+            if action == "press_hotkey":
+                return f"Press hotkey: {'+'.join(params.get('keys', []))}"
+            if action == "open_application":
+                return f"Open application: {params.get('application', '')}"
+            if action == "close_application":
+                return f"Close application: {params.get('application', '')}"
+            if action == "take_screenshot":
+                return f"Take a screenshot"
+            if action == "open_file":
+                return f"Open file: {params.get('path', '')}"
+            if action == "create_directory":
+                return f"Create directory '{params.get('name', '')}' at {params.get('path', '')}"
+            if action == "move_to_color_target":
+                return f"Move to color '{params.get('color', '')}' and {'click' if params.get('click') else 'hover'}"
+            if action == "move_to_corner_color":
+                return f"Move to color '{params.get('color', '')}' at corner {params.get('corner', '')}"
+            if action == "move_to_text_target":
+                return f"Move to text '{params.get('text', '')}' and {'click' if params.get('click') else 'hover'}"
+            if action == "move_mouse":
+                return f"Move mouse to ({params.get('x', '?')}, {params.get('y', '?')})"
+            if action == "drag_mouse":
+                return f"Drag mouse from ({params.get('from_x', '?')}, {params.get('from_y', '?')}) to ({params.get('to_x', '?')}, {params.get('to_y', '?')})"
+            if action == "right_click":
+                return f"Right-click at ({params.get('x', '?')}, {params.get('y', '?')})"
+            if action == "double_click":
+                return f"Double-click at ({params.get('x', '?')}, {params.get('y', '?')})"
+            if action == "scroll":
+                return f"Scroll by {params.get('amount', 0)}"
+            if action == "copy":
+                return "Copy to clipboard"
+            if action == "paste":
+                return "Paste from clipboard"
+            if action == "cut":
+                return "Cut to clipboard"
+            if action == "select_all":
+                return "Select all"
+        return f"{tool} {action} with params {params}"
+
+    def _log(self, tool, action, params, outcome):
+        if log_event is None:
+            if DB_IMPORT_ERROR is not None:
+                print(f"[ActionDispatcher] Log write skipped: {DB_IMPORT_ERROR}")
+            return
+        try:
+            log_event(
+                "info",
+                f"automation_{tool}_{action}",
+                {"params": params, "outcome": outcome},
+            )
+        except Exception as exc:
+            print(f"[ActionDispatcher] Log write failed: {exc}")

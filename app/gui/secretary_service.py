@@ -1,0 +1,5287 @@
+from __future__ import annotations
+
+import json
+import queue
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+from datetime import datetime
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from app.automation.dispatcher import ActionDispatcher
+from app.check_bedrock import check_database, check_llm, check_vector_store
+from app.core.event_bus import EventBus
+from app.database import AssistantMemory, AssistantSetting, Log, get_sync_session, log_event
+from app.llm_client import AssistantLLM, GenerationInterrupted, GeminiClient, OllamaClient
+try:
+    from app.memory_manager import MemoryManager
+
+    MEMORY_MANAGER_IMPORT_ERROR: Optional[Exception] = None
+except Exception as exc:  # pragma: no cover - runtime environment dependent
+    MemoryManager = None  # type: ignore[assignment]
+    MEMORY_MANAGER_IMPORT_ERROR = exc
+
+try:
+    from app.perception.audio import DragonEar
+    DRAGONEAR_IMPORT_ERROR: Optional[Exception] = None
+except Exception as exc:  # pragma: no cover - runtime environment dependent
+    DragonEar = None
+    DRAGONEAR_IMPORT_ERROR = exc
+
+try:
+    from app.persona.engine import PersonaManager
+    PERSONA_IMPORT_ERROR: Optional[Exception] = None
+except Exception as exc:  # pragma: no cover - runtime environment dependent
+    PersonaManager = None  # type: ignore[assignment]
+    PERSONA_IMPORT_ERROR = exc
+from app.gui.routing.classifier import classify_intent
+from app.gui.routing.capability_engine import compute_capability_scores
+from app.gui.routing.decision_engine import decide_route
+from app.episodic.manager import create_episode, summarize_entries, list_episodes
+from app.privacy.identity_store import IdentityStore
+from app.privacy.placeholder import map_placeholders
+
+EventEmitter = Callable[[str, Dict[str, Any]], None]
+
+
+class SecretaryService:
+    DEFAULT_EVENT_TYPES = ("USER_SPOKE", "LLM_REPLIED", "ACTION_EXECUTED")
+    ASSISTANT_HISTORY_LIMIT = 200
+    ASSISTANT_CONTEXT_WINDOW = 32
+    ASSISTANT_UI_HISTORY_WINDOW = 60
+    ASSISTANT_MEMORY_SNIPPET_LIMIT = 6
+    ASSISTANT_MEMORY_CONTEXT_CHAR_LIMIT = 1400
+    ASSISTANT_FILE_CONTEXT_MAX_FILES = 4
+    ASSISTANT_FILE_CONTEXT_MAX_CHARS = 6000
+    ASSISTANT_FILE_CONTEXT_FILE_MAX_CHARS = 2500
+    ASSISTANT_FILE_PICKER_IGNORES: Tuple[str, ...] = (
+        ".git",
+        ".venv",
+        "venv",
+        "node_modules",
+        "dist",
+        "build",
+        "__pycache__",
+        ".cache",
+        ".mypy_cache",
+        ".pytest_cache",
+        "coverage",
+    )
+    ASSISTANT_MEMORY_CACHE_LIMIT = 1200
+    ASSISTANT_MEMORY_SUMMARY_INTERVAL = 8
+    ASSISTANT_MEMORY_SUMMARY_FACTS_PER_CATEGORY = 3
+    ASSISTANT_MEMORY_SUMMARY_MAX_CATEGORIES = 6
+    ASSISTANT_MEMORY_SUMMARY_MAX_CHARS = 900
+    ASSISTANT_SEMANTIC_MEMORY_ENABLED = True
+    ASSISTANT_SEMANTIC_TOP_K = 6
+    ASSISTANT_SEMANTIC_MIN_SCORE = 0.35
+    ASSISTANT_SEMANTIC_BOOTSTRAP_LIMIT = 300
+    ASSISTANT_SEMANTIC_MEMORY_KINDS: Tuple[str, ...] = ("fact", "summary", "chat")
+    EVENT_BUS_AUTO_START_DEFAULT = True
+    ONBOARDING_REQUIRED_FIELDS: Tuple[str, ...] = ("name", "goals", "routine", "focus", "tone")
+    ONBOARDING_PROFILE_DEFAULT_TONE = "friendly"
+    ONBOARDING_PROFILE_MAX_CHARS = 1400
+    ONBOARDING_TONE_MAX_CHARS = 80
+    VOICE_ACCESS_KEY_SETTING_KEY = "voice_picovoice_key"
+    ROUTING_DEBUG_SETTING_KEY = "assistant_routing_debug"
+    AUTOMATION_TEMPLATES_SETTING_KEY = "automation_templates"
+    TTS_BACKEND_VALUES: Tuple[str, ...] = ("auto", "coqui", "system", "none")
+    TTS_BACKEND_DEFAULT = "auto"
+    TTS_COQUI_MODEL_DEFAULT = "tts_models/en/vctk/vits"
+    TTS_ACTIVATION_MESSAGE_DEFAULT = "Voice assistant activated and listening."
+    TTS_MAX_CHARS = 800
+    TTS_STREAM_MIN_CHARS = 60
+    TTS_STREAM_MAX_CHARS = 220
+    TTS_STREAM_MIN_SECONDS = 1.2
+    MEMORY_KIND_VALUES = ("chat", "fact", "summary")
+    MEMORY_SOURCE_VALUES = ("gui", "voice", "memory")
+    MEMORY_UNRESTRICTED_SETTING_KEY = "assistant_memory_unrestricted"
+    MEMORY_CATEGORY_ORDER = (
+        "identity",
+        "preferences",
+        "goals",
+        "work",
+        "projects",
+        "schedule",
+        "relationships",
+        "location",
+        "health",
+        "finance",
+        "habits",
+        "profile",
+    )
+    MEMORY_CATEGORY_KEYWORDS: Dict[str, Tuple[str, ...]] = {
+        "identity": ("my name is", "call me", "i am ", "i'm ", "years old", "age "),
+        "preferences": ("i like", "i love", "i prefer", "favorite", "favourite", "i dislike", "i hate"),
+        "goals": ("i want", "my goal", "i plan", "i'm trying", "i am trying", "i need to"),
+        "work": ("i work", "my job", "my role", "my company", "client", "startup", "team"),
+        "projects": ("project", "repository", "repo", "codebase", "build", "shipping", "feature"),
+        "schedule": ("today", "tomorrow", "this week", "deadline", "meeting", "calendar", "schedule"),
+        "relationships": (
+            "my wife",
+            "my husband",
+            "my girlfriend",
+            "my boyfriend",
+            "my friend",
+            "my family",
+            "my mom",
+            "my dad",
+        ),
+        "location": ("i live", "based in", "i am from", "i'm from", "located in"),
+        "health": ("allergy", "medical", "diet", "sleep", "exercise", "medication", "health"),
+        "finance": ("budget", "salary", "income", "expenses", "spend", "cost"),
+        "habits": ("i usually", "i often", "i always", "i never", "routine", "habit"),
+    }
+    TRAIT_GROUPS: Dict[str, List[str]] = {
+        "Personality": [
+            "openness",
+            "conscientiousness",
+            "extraversion",
+            "agreeableness",
+            "neuroticism",
+        ],
+        "Behavioral Modifiers": ["verbosity", "tone", "risk_tolerance"],
+    }
+
+    def __init__(self, event_emitter: Optional[EventEmitter] = None) -> None:
+        self._emit_event = event_emitter
+        self._emit_lock = threading.Lock()
+        self._activity_lock = threading.Lock()
+        self._assistant_lock = threading.Lock()
+        self._assistant_history_lock = threading.Lock()
+        self._pending_voice_lock = threading.Lock()
+        self._closing = False
+
+        self.ollama = OllamaClient(timeout=120)
+        self.llm = AssistantLLM()
+        self._assistant_llm_mode = str(os.getenv("ASSISTANT_LLM_PROVIDER", "ollama")).strip().lower() or "ollama"
+        self._assistant_cloud_provider = (
+            str(os.getenv("ASSISTANT_LLM_CLOUD", "gemini")).strip().lower() or "gemini"
+        )
+        self._assistant_routing_debug = self._env_bool("ASSISTANT_ROUTING_DEBUG", False)
+        self.local_llm = AssistantLLM(provider="ollama")
+        self.cloud_llm = AssistantLLM(provider=self._assistant_cloud_provider)
+        self._system_profile = self._build_system_profile()
+        self.dispatcher: Optional[ActionDispatcher] = None
+        self.event_bus: Optional[EventBus] = None
+        self.event_callbacks: Dict[str, Callable[[dict], None]] = {}
+        self.persona_manager: Optional[PersonaManager] = None
+        self._persona_username: str = "default"
+
+        self.voice_agent: Optional[Any] = None
+        self._voice_running = False
+        self._voice_status = "Voice idle"
+        self._pending_voice_prompts: List[str] = []
+        self._voice_auto_send = True
+        self._voice_speak_reply = False
+        self._voice_wake_sensitivity = self._env_float("VOICE_WAKE_SENSITIVITY", 0.35, min_value=0.1, max_value=1.0)
+        self._tts_backend = str(os.getenv("SECRETARY_TTS_BACKEND", self.TTS_BACKEND_DEFAULT)).strip().lower()
+        if self._tts_backend not in self.TTS_BACKEND_VALUES:
+            self._tts_backend = self.TTS_BACKEND_DEFAULT
+        self._tts_coqui_model = (
+            str(os.getenv("SECRETARY_TTS_COQUI_MODEL", self.TTS_COQUI_MODEL_DEFAULT)).strip()
+            or self.TTS_COQUI_MODEL_DEFAULT
+        )
+        self._tts_coqui_cli = str(os.getenv("SECRETARY_TTS_COQUI_CLI", "")).strip()
+        self._tts_coqui_speaker = str(os.getenv("SECRETARY_TTS_COQUI_SPEAKER", "")).strip()
+        self._tts_coqui_language = str(os.getenv("SECRETARY_TTS_COQUI_LANGUAGE", "")).strip()
+        self._voice_announce_on_start = self._env_bool("VOICE_ANNOUNCE_ON_START", True)
+        self._voice_activation_message = (
+            str(os.getenv("VOICE_ACTIVATION_MESSAGE", self.TTS_ACTIVATION_MESSAGE_DEFAULT)).strip()
+            or self.TTS_ACTIVATION_MESSAGE_DEFAULT
+        )
+        self._tts_engine_lock = threading.Lock()
+        self._coqui_engine: Optional[Any] = None
+        self._coqui_init_attempted = False
+        self._tts_queue: queue.Queue = queue.Queue()
+        self._tts_queue_lock = threading.Lock()
+        self._tts_worker_started = False
+        self._tts_request_id = 0
+        self._tts_process: Optional[subprocess.Popen] = None
+        self._tts_process_lock = threading.Lock()
+
+        self._assistant_running = False
+        self._assistant_use_persona = True
+        self._last_assistant_response = ""
+        self._assistant_cancel_event = threading.Event()
+        self._assistant_history: List[Dict[str, Any]] = []
+        self._project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+        self._assistant_memory_enabled = False
+        self._assistant_memory_cache_lock = threading.Lock()
+        self._assistant_memory_cache: List[Dict[str, Any]] = []
+        self._assistant_memory_user = os.getenv("ASSISTANT_MEMORY_USER", "default").strip() or "default"
+        self._assistant_settings_enabled = False
+        self._assistant_memory_unrestricted = True
+        self._saved_voice_access_key = ""
+        self._assistant_context_window = self._env_int(
+            "ASSISTANT_CONTEXT_WINDOW",
+            self.ASSISTANT_CONTEXT_WINDOW,
+            min_value=4,
+            max_value=200,
+        )
+        self._assistant_memory_snippet_limit = self._env_int(
+            "ASSISTANT_MEMORY_SNIPPET_LIMIT",
+            self.ASSISTANT_MEMORY_SNIPPET_LIMIT,
+            min_value=2,
+            max_value=40,
+        )
+        self._assistant_memory_context_char_limit = self._env_int(
+            "ASSISTANT_MEMORY_CONTEXT_CHAR_LIMIT",
+            self.ASSISTANT_MEMORY_CONTEXT_CHAR_LIMIT,
+            min_value=400,
+            max_value=8000,
+        )
+        self._assistant_file_context_max_files = self._env_int(
+            "ASSISTANT_FILE_CONTEXT_MAX_FILES",
+            self.ASSISTANT_FILE_CONTEXT_MAX_FILES,
+            min_value=0,
+            max_value=40,
+        )
+        self._assistant_file_context_max_chars = self._env_int(
+            "ASSISTANT_FILE_CONTEXT_MAX_CHARS",
+            self.ASSISTANT_FILE_CONTEXT_MAX_CHARS,
+            min_value=200,
+            max_value=20000,
+        )
+        self._assistant_file_context_file_max_chars = self._env_int(
+            "ASSISTANT_FILE_CONTEXT_FILE_MAX_CHARS",
+            self.ASSISTANT_FILE_CONTEXT_FILE_MAX_CHARS,
+            min_value=200,
+            max_value=20000,
+        )
+        self._assistant_memory_cache_limit = self._env_int(
+            "ASSISTANT_MEMORY_CACHE_LIMIT",
+            self.ASSISTANT_MEMORY_CACHE_LIMIT,
+            min_value=100,
+            max_value=5000,
+        )
+        self._assistant_memory_summary_interval = self._env_int(
+            "ASSISTANT_MEMORY_SUMMARY_INTERVAL",
+            self.ASSISTANT_MEMORY_SUMMARY_INTERVAL,
+            min_value=2,
+            max_value=100,
+        )
+        self._assistant_memory_summary_facts_per_category = self._env_int(
+            "ASSISTANT_MEMORY_SUMMARY_FACTS_PER_CATEGORY",
+            self.ASSISTANT_MEMORY_SUMMARY_FACTS_PER_CATEGORY,
+            min_value=1,
+            max_value=8,
+        )
+        self._assistant_memory_summary_max_categories = self._env_int(
+            "ASSISTANT_MEMORY_SUMMARY_MAX_CATEGORIES",
+            self.ASSISTANT_MEMORY_SUMMARY_MAX_CATEGORIES,
+            min_value=2,
+            max_value=12,
+        )
+        self._assistant_memory_summary_max_chars = self._env_int(
+            "ASSISTANT_MEMORY_SUMMARY_MAX_CHARS",
+            self.ASSISTANT_MEMORY_SUMMARY_MAX_CHARS,
+            min_value=300,
+            max_value=2400,
+        )
+        self._assistant_semantic_memory_enabled = self._env_bool(
+            "ASSISTANT_SEMANTIC_MEMORY_ENABLED",
+            self.ASSISTANT_SEMANTIC_MEMORY_ENABLED,
+        )
+        self._assistant_semantic_top_k = self._env_int(
+            "ASSISTANT_SEMANTIC_TOP_K",
+            self.ASSISTANT_SEMANTIC_TOP_K,
+            min_value=1,
+            max_value=30,
+        )
+        self._assistant_semantic_min_score = self._env_float(
+            "ASSISTANT_SEMANTIC_MIN_SCORE",
+            self.ASSISTANT_SEMANTIC_MIN_SCORE,
+            min_value=0.0,
+            max_value=1.0,
+        )
+        self._assistant_semantic_bootstrap_limit = self._env_int(
+            "ASSISTANT_SEMANTIC_BOOTSTRAP_LIMIT",
+            self.ASSISTANT_SEMANTIC_BOOTSTRAP_LIMIT,
+            min_value=20,
+            max_value=3000,
+        )
+        self._assistant_semantic_memory_lock = threading.Lock()
+        self._assistant_semantic_memory: Optional["MemoryManager"] = None
+        self._assistant_semantic_init_attempted = False
+        self._assistant_semantic_index_kinds = list(self.ASSISTANT_SEMANTIC_MEMORY_KINDS)
+        self._assistant_last_summary_user_count = 0
+        self._event_bus_auto_start = self._env_bool("EVENT_BUS_AUTO_START", self.EVENT_BUS_AUTO_START_DEFAULT)
+        self._onboarding_profile_lock = threading.Lock()
+        self._onboarding_profile: Dict[str, str] = self._empty_onboarding_profile()
+        self._onboarding_completed = False
+
+        self._last_health_results: Dict[str, bool] = {
+            "LLM": False,
+            "PostgreSQL": False,
+            "Qdrant": False,
+        }
+        self._last_event: str = "-"
+        self._new_event_counter = 0
+        self._activity: List[Dict[str, Any]] = []
+        try:
+            self._ensure_assistant_settings_table()
+            self._assistant_settings_enabled = True
+            self._load_saved_voice_access_key()
+            self._load_assistant_routing_debug()
+            self._load_assistant_memory_unrestricted()
+        except Exception as exc:
+            self._assistant_settings_enabled = False
+            self._saved_voice_access_key = ""
+            self._append_activity(
+                "Assistant settings storage unavailable. Some preferences are session-only.",
+                level="warning",
+            )
+            self._append_activity(f"Settings store error: {exc}", level="warning")
+        try:
+            self._ensure_assistant_memory_table()
+            self._assistant_memory_enabled = True
+            self._load_assistant_history_from_store()
+        except Exception as exc:
+            self._assistant_memory_enabled = False
+            self._append_activity(
+                "Assistant persistent memory unavailable. Falling back to session-only context.",
+                level="error",
+            )
+            self._append_activity(f"Memory store error: {exc}", level="error")
+            self._refresh_onboarding_profile_from_cache()
+        if self._assistant_semantic_memory_enabled and MEMORY_MANAGER_IMPORT_ERROR is not None:
+            self._assistant_semantic_memory_enabled = False
+            self._append_activity(
+                f"Semantic memory module unavailable ({MEMORY_MANAGER_IMPORT_ERROR}). "
+                "Set ASSISTANT_SEMANTIC_MEMORY_ENABLED=false to hide this message.",
+                level="info",
+            )
+        if self._assistant_memory_enabled and self._assistant_semantic_memory_enabled:
+            self._bootstrap_semantic_index_async()
+        if self._event_bus_auto_start:
+            try:
+                self.start_event_bus()
+            except Exception as exc:
+                self._append_activity(f"Event bus auto-start failed: {exc}", level="error")
+        threading.Thread(target=self.run_health_check, daemon=True).start()
+        self._append_activity("Electron bridge service initialized.")
+        self._avg_local_latency = 0.0
+        self._avg_cloud_latency = 0.0
+        self._avg_local_tps = 0.0
+        self._avg_cloud_tps = 0.0
+        self._local_tokens_today = 0.0
+        self._cloud_tokens_today = 0.0
+        self._automation_templates_lock = threading.Lock()
+        self._automation_templates: List[Dict[str, Any]] = []
+        try:
+            self._load_automation_templates()
+        except Exception:
+            self._automation_templates = []
+
+    # ------------------------------------------------------------------
+    # Core helpers/state
+    # ------------------------------------------------------------------
+    def _emit(self, event_name: str, payload: Dict[str, Any]) -> None:
+        if self._emit_event is None:
+            return
+        with self._emit_lock:
+            self._emit_event(event_name, payload)
+
+    def _append_activity(self, message: str, level: str = "info") -> None:
+        item = {
+            "timestamp": datetime.now().strftime("%H:%M:%S"),
+            "message": message,
+            "level": level,
+        }
+        with self._activity_lock:
+            self._activity.append(item)
+            if len(self._activity) > 1000:
+                self._activity = self._activity[-1000:]
+        self._emit("activity", item)
+
+    @classmethod
+    def default_persona_values(cls) -> Dict[str, float]:
+        values: Dict[str, float] = {}
+        for traits in cls.TRAIT_GROUPS.values():
+            for trait in traits:
+                values[trait] = 0.5
+        return values
+
+    @staticmethod
+    def _env_int(name: str, default: int, min_value: int = 1, max_value: int = 10000) -> int:
+        raw = os.getenv(name, "")
+        if raw is None or not str(raw).strip():
+            return int(default)
+        try:
+            parsed = int(str(raw).strip())
+        except Exception:
+            return int(default)
+        return max(min_value, min(parsed, max_value))
+
+    @staticmethod
+    def _env_float(name: str, default: float, min_value: float = 0.0, max_value: float = 1.0) -> float:
+        raw = os.getenv(name, "")
+        if raw is None or not str(raw).strip():
+            return float(default)
+        try:
+            parsed = float(str(raw).strip())
+        except Exception:
+            return float(default)
+        return max(min_value, min(parsed, max_value))
+
+    @staticmethod
+    def _env_bool(name: str, default: bool) -> bool:
+        raw = os.getenv(name, "")
+        if raw is None or not str(raw).strip():
+            return bool(default)
+        lowered = str(raw).strip().lower()
+        if lowered in ("1", "true", "yes", "on"):
+            return True
+        if lowered in ("0", "false", "no", "off"):
+            return False
+        return bool(default)
+
+    @classmethod
+    def _normalize_memory_kind(cls, value: Any) -> str:
+        kind = str(value or "chat").strip().lower() or "chat"
+        if kind not in cls.MEMORY_KIND_VALUES:
+            return "chat"
+        return kind
+
+    @classmethod
+    def _normalize_memory_source(cls, value: Any) -> str:
+        source = str(value or "gui").strip().lower() or "gui"
+        if source not in cls.MEMORY_SOURCE_VALUES:
+            return "gui"
+        return source
+
+    @classmethod
+    def _normalize_memory_categories(cls, raw_categories: Any) -> List[str]:
+        if not isinstance(raw_categories, (list, tuple)):
+            return []
+        categories: List[str] = []
+        for item in raw_categories:
+            token = re.sub(r"[^a-z0-9_]+", "_", str(item or "").strip().lower()).strip("_")
+            if not token:
+                continue
+            if token in categories:
+                continue
+            categories.append(token)
+            if len(categories) >= 6:
+                break
+        return categories
+
+    @staticmethod
+    def _collapse_text(value: str) -> str:
+        return re.sub(r"\s+", " ", (value or "").strip())
+
+    def _extract_file_references(self, prompt: str) -> Tuple[str, List[str]]:
+        text = str(prompt or "")
+        if not text or self._assistant_file_context_max_files <= 0:
+            return text, []
+        file_matches = re.findall(r"@file\(([^)]+)\)", text)
+        files_matches = re.findall(r"@files\(([^)]+)\)", text)
+        paths: List[str] = []
+        for item in file_matches:
+            cleaned = str(item or "").strip()
+            if cleaned:
+                paths.append(cleaned)
+        for item in files_matches:
+            chunk = str(item or "")
+            for token in chunk.split(","):
+                cleaned = token.strip()
+                if cleaned:
+                    paths.append(cleaned)
+        cleaned_text = re.sub(r"\s*@files\([^)]+\)\s*", " ", text)
+        cleaned_text = re.sub(r"\s*@file\([^)]+\)\s*", " ", cleaned_text)
+        cleaned_text = re.sub(r"\s+", " ", cleaned_text).strip()
+        return cleaned_text, paths
+
+    def _resolve_context_path(self, raw_path: str) -> Optional[Tuple[str, bool]]:
+        cleaned = str(raw_path or "").strip().strip('"').strip("'")
+        if not cleaned:
+            return None
+        expanded = os.path.expanduser(cleaned)
+        if not os.path.isabs(expanded):
+            expanded = os.path.abspath(os.path.join(self._project_root, expanded))
+        normalized = os.path.abspath(expanded)
+        if os.path.isdir(normalized):
+            return normalized, True
+        if os.path.isfile(normalized):
+            return normalized, False
+        self._append_activity(f"Skipped missing path: {cleaned}", level="warning")
+        return None
+
+    def _read_file_context(self, path: str, max_chars: int) -> str:
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as handle:
+                payload = handle.read(max_chars + 1)
+        except Exception as exc:
+            self._append_activity(f"Failed to read file {path}: {exc}", level="warning")
+            return ""
+        if len(payload) > max_chars:
+            payload = payload[:max_chars].rstrip()
+            payload = f"{payload}\n[truncated]"
+        return payload.strip()
+
+    def _iter_directory_files(self, directory: str) -> List[str]:
+        files: List[str] = []
+        for root, dirnames, filenames in os.walk(directory):
+            dirnames[:] = [
+                name
+                for name in dirnames
+                if not name.startswith(".") and name not in self.ASSISTANT_FILE_PICKER_IGNORES
+            ]
+            for filename in filenames:
+                if filename.startswith("."):
+                    continue
+                full_path = os.path.join(root, filename)
+                files.append(full_path)
+                if len(files) >= self._assistant_file_context_max_files:
+                    return files
+        return files
+
+    def _build_file_context(self, raw_paths: List[str]) -> Optional[str]:
+        if not raw_paths or self._assistant_file_context_max_files <= 0:
+            return None
+        blocks: List[str] = []
+        total_chars = 0
+        seen: set = set()
+        for raw in raw_paths:
+            if len(blocks) >= self._assistant_file_context_max_files:
+                break
+            resolved_entry = self._resolve_context_path(raw)
+            if not resolved_entry:
+                continue
+            resolved, is_dir = resolved_entry
+            targets = [resolved]
+            if is_dir:
+                targets = self._iter_directory_files(resolved)
+            for target in targets:
+                if len(blocks) >= self._assistant_file_context_max_files:
+                    break
+                if target in seen:
+                    continue
+                seen.add(target)
+                content = self._read_file_context(target, self._assistant_file_context_file_max_chars)
+                if not content:
+                    continue
+                rel_path = (
+                    os.path.relpath(target, self._project_root)
+                    if target.startswith(self._project_root)
+                    else target
+                )
+                block = f"File context: {rel_path}\n{content}"
+                remaining = self._assistant_file_context_max_chars - total_chars
+                if remaining <= 0:
+                    break
+                if len(block) > remaining:
+                    block = block[:remaining].rstrip()
+                    block = f"{block}\n[truncated]"
+                blocks.append(block)
+                total_chars += len(block)
+        if not blocks:
+            return None
+        return "\n\n".join(blocks)
+
+    def list_project_entries(self, path: str = "", kind: str = "all") -> Dict[str, Any]:
+        raw_path = str(path or "").strip()
+        root = os.path.abspath(os.path.expanduser("~"))
+        if not raw_path:
+            resolved = root
+        else:
+            expanded = os.path.expanduser(raw_path)
+            if not os.path.isabs(expanded):
+                expanded = os.path.abspath(os.path.join(root, expanded))
+            resolved = os.path.abspath(expanded)
+        if not os.path.isdir(resolved):
+            raise ValueError("path must be a directory")
+        cleaned_kind = str(kind or "all").strip().lower() or "all"
+        if cleaned_kind not in ("all", "file", "dir"):
+            cleaned_kind = "all"
+        entries: List[Dict[str, Any]] = []
+        for name in sorted(os.listdir(resolved)):
+            if name.startswith(".") or name in self.ASSISTANT_FILE_PICKER_IGNORES:
+                continue
+            full_path = os.path.join(resolved, name)
+            is_dir = os.path.isdir(full_path)
+            if cleaned_kind == "file" and is_dir:
+                continue
+            if cleaned_kind == "dir" and not is_dir:
+                continue
+            entries.append({"name": name, "path": full_path, "is_dir": is_dir})
+        entries.sort(key=lambda item: (not item.get("is_dir", False), str(item.get("name", "")).lower()))
+        return {"root": root, "path": resolved, "entries": entries}
+
+    @classmethod
+    def _empty_onboarding_profile(cls) -> Dict[str, str]:
+        return {
+            "name": "",
+            "goals": "",
+            "routine": "",
+            "focus": "",
+            "tone": cls.ONBOARDING_PROFILE_DEFAULT_TONE,
+        }
+
+    @classmethod
+    def _normalize_onboarding_text(cls, value: Any, max_chars: int = ONBOARDING_PROFILE_MAX_CHARS) -> str:
+        text = cls._collapse_text(str(value or ""))
+        if not text:
+            return ""
+        return text[:max_chars].strip()
+
+    @classmethod
+    def _normalize_onboarding_tone(cls, value: Any) -> str:
+        tone = cls._collapse_text(str(value or "")).lower()
+        if not tone:
+            return cls.ONBOARDING_PROFILE_DEFAULT_TONE
+        return tone[: cls.ONBOARDING_TONE_MAX_CHARS].strip()
+
+    @classmethod
+    def _normalize_onboarding_goals(cls, value: Any) -> str:
+        if isinstance(value, (list, tuple)):
+            tokens: List[str] = []
+            seen_tokens: set[str] = set()
+            for raw_item in value:
+                clean = cls._normalize_onboarding_text(raw_item, max_chars=220)
+                if not clean:
+                    continue
+                lowered = clean.lower()
+                if lowered in seen_tokens:
+                    continue
+                tokens.append(clean)
+                seen_tokens.add(lowered)
+                if len(tokens) >= 8:
+                    break
+            if not tokens:
+                return ""
+            return cls._normalize_onboarding_text("; ".join(tokens))
+        return cls._normalize_onboarding_text(value)
+
+    @classmethod
+    def _onboarding_completed_from_profile(cls, profile: Dict[str, Any]) -> bool:
+        for field in cls.ONBOARDING_REQUIRED_FIELDS:
+            value = cls._collapse_text(str(profile.get(field, "")))
+            if not value:
+                return False
+        return True
+
+    @staticmethod
+    def _onboarding_summary_key(field: str) -> str:
+        clean_field = re.sub(r"[^a-z0-9_]+", "_", str(field or "").strip().lower()).strip("_")
+        return f"onboarding:{clean_field}" if clean_field else ""
+
+    @staticmethod
+    def _onboarding_field_from_summary_key(summary_key: str) -> str:
+        clean_key = str(summary_key or "").strip().lower()
+        if not clean_key.startswith("onboarding:"):
+            return ""
+        return clean_key.split(":", 1)[1].strip()
+
+    @classmethod
+    def _categorize_text(cls, value: str) -> List[str]:
+        text = cls._collapse_text(value).lower()
+        if not text:
+            return []
+        categories: List[str] = []
+        for category in cls.MEMORY_CATEGORY_ORDER:
+            keywords = cls.MEMORY_CATEGORY_KEYWORDS.get(category, ())
+            if keywords and any(keyword in text for keyword in keywords):
+                categories.append(category)
+        if not categories and re.search(r"\b(i|i'm|i am|my|me)\b", text):
+            categories.append("profile")
+        return categories[:4]
+
+    @classmethod
+    def _extract_structured_facts(cls, prompt: str) -> List[Tuple[str, List[str]]]:
+        segments = re.split(r"[\n\r\.!?;]+", prompt or "")
+        facts: List[Tuple[str, List[str]]] = []
+        seen: set[str] = set()
+        for segment in segments:
+            clean = cls._collapse_text(segment)
+            if len(clean) < 8:
+                continue
+            lowered = clean.lower()
+            if lowered.startswith(
+                (
+                    "can you",
+                    "could you",
+                    "would you",
+                    "please ",
+                    "what ",
+                    "when ",
+                    "where ",
+                    "why ",
+                    "how ",
+                    "do you",
+                )
+            ):
+                continue
+            if "?" in clean:
+                continue
+            if not re.search(r"\b(i|i'm|i am|my|me)\b", lowered):
+                continue
+            normalized = re.sub(r"\s+", " ", lowered)
+            if normalized in seen:
+                continue
+            seen.add(normalized)
+            categories = cls._categorize_text(clean)
+            if not categories:
+                continue
+            facts.append((clean[:260], categories))
+            if len(facts) >= 6:
+                break
+        return facts
+
+    @classmethod
+    def _memory_cache_entry_from_row(cls, row: AssistantMemory) -> Optional[Dict[str, Any]]:
+        role = (row.role or "").strip().lower()
+        content = (row.content or "").strip()
+        if role not in ("user", "assistant", "system") or not content:
+            return None
+        metadata = row.extra_metadata if isinstance(row.extra_metadata, dict) else {}
+        source = cls._normalize_memory_source(metadata.get("source", "gui"))
+        memory_kind = cls._normalize_memory_kind(metadata.get("memory_kind", "chat"))
+        categories = cls._normalize_memory_categories(metadata.get("categories", []))
+        summary_key = str(metadata.get("summary_key", "")).strip().lower()
+        importance = 0
+        try:
+            importance = int(metadata.get("importance", 0))
+        except Exception:
+            importance = 0
+        return {
+            "id": row.id,
+            "role": role,
+            "content": content,
+            "source": source,
+            "memory_kind": memory_kind,
+            "categories": categories,
+            "summary_key": summary_key,
+            "importance": max(0, importance),
+            "metadata": metadata,
+            "created_at": row.created_at,
+        }
+
+    def _get_memory_cache_snapshot(self) -> List[Dict[str, Any]]:
+        with self._assistant_memory_cache_lock:
+            return list(self._assistant_memory_cache)
+
+    def _set_memory_cache(self, rows: List[Dict[str, Any]]) -> None:
+        with self._assistant_memory_cache_lock:
+            self._assistant_memory_cache = rows[-self._assistant_memory_cache_limit :]
+
+    def _append_memory_cache_entry(self, entry: Dict[str, Any]) -> None:
+        if not entry:
+            return
+        with self._assistant_memory_cache_lock:
+            self._assistant_memory_cache.append(entry)
+            if len(self._assistant_memory_cache) > self._assistant_memory_cache_limit:
+                self._assistant_memory_cache = self._assistant_memory_cache[-self._assistant_memory_cache_limit :]
+
+    def _replace_memory_cache_entry(self, entry: Dict[str, Any]) -> None:
+        if not entry:
+            return
+        entry_id = int(entry.get("id") or 0)
+        if entry_id <= 0:
+            self._append_memory_cache_entry(entry)
+            return
+
+        with self._assistant_memory_cache_lock:
+            replaced = False
+            for idx, row in enumerate(self._assistant_memory_cache):
+                if int(row.get("id") or 0) == entry_id:
+                    self._assistant_memory_cache[idx] = entry
+                    replaced = True
+                    break
+            if not replaced:
+                self._assistant_memory_cache.append(entry)
+            if len(self._assistant_memory_cache) > self._assistant_memory_cache_limit:
+                self._assistant_memory_cache = self._assistant_memory_cache[-self._assistant_memory_cache_limit :]
+
+    def _get_semantic_memory_manager(self) -> Optional["MemoryManager"]:
+        if not self._assistant_semantic_memory_enabled or MemoryManager is None:
+            return None
+
+        with self._assistant_semantic_memory_lock:
+            if self._assistant_semantic_memory is not None:
+                return self._assistant_semantic_memory
+            if self._assistant_semantic_init_attempted:
+                return None
+            self._assistant_semantic_init_attempted = True
+
+            try:
+                manager = MemoryManager()
+            except Exception as exc:
+                self._assistant_semantic_memory_enabled = False
+                self._append_activity(
+                    f"Semantic memory initialization failed: {exc}",
+                    level="warning",
+                )
+                return None
+
+            self._assistant_semantic_memory = manager
+            self._append_activity("Semantic memory retrieval is enabled.", level="success")
+            return manager
+
+    def _should_index_semantic_entry(self, entry: Dict[str, Any]) -> bool:
+        role = str(entry.get("role", "")).strip().lower()
+        memory_kind = self._normalize_memory_kind(entry.get("memory_kind", "chat"))
+        content = str(entry.get("content", "")).strip()
+        if not content:
+            return False
+        if memory_kind not in self._assistant_semantic_index_kinds:
+            return False
+        if memory_kind == "chat":
+            return role == "user"
+        return role in ("user", "system")
+
+    def _semantic_metadata_from_entry(self, entry: Dict[str, Any]) -> Dict[str, Any]:
+        role = str(entry.get("role", "")).strip().lower()
+        source = self._normalize_memory_source(entry.get("source", "gui"))
+        memory_kind = self._normalize_memory_kind(entry.get("memory_kind", "chat"))
+        categories = self._normalize_memory_categories(entry.get("categories", []))
+        summary_key = str(entry.get("summary_key", "")).strip().lower()
+        try:
+            importance = int(entry.get("importance", 0) or 0)
+        except Exception:
+            importance = 0
+        try:
+            memory_id = int(entry.get("id") or 0)
+        except Exception:
+            memory_id = 0
+        metadata: Dict[str, Any] = {
+            "user_key": self._assistant_memory_user,
+            "memory_id": memory_id,
+            "role": role,
+            "source": source,
+            "memory_kind": memory_kind,
+            "categories": categories,
+            "importance": max(0, importance),
+        }
+        if summary_key:
+            metadata["summary_key"] = summary_key
+        return metadata
+
+    def _index_semantic_memory_entry(self, entry: Dict[str, Any]) -> bool:
+        if not self._assistant_semantic_memory_enabled:
+            return False
+        if not self._should_index_semantic_entry(entry):
+            return False
+        try:
+            memory_id = int(entry.get("id") or 0)
+        except Exception:
+            memory_id = 0
+        if memory_id <= 0:
+            return False
+
+        manager = self._get_semantic_memory_manager()
+        if manager is None:
+            return False
+
+        try:
+            manager.upsert_memory_point(
+                memory_id=memory_id,
+                user_key=self._assistant_memory_user,
+                text=self._collapse_text(str(entry.get("content", ""))),
+                metadata=self._semantic_metadata_from_entry(entry),
+            )
+            return True
+        except Exception as exc:
+            self._append_activity(f"Semantic memory upsert failed for #{memory_id}: {exc}", level="warning")
+            return False
+
+    def _index_semantic_memory_entry_async(self, entry: Dict[str, Any]) -> None:
+        if not self._assistant_semantic_memory_enabled:
+            return
+        if not entry:
+            return
+
+        def worker() -> None:
+            self._index_semantic_memory_entry(entry)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _delete_semantic_memory_entry(self, memory_id: int) -> None:
+        if not self._assistant_semantic_memory_enabled:
+            return
+        manager = self._get_semantic_memory_manager()
+        if manager is None:
+            return
+        try:
+            manager.delete_memory_point(memory_id=memory_id, user_key=self._assistant_memory_user)
+        except Exception as exc:
+            self._append_activity(f"Semantic memory delete failed for #{memory_id}: {exc}", level="warning")
+
+    def _delete_semantic_memory_entry_async(self, memory_id: int) -> None:
+        if not self._assistant_semantic_memory_enabled:
+            return
+
+        def worker() -> None:
+            self._delete_semantic_memory_entry(memory_id)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _clear_semantic_memory(self) -> None:
+        if not self._assistant_semantic_memory_enabled:
+            return
+        manager = self._get_semantic_memory_manager()
+        if manager is None:
+            return
+        try:
+            manager.clear_user_points(
+                user_key=self._assistant_memory_user,
+                memory_kinds=self._assistant_semantic_index_kinds,
+            )
+        except Exception as exc:
+            self._append_activity(f"Semantic memory clear failed: {exc}", level="warning")
+
+    def _clear_semantic_memory_async(self) -> None:
+        if not self._assistant_semantic_memory_enabled:
+            return
+
+        def worker() -> None:
+            self._clear_semantic_memory()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _get_semantic_memory_candidates(self, prompt: str, limit: int) -> List[Dict[str, Any]]:
+        if not self._assistant_semantic_memory_enabled:
+            return []
+        clean_prompt = self._collapse_text(prompt)
+        if not clean_prompt:
+            return []
+
+        manager = self._get_semantic_memory_manager()
+        if manager is None:
+            return []
+
+        safe_limit = max(1, min(int(limit), 30))
+        try:
+            hits = manager.search_memory_points(
+                query=clean_prompt,
+                user_key=self._assistant_memory_user,
+                limit=safe_limit,
+                memory_kinds=self._assistant_semantic_index_kinds,
+            )
+        except Exception as exc:
+            self._append_activity(f"Semantic memory search failed: {exc}", level="warning")
+            return []
+
+        cache_snapshot = self._get_memory_cache_snapshot()
+        cache_by_id: Dict[int, Dict[str, Any]] = {}
+        for row in cache_snapshot:
+            try:
+                row_id = int(row.get("id") or 0)
+            except Exception:
+                row_id = 0
+            if row_id > 0:
+                cache_by_id[row_id] = row
+
+        resolved: List[Dict[str, Any]] = []
+        for hit in hits:
+            score = float(hit.get("score", 0.0) or 0.0)
+            if score < self._assistant_semantic_min_score:
+                continue
+
+            metadata = hit.get("metadata") if isinstance(hit.get("metadata"), dict) else {}
+            try:
+                memory_id = int(metadata.get("memory_id", 0) or 0)
+            except Exception:
+                memory_id = 0
+
+            row = cache_by_id.get(memory_id)
+            if row is not None:
+                resolved_row = dict(row)
+                resolved_row["_semantic_score"] = score
+                resolved.append(resolved_row)
+                continue
+
+            fallback_text = self._collapse_text(str(hit.get("text", "") or ""))
+            if not fallback_text:
+                continue
+            try:
+                fallback_importance = int(metadata.get("importance", 0) or 0)
+            except Exception:
+                fallback_importance = 0
+            fallback_row = {
+                "id": memory_id if memory_id > 0 else None,
+                "role": str(metadata.get("role", "system")).strip().lower() or "system",
+                "content": fallback_text,
+                "source": self._normalize_memory_source(metadata.get("source", "memory")),
+                "memory_kind": self._normalize_memory_kind(metadata.get("memory_kind", "fact")),
+                "categories": self._normalize_memory_categories(metadata.get("categories", [])),
+                "summary_key": str(metadata.get("summary_key", "")).strip().lower(),
+                "importance": max(0, fallback_importance),
+                "metadata": metadata,
+                "_semantic_score": score,
+                "created_at": None,
+            }
+            resolved.append(fallback_row)
+        return resolved
+
+    def _bootstrap_semantic_index_async(self) -> None:
+        if not self._assistant_semantic_memory_enabled or not self._assistant_memory_enabled:
+            return
+
+        def worker() -> None:
+            try:
+                snapshot = self._get_memory_cache_snapshot()
+                if not snapshot:
+                    return
+                candidates = snapshot[-self._assistant_semantic_bootstrap_limit :]
+                indexed_count = 0
+                for entry in candidates:
+                    if not self._should_index_semantic_entry(entry):
+                        continue
+                    if self._index_semantic_memory_entry(entry):
+                        indexed_count += 1
+                if indexed_count > 0:
+                    self._append_activity(
+                        f"Semantic memory bootstrap indexed {indexed_count} entries.",
+                        level="info",
+                    )
+            except Exception as exc:
+                self._append_activity(f"Semantic memory bootstrap failed: {exc}", level="warning")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _refresh_last_assistant_response_from_cache(self) -> None:
+        cache_rows = self._get_memory_cache_snapshot()
+        for item in reversed(cache_rows):
+            role = str(item.get("role", "")).strip().lower()
+            content = str(item.get("content", "")).strip()
+            if role == "assistant" and content:
+                self._last_assistant_response = content
+                return
+        self._last_assistant_response = ""
+
+    def _ensure_assistant_memory_table(self) -> None:
+        session = get_sync_session()
+        try:
+            bind = session.get_bind()
+            AssistantMemory.__table__.create(bind=bind, checkfirst=True)
+        finally:
+            session.close()
+
+    def _ensure_assistant_settings_table(self) -> None:
+        session = get_sync_session()
+        try:
+            bind = session.get_bind()
+            AssistantSetting.__table__.create(bind=bind, checkfirst=True)
+        finally:
+            session.close()
+
+    def _load_automation_templates(self) -> None:
+        raw = self._get_assistant_setting(self.AUTOMATION_TEMPLATES_SETTING_KEY) or ""
+        templates: List[Dict[str, Any]] = []
+        if raw:
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, list):
+                    templates = [t for t in parsed if isinstance(t, dict)]
+            except Exception:
+                templates = []
+        with self._automation_templates_lock:
+            self._automation_templates = templates[:100]
+
+    def _save_automation_templates(self) -> None:
+        with self._automation_templates_lock:
+            payload = json.dumps(self._automation_templates[:100])
+        self._set_assistant_setting(self.AUTOMATION_TEMPLATES_SETTING_KEY, payload)
+
+    def add_automation_template(self, template: Dict[str, Any]) -> bool:
+        pattern = str(template.get("pattern", "")).strip()
+        tool = str(template.get("tool", "")).strip()
+        action = str(template.get("action", "")).strip()
+        if not pattern or not tool:
+            return False
+        record = {
+            "pattern": pattern,
+            "tool": tool,
+            "action": action,
+            "application": str(template.get("application", "")).strip(),
+            "app_group": str(template.get("app_group", "app")).strip(),
+        }
+        with self._automation_templates_lock:
+            for t in self._automation_templates:
+                if t.get("pattern") == record["pattern"] and t.get("tool") == record["tool"] and t.get("action") == record["action"]:
+                    return False
+            self._automation_templates.append(record)
+        try:
+            self._save_automation_templates()
+        except Exception:
+            pass
+        return True
+
+    def _match_template(self, text: str) -> Optional[Dict[str, Any]]:
+        payload = (text or "").strip()
+        if not payload:
+            return None
+        with self._automation_templates_lock:
+            templates = list(self._automation_templates)
+        for t in templates:
+            try:
+                m = re.search(t.get("pattern", ""), payload, flags=re.IGNORECASE)
+            except Exception:
+                continue
+            if not m:
+                continue
+            app_group = str(t.get("app_group", "app")).strip() or "app"
+            app = str(m.group(app_group)) if app_group in m.groupdict() else str(t.get("application", ""))
+            tool = str(t.get("tool", "")).strip()
+            action = str(t.get("action", "")).strip()
+            params: Dict[str, Any] = {}
+            if tool == "open_app":
+                params = {"application": app}
+                return {"tool": "open_app", "arguments": params}
+            if tool == "desktop":
+                params = {"application": app} if action in ("close_application",) else {}
+                return {"tool": "desktop", "action": action, "params": params}
+        return None
+
+    def _get_assistant_setting(self, key: str) -> Optional[str]:
+        if not self._assistant_settings_enabled:
+            return None
+        clean_key = str(key or "").strip()
+        if not clean_key:
+            return None
+        session = get_sync_session()
+        try:
+            row = (
+                session.query(AssistantSetting)
+                .filter(
+                    AssistantSetting.user_key == self._assistant_memory_user,
+                    AssistantSetting.key == clean_key,
+                )
+                .first()
+            )
+            return str(row.value) if row is not None else None
+        finally:
+            session.close()
+
+    def _set_assistant_setting(self, key: str, value: str) -> bool:
+        if not self._assistant_settings_enabled:
+            return False
+        clean_key = str(key or "").strip()
+        if not clean_key:
+            return False
+        clean_value = str(value or "")
+        session = get_sync_session()
+        try:
+            row = (
+                session.query(AssistantSetting)
+                .filter(
+                    AssistantSetting.user_key == self._assistant_memory_user,
+                    AssistantSetting.key == clean_key,
+                )
+                .first()
+            )
+            if row is None:
+                row = AssistantSetting(user_key=self._assistant_memory_user, key=clean_key, value=clean_value)
+                session.add(row)
+            else:
+                row.value = clean_value
+            session.commit()
+            return True
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    def _load_saved_voice_access_key(self) -> None:
+        value = self._get_assistant_setting(self.VOICE_ACCESS_KEY_SETTING_KEY)
+        self._saved_voice_access_key = value or ""
+
+    def _load_assistant_routing_debug(self) -> None:
+        value = self._get_assistant_setting(self.ROUTING_DEBUG_SETTING_KEY)
+        if value is None:
+            return
+        parsed = self._parse_bool_value(value)
+        if parsed is None:
+            return
+        self._assistant_routing_debug = parsed
+
+    def _load_assistant_memory_unrestricted(self) -> None:
+        value = self._get_assistant_setting(self.MEMORY_UNRESTRICTED_SETTING_KEY)
+        if value is None:
+            return
+        parsed = self._parse_bool_value(value)
+        if parsed is None:
+            return
+        self._assistant_memory_unrestricted = parsed
+
+    @staticmethod
+    def _parse_bool_value(value: Any) -> Optional[bool]:
+        if value is None:
+            return None
+        lowered = str(value).strip().lower()
+        if lowered in ("1", "true", "yes", "on"):
+            return True
+        if lowered in ("0", "false", "no", "off"):
+            return False
+        return None
+
+    def _load_assistant_history_from_store(self) -> None:
+        session = get_sync_session()
+        try:
+            rows = (
+                session.query(AssistantMemory)
+                .filter(AssistantMemory.user_key == self._assistant_memory_user)
+                .order_by(AssistantMemory.id.desc())
+                .limit(self._assistant_memory_cache_limit)
+                .all()
+            )
+        finally:
+            session.close()
+
+        rows = list(reversed(rows))
+        cache_rows: List[Dict[str, Any]] = []
+        for row in rows:
+            rendered = self._memory_cache_entry_from_row(row)
+            if rendered is not None:
+                cache_rows.append(rendered)
+
+        self._set_memory_cache(cache_rows)
+
+        loaded: List[Dict[str, Any]] = []
+        for item in cache_rows:
+            role = str(item.get("role", "")).strip().lower()
+            source = str(item.get("source", "gui")).strip().lower() or "gui"
+            memory_kind = self._normalize_memory_kind(item.get("memory_kind", "chat"))
+            content = str(item.get("content", "")).strip()
+            if role not in ("user", "assistant", "system") or not content:
+                continue
+            if memory_kind != "chat" or source == "memory":
+                continue
+            loaded.append(
+                {
+                    "role": role,
+                    "content": content,
+                    "source": source,
+                }
+            )
+
+        loaded = loaded[-self.ASSISTANT_HISTORY_LIMIT :]
+        with self._assistant_history_lock:
+            self._assistant_history = loaded
+        self._last_assistant_response = ""
+        for item in reversed(self._assistant_history):
+            if item.get("role") == "assistant":
+                self._last_assistant_response = item.get("content", "")
+                break
+        self._assistant_last_summary_user_count = sum(
+            1
+            for item in cache_rows
+            if str(item.get("role", "")).strip().lower() == "user"
+            and self._normalize_memory_kind(item.get("memory_kind", "chat")) == "chat"
+        )
+        self._refresh_onboarding_profile_from_cache()
+
+    def _refresh_onboarding_profile_from_cache(self) -> None:
+        if not self._assistant_memory_enabled:
+            with self._onboarding_profile_lock:
+                current = dict(self._onboarding_profile)
+                self._onboarding_profile = current
+                self._onboarding_completed = self._onboarding_completed_from_profile(current)
+            return
+
+        profile = self._empty_onboarding_profile()
+        cache_rows = list(reversed(self._get_memory_cache_snapshot()))  # newest first
+        seen_fields: set[str] = set()
+        for row in cache_rows:
+            if self._normalize_memory_kind(row.get("memory_kind", "chat")) != "summary":
+                continue
+            summary_key = str(row.get("summary_key", "")).strip().lower()
+            field = self._onboarding_field_from_summary_key(summary_key)
+            if field not in profile:
+                continue
+            if field in seen_fields:
+                continue
+            raw_content = str(row.get("content", "")).strip()
+            if not raw_content:
+                continue
+            if field == "tone":
+                profile[field] = self._normalize_onboarding_tone(raw_content)
+            elif field == "goals":
+                profile[field] = self._normalize_onboarding_goals(raw_content)
+            else:
+                profile[field] = self._normalize_onboarding_text(raw_content)
+            if profile[field]:
+                seen_fields.add(field)
+            if len(seen_fields) >= len(self.ONBOARDING_REQUIRED_FIELDS):
+                break
+
+        completed = self._onboarding_completed_from_profile(profile)
+        with self._onboarding_profile_lock:
+            self._onboarding_profile = profile
+            self._onboarding_completed = completed
+
+    def _upsert_onboarding_summary_field(
+        self,
+        field: str,
+        content: str,
+        categories: List[str],
+        importance: int = 3,
+    ) -> None:
+        if not self._assistant_memory_enabled:
+            return
+
+        summary_key = self._onboarding_summary_key(field)
+        clean_content = self._collapse_text(content)
+        clean_categories = self._normalize_memory_categories(categories)
+        clean_importance = max(0, int(importance or 0))
+        if not summary_key or not clean_content:
+            return
+
+        metadata = {
+            "source": "memory",
+            "memory_kind": "summary",
+            "categories": clean_categories,
+            "summary_key": summary_key,
+            "importance": clean_importance,
+        }
+
+        existing_entry: Optional[Dict[str, Any]] = None
+        for row in reversed(self._get_memory_cache_snapshot()):
+            if self._normalize_memory_kind(row.get("memory_kind", "chat")) != "summary":
+                continue
+            if str(row.get("summary_key", "")).strip().lower() != summary_key:
+                continue
+            existing_entry = row
+            break
+
+        if existing_entry is not None:
+            existing_content = self._collapse_text(str(existing_entry.get("content", "")))
+            if existing_content == clean_content:
+                return
+            existing_id = int(existing_entry.get("id") or 0)
+            if existing_id > 0:
+                self._update_assistant_memory_entry(existing_id, clean_content, metadata)
+                return
+
+        self._persist_assistant_memory(
+            role="system",
+            content=clean_content,
+            source="memory",
+            memory_kind="summary",
+            categories=clean_categories,
+            importance=clean_importance,
+            summary_key=summary_key,
+        )
+
+    def get_onboarding_profile(self) -> Dict[str, Any]:
+        if self._assistant_memory_enabled:
+            self._refresh_onboarding_profile_from_cache()
+        with self._onboarding_profile_lock:
+            profile = dict(self._onboarding_profile)
+            completed = bool(self._onboarding_completed)
+        return {
+            "completed": completed,
+            "profile": profile,
+            "persistent": self._assistant_memory_enabled,
+        }
+
+    def save_onboarding_profile(self, profile: Dict[str, Any]) -> Dict[str, Any]:
+        if not isinstance(profile, dict):
+            raise ValueError("profile must be a JSON object")
+
+        with self._onboarding_profile_lock:
+            merged_profile = dict(self._onboarding_profile)
+
+        if "name" in profile:
+            merged_profile["name"] = self._normalize_onboarding_text(profile.get("name"), max_chars=180)
+        if "goals" in profile:
+            merged_profile["goals"] = self._normalize_onboarding_goals(profile.get("goals"))
+        if "routine" in profile:
+            merged_profile["routine"] = self._normalize_onboarding_text(profile.get("routine"), max_chars=600)
+        if "focus" in profile:
+            merged_profile["focus"] = self._normalize_onboarding_text(profile.get("focus"), max_chars=300)
+        if "tone" in profile:
+            merged_profile["tone"] = self._normalize_onboarding_tone(profile.get("tone"))
+
+        if not merged_profile.get("tone"):
+            merged_profile["tone"] = self.ONBOARDING_PROFILE_DEFAULT_TONE
+
+        completed = self._onboarding_completed_from_profile(merged_profile)
+
+        with self._onboarding_profile_lock:
+            self._onboarding_profile = merged_profile
+            self._onboarding_completed = completed
+
+        if self._assistant_memory_enabled:
+            self._upsert_onboarding_summary_field(
+                field="name",
+                content=merged_profile.get("name", ""),
+                categories=["identity", "profile"],
+                importance=3,
+            )
+            self._upsert_onboarding_summary_field(
+                field="goals",
+                content=merged_profile.get("goals", ""),
+                categories=["goals", "profile"],
+                importance=3,
+            )
+            self._upsert_onboarding_summary_field(
+                field="routine",
+                content=merged_profile.get("routine", ""),
+                categories=["habits", "schedule", "profile"],
+                importance=2,
+            )
+            self._upsert_onboarding_summary_field(
+                field="focus",
+                content=merged_profile.get("focus", ""),
+                categories=["work", "projects", "profile"],
+                importance=3,
+            )
+            self._upsert_onboarding_summary_field(
+                field="tone",
+                content=merged_profile.get("tone", ""),
+                categories=["preferences", "profile"],
+                importance=2,
+            )
+
+            summary_bits: List[str] = []
+            if merged_profile.get("name"):
+                summary_bits.append(f"Name: {merged_profile['name']}")
+            if merged_profile.get("goals"):
+                summary_bits.append(f"Goals: {merged_profile['goals']}")
+            if merged_profile.get("routine"):
+                summary_bits.append(f"Routine: {merged_profile['routine']}")
+            if merged_profile.get("focus"):
+                summary_bits.append(f"Work/study focus: {merged_profile['focus']}")
+            if merged_profile.get("tone"):
+                summary_bits.append(f"Preferred tone: {merged_profile['tone']}")
+            if summary_bits:
+                self._upsert_onboarding_summary_field(
+                    field="profile",
+                    content=" | ".join(summary_bits),
+                    categories=["profile", "identity", "goals", "work", "preferences"],
+                    importance=4,
+                )
+            self._refresh_onboarding_profile_from_cache()
+
+        if self._assistant_memory_enabled:
+            if completed:
+                self._append_activity("Onboarding profile saved.", level="success")
+            else:
+                self._append_activity("Onboarding profile saved (incomplete).", level="info")
+        else:
+            self._append_activity(
+                "Onboarding profile saved for this session only. PostgreSQL is unavailable.",
+                level="warning",
+            )
+
+        return {
+            "completed": completed,
+            "profile": dict(merged_profile),
+            "persistent": self._assistant_memory_enabled,
+        }
+
+    def _build_onboarding_profile_context(self) -> str:
+        with self._onboarding_profile_lock:
+            profile = dict(self._onboarding_profile)
+            completed = bool(self._onboarding_completed)
+
+        if not any(self._collapse_text(profile.get(field, "")) for field in self.ONBOARDING_REQUIRED_FIELDS):
+            return ""
+
+        lines: List[str] = []
+        if profile.get("name"):
+            lines.append(f"- Name: {profile['name']}")
+        if profile.get("goals"):
+            lines.append(f"- Goals: {profile['goals']}")
+        if profile.get("routine"):
+            lines.append(f"- Daily routine: {profile['routine']}")
+        if profile.get("focus"):
+            lines.append(f"- Work/study focus: {profile['focus']}")
+        if profile.get("tone"):
+            lines.append(f"- Preferred response tone: {profile['tone']}")
+
+        if not lines:
+            return ""
+        completion_label = "complete" if completed else "partial"
+        return (
+            "You are given a structured onboarding profile for this user.\n"
+            f"Treat it as persistent context ({completion_label}).\n"
+            "When helpful, adapt phrasing and prioritization to match it.\n"
+            "Onboarding profile:\n"
+            + "\n".join(lines)
+        )
+
+    def get_runtime_metrics(self) -> Dict[str, Any]:
+        queue_depth = self.event_bus.event_queue.qsize() if self.event_bus is not None else 0
+        return {
+            "event_bus_running": self.event_bus is not None,
+            "queue_depth": queue_depth,
+            "last_event": self._last_event,
+            "event_count": self._new_event_counter,
+        }
+
+    def get_state(self) -> Dict[str, Any]:
+        with self._activity_lock:
+            activity_tail = self._activity[-250:]
+        with self._pending_voice_lock:
+            pending_count = len(self._pending_voice_prompts)
+        with self._assistant_lock:
+            assistant_running = self._assistant_running
+        with self._assistant_history_lock:
+            history_messages = len(self._assistant_history)
+        ui_history = self.get_recent_assistant_history(limit=self.ASSISTANT_UI_HISTORY_WINDOW)
+        onboarding_state = self.get_onboarding_profile()
+
+        return {
+            "health": self._last_health_results.copy(),
+            "runtime": self.get_runtime_metrics(),
+            "activity": activity_tail,
+            "assistant": {
+                "base_url": self._assistant_llm_label(),
+                "model": self._assistant_model_label(),
+                "provider": self._assistant_llm_mode,
+                "capability_level": self._system_profile.get("capability_level"),
+                "routing_debug": self._assistant_routing_debug,
+                "running": assistant_running,
+                "use_persona": self._assistant_use_persona,
+                "last_response": self._last_assistant_response,
+                "history_messages": history_messages,
+                "recent_history": ui_history,
+                "memory_persistent": self._assistant_memory_enabled,
+                "semantic_memory_enabled": self._assistant_semantic_memory_enabled,
+            },
+            "voice": {
+                "running": self._voice_running,
+                "status": self._voice_status,
+                "pending_count": pending_count,
+                "auto_send": self._voice_auto_send,
+                "speak_reply": self._voice_speak_reply,
+                "tts_backend": self._tts_backend,
+                "announce_on_start": self._voice_announce_on_start,
+            },
+            "persona_defaults": self.default_persona_values(),
+            "onboarding": onboarding_state,
+        }
+
+    def set_assistant_options(
+        self,
+        use_persona: Optional[bool] = None,
+        routing_debug: Optional[bool] = None,
+        memory_unrestricted: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        if use_persona is not None:
+            self._assistant_use_persona = bool(use_persona)
+        if routing_debug is not None:
+            self._assistant_routing_debug = bool(routing_debug)
+            if self._assistant_settings_enabled:
+                self._set_assistant_setting(
+                    self.ROUTING_DEBUG_SETTING_KEY,
+                    "true" if self._assistant_routing_debug else "false",
+                )
+        if memory_unrestricted is not None:
+            self._assistant_memory_unrestricted = bool(memory_unrestricted)
+            if self._assistant_settings_enabled:
+                self._set_assistant_setting(
+                    self.MEMORY_UNRESTRICTED_SETTING_KEY,
+                    "true" if self._assistant_memory_unrestricted else "false",
+                )
+        return {
+            "use_persona": self._assistant_use_persona,
+            "routing_debug": self._assistant_routing_debug,
+            "memory_unrestricted": self._assistant_memory_unrestricted,
+        }
+
+    def get_recent_assistant_history(self, limit: int = 60) -> List[Dict[str, Any]]:
+        safe_limit = max(1, min(int(limit), 500))
+        if not self._assistant_memory_enabled:
+            return self._recent_history_from_memory(safe_limit)
+
+        cache_rows = self._get_memory_cache_snapshot()[-safe_limit:]
+        history_rows: List[Dict[str, Any]] = []
+        for row in cache_rows:
+            role = str(row.get("role", "")).strip().lower()
+            content = str(row.get("content", "")).strip()
+            if role not in ("user", "assistant", "system") or not content:
+                continue
+            source = self._normalize_memory_source(row.get("source", "gui"))
+            memory_kind = self._normalize_memory_kind(row.get("memory_kind", "chat"))
+            if memory_kind != "chat" or source == "memory":
+                continue
+            created_at = row.get("created_at")
+            timestamp = created_at.strftime("%H:%M:%S") if isinstance(created_at, datetime) else ""
+            history_rows.append(
+                {
+                    "role": role,
+                    "content": content,
+                    "source": source,
+                    "timestamp": timestamp,
+                }
+            )
+        return history_rows
+
+    def list_assistant_memory(
+        self,
+        limit: int = 200,
+        search: str = "",
+        role: Optional[str] = None,
+        source: Optional[str] = None,
+        memory_kind: Optional[str] = None,
+        category: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        safe_limit = max(1, min(int(limit), 1000))
+        clean_search = (search or "").strip()
+        clean_role = (role or "").strip().lower()
+        clean_source = (source or "").strip().lower()
+        clean_kind = (memory_kind or "").strip().lower()
+        clean_category = re.sub(r"[^a-z0-9_]+", "_", (category or "").strip().lower()).strip("_")
+
+        if clean_role and clean_role not in ("user", "assistant", "system"):
+            raise ValueError("role must be one of: user, assistant, system")
+        if clean_source and clean_source not in self.MEMORY_SOURCE_VALUES:
+            raise ValueError("source must be one of: gui, voice, memory")
+        if clean_kind and clean_kind not in self.MEMORY_KIND_VALUES:
+            raise ValueError("memory_kind must be one of: chat, fact, summary")
+
+        if not self._assistant_memory_enabled:
+            rows = self._recent_history_from_memory(limit=safe_limit)
+            filtered: List[Dict[str, Any]] = []
+            for idx, row in enumerate(reversed(rows), start=1):
+                row_role = str(row.get("role", "")).strip().lower()
+                row_source = self._normalize_memory_source(row.get("source", "gui"))
+                row_content = str(row.get("content", ""))
+                row_kind = "chat"
+                row_categories = self._categorize_text(row_content) if row_role == "user" else []
+                if clean_role and row_role != clean_role:
+                    continue
+                if clean_source and row_source != clean_source:
+                    continue
+                if clean_kind and row_kind != clean_kind:
+                    continue
+                if clean_category and clean_category not in row_categories:
+                    continue
+                if clean_search and clean_search.lower() not in row_content.lower():
+                    continue
+                filtered.append(
+                    {
+                        "id": None,
+                        "local_id": idx,
+                        "role": row_role,
+                        "source": row_source,
+                        "memory_kind": row_kind,
+                        "categories": row_categories,
+                        "summary_key": "",
+                        "importance": 0,
+                        "content": row_content,
+                        "preview": row_content[:220],
+                        "created_at": str(row.get("timestamp", "")),
+                        "metadata": {"source": row_source, "memory_kind": row_kind, "categories": row_categories},
+                    }
+                )
+            return {"items": filtered, "count": len(filtered), "persistent": False}
+
+        rows = list(reversed(self._get_memory_cache_snapshot()))
+        items: List[Dict[str, Any]] = []
+        for row in rows:
+            row_role = str(row.get("role", "")).strip().lower()
+            row_source = self._normalize_memory_source(row.get("source", "gui"))
+            row_kind = self._normalize_memory_kind(row.get("memory_kind", "chat"))
+            row_categories = self._normalize_memory_categories(row.get("categories", []))
+            row_content = str(row.get("content", "")).strip()
+            if row_role not in ("user", "assistant", "system") or not row_content:
+                continue
+            if clean_role and row_role != clean_role:
+                continue
+            if clean_source and row_source != clean_source:
+                continue
+            if clean_kind and row_kind != clean_kind:
+                continue
+            if clean_category and clean_category not in row_categories:
+                continue
+            if clean_search and clean_search.lower() not in row_content.lower():
+                continue
+            created_at = row.get("created_at")
+            try:
+                row_importance = int(row.get("importance", 0) or 0)
+            except Exception:
+                row_importance = 0
+            items.append(
+                {
+                    "id": row.get("id"),
+                    "role": row_role,
+                    "source": row_source,
+                    "memory_kind": row_kind,
+                    "categories": row_categories,
+                    "summary_key": str(row.get("summary_key", "")).strip().lower(),
+                    "importance": row_importance,
+                    "content": row_content,
+                    "preview": row_content[:220],
+                    "created_at": created_at.isoformat() if isinstance(created_at, datetime) else "",
+                    "metadata": row.get("metadata") if isinstance(row.get("metadata"), dict) else {},
+                }
+            )
+            if len(items) >= safe_limit:
+                break
+        return {"items": items, "count": len(items), "persistent": True}
+
+    def delete_assistant_memory_entry(self, memory_id: int) -> Dict[str, Any]:
+        try:
+            clean_id = int(memory_id)
+        except Exception as exc:
+            raise ValueError("memory_id must be an integer") from exc
+        if clean_id <= 0:
+            raise ValueError("memory_id must be a positive integer")
+        if not self._assistant_memory_enabled:
+            return {"deleted": False, "memory_id": clean_id, "persistent": False}
+
+        session = get_sync_session()
+        try:
+            deleted = (
+                session.query(AssistantMemory)
+                .filter(
+                    AssistantMemory.user_key == self._assistant_memory_user,
+                    AssistantMemory.id == clean_id,
+                )
+                .delete(synchronize_session=False)
+            )
+            session.commit()
+        except Exception as exc:
+            session.rollback()
+            self._assistant_memory_enabled = False
+            self._append_activity(f"Assistant memory delete failed: {exc}", level="error")
+            return {"deleted": False, "memory_id": clean_id, "persistent": False}
+        finally:
+            session.close()
+
+        if deleted:
+            with self._assistant_memory_cache_lock:
+                self._assistant_memory_cache = [
+                    row for row in self._assistant_memory_cache if int(row.get("id") or -1) != clean_id
+                ]
+            self._delete_semantic_memory_entry_async(clean_id)
+            self._refresh_last_assistant_response_from_cache()
+            self._append_activity(f"Assistant memory entry deleted: #{clean_id}")
+        else:
+            self._append_activity(f"Assistant memory entry not found: #{clean_id}")
+        return {"deleted": bool(deleted), "memory_id": clean_id, "persistent": True}
+
+    def clear_assistant_memory(self) -> Dict[str, Any]:
+        if not self._assistant_memory_enabled:
+            with self._assistant_memory_cache_lock:
+                self._assistant_memory_cache = []
+            self._clear_semantic_memory_async()
+            self._assistant_last_summary_user_count = 0
+            with self._onboarding_profile_lock:
+                self._onboarding_profile = self._empty_onboarding_profile()
+                self._onboarding_completed = False
+            return {"cleared": True, "deleted_count": 0, "persistent": False}
+
+        session = get_sync_session()
+        try:
+            deleted_count = (
+                session.query(AssistantMemory)
+                .filter(AssistantMemory.user_key == self._assistant_memory_user)
+                .delete(synchronize_session=False)
+            )
+            session.commit()
+        except Exception as exc:
+            session.rollback()
+            self._assistant_memory_enabled = False
+            self._append_activity(f"Assistant memory clear failed: {exc}", level="error")
+            return {"cleared": False, "deleted_count": 0, "persistent": False}
+        finally:
+            session.close()
+
+        with self._assistant_memory_cache_lock:
+            self._assistant_memory_cache = []
+        with self._assistant_history_lock:
+            self._assistant_history = []
+        self._clear_semantic_memory_async()
+        self._assistant_last_summary_user_count = 0
+        with self._onboarding_profile_lock:
+            self._onboarding_profile = self._empty_onboarding_profile()
+            self._onboarding_completed = False
+        self._refresh_last_assistant_response_from_cache()
+        self._append_activity("All long-term assistant memory was deleted.")
+        return {"cleared": True, "deleted_count": int(deleted_count), "persistent": True}
+
+    def reset_assistant_session(self) -> Dict[str, Any]:
+        with self._assistant_history_lock:
+            self._assistant_history = []
+        self._last_assistant_response = ""
+        self._append_activity("Assistant session context cleared. Long-term memory preserved.")
+        return {"cleared": True, "memory_preserved": True}
+
+    def clear_assistant_context(self) -> Dict[str, Any]:
+        session_result = self.reset_assistant_session()
+        store_result = self.clear_assistant_memory()
+        return {
+            "cleared": bool(session_result.get("cleared")),
+            "store_cleared": bool(store_result.get("cleared") and store_result.get("persistent")),
+            "deleted_count": int(store_result.get("deleted_count", 0)),
+        }
+
+    def capture_memory_from_chat(self, prompt: str, persona_role: Optional[str] = None) -> Dict[str, Any]:
+        clean_prompt = (prompt or "").strip()
+        if not clean_prompt:
+            raise ValueError("Prompt is required.")
+        role_hint = str(persona_role or "").strip().lower()
+        if role_hint not in ("therapist", "friend", "coach", "assistant", ""):
+            role_hint = "assistant"
+        guidance = ""
+        if role_hint == "therapist":
+            guidance = "Categories: wellbeing, triggers, coping, goals."
+        elif role_hint == "friend":
+            guidance = "Categories: preferences, hobbies, favorites, routines."
+        elif role_hint == "coach":
+            guidance = "Categories: skills, goals, progress, plans."
+        else:
+            guidance = "Categories: preferences, bio, work, goals."
+        system_context = (
+            "Extract structured, concise facts about the USER from the given message.\n"
+            "Return ONLY JSON array: [{\"content\":\"...\",\"categories\":[\"...\"],\"importance\":1-3}].\n"
+            "Keep each fact short (<=160 chars). "
+            + (
+                "Include all details; local-only second brain. "
+                if self._assistant_memory_unrestricted
+                else "Avoid private secrets/credentials. "
+            )
+            + guidance
+        )
+        try:
+            chunks: List[str] = []
+            for chunk in self.local_llm.generate_response(
+                clean_prompt,
+                system_context=system_context,
+                history=None,
+                cancel_event=None,
+            ):
+                chunks.append(chunk)
+                if len("".join(chunks)) > 4000:
+                    break
+            raw = "".join(chunks).strip()
+        except Exception as exc:
+            return {"saved": 0, "error": str(exc)}
+        match = re.search(r"\[[\s\S]*\]", raw)
+        if not match and not self._assistant_memory_unrestricted:
+            return {"saved": 0, "error": "Model did not return JSON array."}
+        if not match and self._assistant_memory_unrestricted:
+            cats = self._categorize_text(clean_prompt) or ["profile"]
+            self._persist_assistant_memory(
+                role="system",
+                content=self._collapse_text(clean_prompt),
+                source="memory",
+                memory_kind="fact",
+                categories=cats,
+                importance=2,
+                summary_key="",
+            )
+            self._append_activity("Captured 1 raw memory fact from chat.", level="success")
+            self._emit("runtime_metrics", self.get_runtime_metrics())
+            return {"saved": 1, "facts": [{"content": clean_prompt, "categories": cats, "importance": 2}], "persona_role": role_hint or "assistant"}
+        snippet = match.group(0)
+        try:
+            data = json.loads(snippet)
+        except Exception as exc:
+            return {"saved": 0, "error": f"Invalid JSON: {exc}"}
+        if not isinstance(data, list):
+            return {"saved": 0, "error": "Expected a JSON array."}
+        saved = 0
+        facts: List[Dict[str, Any]] = []
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            content = str(item.get("content", "")).strip()
+            if not content:
+                continue
+            cats = item.get("categories", [])
+            categories = self._normalize_memory_categories(cats if isinstance(cats, list) else [])
+            try:
+                importance = int(item.get("importance", 1) or 1)
+            except Exception:
+                importance = 1
+            self._persist_assistant_memory(
+                role="system",
+                content=self._collapse_text(content),
+                source="memory",
+                memory_kind="fact",
+                categories=categories,
+                importance=max(0, importance),
+                summary_key="",
+            )
+            saved += 1
+            facts.append({"content": content, "categories": categories, "importance": max(0, importance)})
+        self._append_activity(f"Captured {saved} memory facts from chat.", level="success")
+        self._emit("runtime_metrics", self.get_runtime_metrics())
+        return {"saved": saved, "facts": facts, "persona_role": role_hint or "assistant"}
+
+    def start_memory_session(self, persona_role: Optional[str] = None) -> Dict[str, Any]:
+        """Start an interactive memory learning session where AI asks questions."""
+        role_hint = str(persona_role or "friend").strip().lower()
+        if role_hint not in ("therapist", "friend", "coach"):
+            role_hint = "friend"
+        
+        # Generate initial questions based on persona
+        persona_prompts = {
+            "friend": "As a close friend, ask 3 warm, casual questions to learn about my personality, interests, and daily life. Make it feel natural like catching up.",
+            "therapist": "As a therapist, ask 3 gentle, supportive questions to understand my emotional well-being, stressors, and coping mechanisms. Keep it therapeutic and safe.",
+            "coach": "As a life coach, ask 3 focused questions about my goals, challenges, and progress. Make them action-oriented and motivating."
+        }
+        
+        system_context = (
+            "You are conducting a memory learning session. Return ONLY a JSON array with 3 questions: "
+            "[{\"question\":\"...\",\"category\":\"...\",\"why_asking\":\"...\"}]\n"
+            "Each question should be personal but respectful, with a category (personality, goals, wellbeing, etc.) and brief explanation of why you're asking."
+        )
+        
+        try:
+            chunks: List[str] = []
+            for chunk in self.local_llm.generate_response(
+                persona_prompts[role_hint],
+                system_context=system_context,
+                history=None,
+                cancel_event=None,
+            ):
+                chunks.append(chunk)
+                if len("".join(chunks)) > 2000:
+                    break
+            
+            raw = "".join(chunks).strip()
+            match = re.search(r"\[[\s\S]*\]", raw)
+            
+            if not match:
+                # Fallback questions if AI doesn't return proper JSON
+                fallback_questions = {
+                    "friend": [
+                        {"question": "What's something that always makes you smile, no matter how your day is going?", "category": "joy", "why_asking": "To understand what brings you happiness"},
+                        {"question": "When you have a completely free weekend, how do you usually like to spend it?", "category": "leisure", "why_asking": "To learn about your relaxation preferences"},
+                        {"question": "What's a small thing that people might not notice about you, but you wish they would?", "category": "personality", "why_asking": "To understand your self-perception"}
+                    ],
+                    "therapist": [
+                        {"question": "What helps you feel grounded when you're feeling overwhelmed or stressed?", "category": "coping", "why_asking": "To understand your stress management"},
+                        {"question": "Can you tell me about a time when you felt really proud of how you handled a difficult situation?", "category": "resilience", "why_asking": "To identify your strengths"},
+                        {"question": "What does self-care look like for you, and how often do you make time for it?", "category": "wellbeing", "why_asking": "To understand your self-care practices"}
+                    ],
+                    "coach": [
+                        {"question": "What's a goal you've been thinking about lately, and what's been holding you back from starting?", "category": "goals", "why_asking": "To identify potential obstacles"},
+                        {"question": "When you think about your future, what does success look like to you personally?", "category": "vision", "why_asking": "To understand your definition of success"},
+                        {"question": "What's one skill you'd love to develop, and why is it important to you?", "category": "growth", "why_asking": "To identify learning priorities"}
+                    ]
+                }
+                questions = fallback_questions[role_hint]
+            else:
+                try:
+                    questions = json.loads(match.group(0))
+                    if not isinstance(questions, list) or len(questions) != 3:
+                        questions = fallback_questions[role_hint]
+                except:
+                    questions = fallback_questions[role_hint]
+            
+            return {
+                "session_id": f"memory_session_{int(time.time())}",
+                "persona": role_hint,
+                "questions": questions,
+                "current_question": 0,
+                "status": "active"
+            }
+            
+        except Exception as exc:
+            return {"error": str(exc), "status": "failed"}
+
+    def continue_memory_session(self, session_id: str, answer: str, current_question: int, persona_role: str) -> Dict[str, Any]:
+        """Continue the memory session with user's answer and get next question."""
+        if not answer.strip():
+            return {"error": "Answer is required", "status": "failed"}
+        
+        # First, capture the answer as memory
+        try:
+            # Extract facts from the answer
+            system_context = (
+                "Extract 1-2 key facts about the USER from this answer. Return ONLY JSON array: "
+                "[{\"content\":\"...\",\"categories\":[\"...\"],\"importance\":1-3}]\n"
+                "Keep facts concise (<=120 chars) and relevant to building a personal profile."
+            )
+            
+            chunks: List[str] = []
+            for chunk in self.local_llm.generate_response(
+                answer,
+                system_context=system_context,
+                history=None,
+                cancel_event=None,
+            ):
+                chunks.append(chunk)
+                if len("".join(chunks)) > 1000:
+                    break
+            
+            raw = "".join(chunks).strip()
+            match = re.search(r"\[[\s\S]*\]", raw)
+            
+            saved_facts = []
+            if match:
+                try:
+                    facts = json.loads(match.group(0))
+                    if isinstance(facts, list):
+                        for fact in facts:
+                            if isinstance(fact, dict) and fact.get("content"):
+                                content = str(fact["content"]).strip()
+                                if content:
+                                    categories = fact.get("categories", ["profile"])
+                                    importance = min(3, max(1, int(fact.get("importance", 2))))
+                                    
+                                    self._persist_assistant_memory(
+                                        role="user",
+                                        content=content,
+                                        source="memory_session",
+                                        memory_kind="fact",
+                                        categories=categories if isinstance(categories, list) else ["profile"],
+                                        importance=importance,
+                                        summary_key="",
+                                    )
+                                    saved_facts.append(content)
+                except:
+                    pass
+            
+            # If no facts extracted, save the whole answer
+            if not saved_facts and self._assistant_memory_unrestricted:
+                self._persist_assistant_memory(
+                    role="user",
+                    content=self._collapse_text(answer),
+                    source="memory_session",
+                    memory_kind="fact",
+                    categories=["profile"],
+                    importance=2,
+                    summary_key="",
+                )
+                saved_facts.append(answer[:120] + ("..." if len(answer) > 120 else ""))
+            
+            # Generate follow-up question based on the answer
+            followup_prompts = {
+                "friend": f"Based on this answer: \"{answer[:100]}...\", ask ONE natural follow-up question to learn more about them. Make it conversational and show genuine interest.",
+                "therapist": f"Given this response: \"{answer[:100]}...\", ask ONE gentle, supportive follow-up question that encourages deeper reflection and self-awareness.",
+                "coach": f"Based on this answer: \"{answer[:100]}...\", ask ONE targeted follow-up question that helps identify specific actions, timelines, or next steps."
+            }
+            
+            system_context = (
+                "Return ONLY JSON: {\"question\":\"...\",\"category\":\"...\",\"why_asking\":\"...\"}\n"
+                "Ask ONE thoughtful follow-up question based on their previous answer."
+            )
+            
+            chunks = []
+            for chunk in self.local_llm.generate_response(
+                followup_prompts[persona_role],
+                system_context=system_context,
+                history=None,
+                cancel_event=None,
+            ):
+                chunks.append(chunk)
+                if len("".join(chunks)) > 1500:
+                    break
+            
+            raw = "".join(chunks).strip()
+            match = re.search(r"\{[\s\S]*\}", raw)
+            
+            if match:
+                try:
+                    followup = json.loads(match.group(0))
+                    if isinstance(followup, dict) and followup.get("question"):
+                        return {
+                            "session_id": session_id,
+                            "persona": persona_role,
+                            "next_question": followup,
+                            "current_question": current_question + 1,
+                            "saved_facts": saved_facts,
+                            "status": "active"
+                        }
+                except:
+                    pass
+            
+            # Fallback follow-up if AI fails
+            fallback_followups = {
+                "friend": {"question": "That's really interesting! Can you tell me more about what makes that special to you?", "category": "deeper", "why_asking": "To understand personal significance"},
+                "therapist": {"question": "How does that experience influence the way you approach similar situations now?", "category": "reflection", "why_asking": "To understand learned patterns"},
+                "coach": {"question": "What would be the first small step you'd take to move forward with this?", "category": "action", "why_asking": "To identify concrete next steps"}
+            }
+            
+            return {
+                "session_id": session_id,
+                "persona": persona_role,
+                "next_question": fallback_followups[persona_role],
+                "current_question": current_question + 1,
+                "saved_facts": saved_facts,
+                "status": "active"
+            }
+            
+        except Exception as exc:
+            return {"error": str(exc), "status": "failed"}
+
+    def end_memory_session(self, session_id: str) -> Dict[str, Any]:
+        """End the memory session and return summary."""
+        return {
+            "session_id": session_id,
+            "status": "ended",
+            "message": "Memory learning session completed. I've learned valuable insights about you!"
+        }
+
+    def interrupt_assistant(self) -> Dict[str, Any]:
+        with self._assistant_lock:
+            running = self._assistant_running
+        if not running:
+            return {"interrupted": False, "message": "Assistant is not running."}
+
+        self._assistant_cancel_event.set()
+        self.local_llm.cancel_active_stream()
+        self.cloud_llm.cancel_active_stream()
+        self._emit("assistant_interrupt_requested", {"requested": True})
+        self._append_activity("Assistant interruption requested.")
+        return {"interrupted": True}
+
+    def _get_assistant_history_snapshot(self) -> List[Dict[str, str]]:
+        with self._assistant_history_lock:
+            return list(self._assistant_history[-self._assistant_context_window :])
+
+    @staticmethod
+    def _extract_memory_keywords(prompt: str) -> List[str]:
+        stop_words = {
+            "the",
+            "and",
+            "you",
+            "your",
+            "yours",
+            "with",
+            "this",
+            "that",
+            "from",
+            "have",
+            "about",
+            "would",
+            "should",
+            "could",
+            "what",
+            "when",
+            "where",
+            "which",
+            "who",
+            "whom",
+            "why",
+            "how",
+            "does",
+            "know",
+            "into",
+            "just",
+            "like",
+            "please",
+            "tell",
+            "give",
+            "help",
+            "need",
+            "want",
+        }
+        keywords: List[str] = []
+        for token in re.findall(r"[a-zA-Z0-9']+", (prompt or "").lower()):
+            if len(token) < 3 or token in stop_words:
+                continue
+            if token in keywords:
+                continue
+            keywords.append(token)
+            if len(keywords) >= 8:
+                break
+        return keywords
+
+    @staticmethod
+    def _is_identity_memory_query(prompt: str) -> bool:
+        prompt_lower = (prompt or "").lower()
+        return any(
+            phrase in prompt_lower
+            for phrase in (
+                "know me",
+                "remember me",
+                "who am i",
+                "what do you know about me",
+                "my name",
+                "who i am",
+            )
+        )
+
+    @staticmethod
+    def _response_denies_memory(response: str) -> bool:
+        lowered = (response or "").lower()
+        deny_patterns = (
+            "don't have personal memories",
+            "do not have personal memories",
+            "can't remember",
+            "cannot remember",
+            "brand new conversation",
+            "new conversation",
+            "no memory of previous",
+            "unable to remember past",
+        )
+        return any(pattern in lowered for pattern in deny_patterns)
+
+    @staticmethod
+    def _extract_memory_lines_from_context(memory_context: str) -> List[str]:
+        lines: List[str] = []
+        for raw in (memory_context or "").splitlines():
+            clean = raw.strip()
+            if clean.startswith("- "):
+                lines.append(clean[2:].strip())
+        return lines
+
+    @staticmethod
+    def _compose_memory_recall_reply(memory_lines: List[str]) -> str:
+        if not memory_lines:
+            return ""
+        bullets: List[str] = []
+        for item in memory_lines[:4]:
+            value = item.strip()
+            if not value:
+                continue
+            bullets.append(f"- {value}")
+        if not bullets:
+            return ""
+        return (
+            "Yes, I do know some details you've shared before:\n"
+            + "\n".join(bullets)
+            + "\nIf any of this is outdated, tell me and I'll update it."
+        )
+
+    def _memory_row_matches_query(
+        self,
+        row: Dict[str, Any],
+        prompt_categories: List[str],
+        keywords: List[str],
+    ) -> bool:
+        semantic_score = float(row.get("_semantic_score", 0.0) or 0.0)
+        if semantic_score >= self._assistant_semantic_min_score:
+            return True
+        row_categories = set(self._normalize_memory_categories(row.get("categories", [])))
+        if prompt_categories and row_categories.intersection(prompt_categories):
+            return True
+        if keywords:
+            content_lower = str(row.get("content", "")).lower()
+            if any(word in content_lower for word in keywords):
+                return True
+        return False
+
+    def _memory_row_relevance(
+        self,
+        row: Dict[str, Any],
+        prompt_categories: List[str],
+        keywords: List[str],
+        identity_prompt: bool,
+        recency_rank: int,
+    ) -> int:
+        def _wf(name: str, default: float, min_v: float = 0.0, max_v: float = 2.0) -> float:
+            raw = os.getenv(name)
+            if raw is None or not str(raw).strip():
+                return default
+            try:
+                v = float(str(raw).strip())
+            except Exception:
+                return default
+            return float(min(max(v, min_v), max_v))
+        w_kind = _wf("MEMORY_WEIGHT_KIND", 1.0)
+        w_category = _wf("MEMORY_WEIGHT_CATEGORY", 1.0)
+        w_keywords = _wf("MEMORY_WEIGHT_KEYWORDS", 1.0)
+        w_importance = _wf("MEMORY_WEIGHT_IMPORTANCE", 1.0)
+        w_identity = _wf("MEMORY_WEIGHT_IDENTITY", 1.0)
+        w_semantic = _wf("MEMORY_WEIGHT_SEMANTIC", 1.0)
+        w_recency = _wf("MEMORY_WEIGHT_RECENCY", 1.0)
+        role = str(row.get("role", "")).strip().lower()
+        memory_kind = self._normalize_memory_kind(row.get("memory_kind", "chat"))
+        categories = set(self._normalize_memory_categories(row.get("categories", [])))
+        content_lower = str(row.get("content", "")).lower()
+        try:
+            importance = int(row.get("importance", 0) or 0)
+        except Exception:
+            importance = 0
+
+        score = 0
+        if memory_kind == "fact":
+            score += int(60 * w_kind)
+        elif memory_kind == "summary":
+            score += int(52 * w_kind)
+        elif role == "user":
+            score += int(30 * w_kind)
+        elif role == "system":
+            score += int(22 * w_kind)
+
+        overlap = len(categories.intersection(prompt_categories))
+        score += int(overlap * (18 * w_category))
+
+        keyword_hits = 0
+        for word in keywords:
+            if word in content_lower:
+                keyword_hits += 1
+        score += int(min(20, keyword_hits * int(5 * w_keywords)))
+
+        score += int(min(12, max(0, importance) * int(3 * w_importance)))
+
+        if identity_prompt and (
+            "identity" in categories
+            or "profile" in categories
+            or "my name is" in content_lower
+            or "call me" in content_lower
+        ):
+            score += int(28 * w_identity)
+
+        if memory_kind == "chat" and role == "assistant":
+            score -= 30
+
+        semantic_score = float(row.get("_semantic_score", 0.0) or 0.0)
+        semantic_score = max(0.0, min(1.0, semantic_score))
+        score += int(round(semantic_score * int(38 * w_semantic)))
+
+        # Light recency bonus: rank 0 means newest.
+        score += int(w_recency * max(0, 10 - min(10, recency_rank // 5)))
+        return score
+
+    def _get_memory_candidates(self, prompt: str, limit: int) -> List[Dict[str, Any]]:
+        if not self._assistant_memory_enabled:
+            return []
+
+        safe_limit = max(1, min(int(limit), 40))
+        identity_prompt = self._is_identity_memory_query(prompt)
+        keywords = self._extract_memory_keywords(prompt)
+        prompt_categories = self._categorize_text(prompt)
+        has_query_terms = bool(prompt_categories or keywords or identity_prompt)
+        all_rows = list(reversed(self._get_memory_cache_snapshot()))  # newest first
+        if not all_rows:
+            return []
+
+        indexed_rows: List[Dict[str, Any]] = []
+        for rank, raw in enumerate(all_rows):
+            role = str(raw.get("role", "")).strip().lower()
+            content = self._collapse_text(str(raw.get("content", "")))
+            if role not in ("user", "assistant", "system") or not content:
+                continue
+            summary_key = str(raw.get("summary_key", "")).strip().lower()
+            if summary_key.startswith("onboarding:"):
+                continue
+
+            memory_kind = self._normalize_memory_kind(raw.get("memory_kind", "chat"))
+            source = self._normalize_memory_source(raw.get("source", "gui"))
+            if memory_kind == "chat" and role == "assistant":
+                continue
+
+            categories = self._normalize_memory_categories(raw.get("categories", []))
+            if memory_kind == "chat" and role in ("user", "system") and not categories:
+                categories = self._categorize_text(content)
+
+            row = dict(raw)
+            row["memory_kind"] = memory_kind
+            row["source"] = source
+            row["categories"] = categories
+            row["content"] = content
+            row["_recency_rank"] = rank
+            indexed_rows.append(row)
+
+        semantic_rows = self._get_semantic_memory_candidates(
+            prompt=prompt,
+            limit=max(self._assistant_semantic_top_k, safe_limit),
+        )
+        semantic_by_id: Dict[int, float] = {}
+        semantic_by_content: Dict[str, float] = {}
+        for item in semantic_rows:
+            score = float(item.get("_semantic_score", 0.0) or 0.0)
+            score = max(0.0, min(1.0, score))
+            try:
+                item_id = int(item.get("id") or 0)
+            except Exception:
+                item_id = 0
+            content_key = re.sub(r"\s+", " ", str(item.get("content", "")).strip().lower())
+            if item_id > 0:
+                semantic_by_id[item_id] = max(score, semantic_by_id.get(item_id, 0.0))
+            if content_key:
+                semantic_by_content[content_key] = max(score, semantic_by_content.get(content_key, 0.0))
+
+        indexed_by_id: Dict[int, Dict[str, Any]] = {}
+        indexed_by_content: Dict[str, Dict[str, Any]] = {}
+        for row in indexed_rows:
+            try:
+                row_id = int(row.get("id") or 0)
+            except Exception:
+                row_id = 0
+            content_key = re.sub(r"\s+", " ", str(row.get("content", "")).strip().lower())
+            if row_id > 0:
+                indexed_by_id[row_id] = row
+            if content_key:
+                indexed_by_content[content_key] = row
+
+            boost_score = 0.0
+            if row_id > 0:
+                boost_score = max(boost_score, semantic_by_id.get(row_id, 0.0))
+            if content_key:
+                boost_score = max(boost_score, semantic_by_content.get(content_key, 0.0))
+            if boost_score > 0:
+                row["_semantic_score"] = boost_score
+
+        # Pull in semantic hits that are not in the current SQL cache window.
+        for extra in semantic_rows:
+            content_key = re.sub(r"\s+", " ", str(extra.get("content", "")).strip().lower())
+            try:
+                extra_id = int(extra.get("id") or 0)
+            except Exception:
+                extra_id = 0
+            if extra_id > 0 and extra_id in indexed_by_id:
+                continue
+            if content_key and content_key in indexed_by_content:
+                continue
+            extra_row = dict(extra)
+            extra_row["_recency_rank"] = len(indexed_rows) + len(indexed_by_content) + 1
+            indexed_rows.append(extra_row)
+
+        if not indexed_rows:
+            return []
+
+        summary_rows = [row for row in indexed_rows if row.get("memory_kind") == "summary"]
+        fact_rows = [row for row in indexed_rows if row.get("memory_kind") == "fact"]
+        chat_rows = [
+            row
+            for row in indexed_rows
+            if row.get("memory_kind") == "chat" and str(row.get("role", "")).lower() in ("user", "system")
+        ]
+
+        def _sorted(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+            return sorted(
+                rows,
+                key=lambda row: self._memory_row_relevance(
+                    row,
+                    prompt_categories=prompt_categories,
+                    keywords=keywords,
+                    identity_prompt=identity_prompt,
+                    recency_rank=int(row.get("_recency_rank", 0) or 0),
+                ),
+                reverse=True,
+            )
+
+        selected: List[Dict[str, Any]] = []
+        seen_ids: set[int] = set()
+        seen_content: set[str] = set()
+
+        def _push(
+            rows: List[Dict[str, Any]],
+            require_match: bool = False,
+            max_items: Optional[int] = None,
+        ) -> None:
+            added = 0
+            for row in rows:
+                if len(selected) >= safe_limit:
+                    return
+                if require_match and not self._memory_row_matches_query(row, prompt_categories, keywords):
+                    continue
+
+                content_key = re.sub(r"\s+", " ", str(row.get("content", "")).strip().lower())
+                row_id = int(row.get("id") or 0)
+                if row_id > 0 and row_id in seen_ids:
+                    continue
+                if content_key and content_key in seen_content:
+                    continue
+
+                if row_id > 0:
+                    seen_ids.add(row_id)
+                if content_key:
+                    seen_content.add(content_key)
+                selected.append(row)
+                added += 1
+                if max_items is not None and added >= max_items:
+                    return
+
+        if identity_prompt:
+            identity_structured = [
+                row
+                for row in (fact_rows + summary_rows)
+                if any(cat in set(row.get("categories", [])) for cat in ("identity", "profile"))
+            ]
+            _push(_sorted(identity_structured), max_items=max(2, safe_limit // 2))
+            if len(selected) < safe_limit and has_query_terms:
+                _push(_sorted(fact_rows), require_match=True)
+            if len(selected) < safe_limit and has_query_terms:
+                _push(_sorted(summary_rows), require_match=True)
+        else:
+            if has_query_terms:
+                _push(_sorted(summary_rows), require_match=True)
+                if len(selected) < safe_limit:
+                    _push(_sorted(fact_rows), require_match=True)
+                if len(selected) < safe_limit:
+                    _push(_sorted(chat_rows), require_match=True)
+            else:
+                default_summary = [
+                    row
+                    for row in summary_rows
+                    if any(cat in set(row.get("categories", [])) for cat in ("profile", "identity", "preferences"))
+                ]
+                default_facts = [
+                    row
+                    for row in fact_rows
+                    if any(cat in set(row.get("categories", [])) for cat in ("identity", "preferences", "goals", "work"))
+                ]
+                _push(_sorted(default_summary), max_items=2)
+                if len(selected) < safe_limit:
+                    _push(_sorted(default_facts), max_items=2)
+
+        if len(selected) < safe_limit:
+            _push(_sorted(fact_rows))
+        if len(selected) < safe_limit:
+            _push(_sorted(summary_rows))
+        if len(selected) < safe_limit:
+            _push(chat_rows)
+
+        for row in selected:
+            if "_recency_rank" in row:
+                del row["_recency_rank"]
+        return selected
+
+    def _build_long_term_memory_context(self, prompt: str) -> str:
+        rows = self._get_memory_candidates(prompt, limit=self._assistant_memory_snippet_limit)
+        if not rows:
+            return ""
+
+        lines: List[str] = []
+        total_chars = 0
+        for row in rows:
+            role = str(row.get("role", "")).strip().lower()
+            content = self._collapse_text(str(row.get("content", "")))
+            if role not in ("user", "assistant", "system") or not content:
+                continue
+            summary_key = str(row.get("summary_key", "")).strip().lower()
+            if summary_key.startswith("onboarding:"):
+                continue
+            source = self._normalize_memory_source(row.get("source", "gui"))
+            memory_kind = self._normalize_memory_kind(row.get("memory_kind", "chat"))
+            categories = self._normalize_memory_categories(row.get("categories", []))
+            prefix_parts = [memory_kind, role, source]
+            if categories:
+                prefix_parts.append(",".join(categories[:2]))
+            prefix = f"[{'/'.join(prefix_parts)}]"
+            clipped = content[:260]
+            line = f"- {prefix} {clipped}"
+            if total_chars + len(line) > self._assistant_memory_context_char_limit:
+                break
+            lines.append(line)
+            total_chars += len(line)
+
+        episodes_lines: List[str] = []
+        try:
+            recent_eps = list_episodes(
+                user_key=self._assistant_memory_user,
+                limit=3,
+            )
+            for ep in recent_eps:
+                summary = str(ep.get("summary", "") or "")[:220]
+                ts = str(ep.get("created_at", "") or "")
+                cat = str(ep.get("category", "") or "")
+                et = str(ep.get("event_type", "") or "")
+                episodes_lines.append(f"- [episode {cat or 'life'}/{et or 'event'} @ {ts}] {summary}")
+        except Exception:
+            pass
+
+        if not lines and not episodes_lines:
+            return ""
+        context_parts: List[str] = []
+        context_parts.append("You are given persisted long-term memory snippets about this user from previous conversations.")
+        context_parts.append("Prioritize structured facts/summaries first, then raw snippets when needed.")
+        context_parts.append("Do not claim you cannot remember the user when these snippets are present.")
+        context_parts.append("If memory is incomplete or conflicting, say what you do know and ask a clarifying question.")
+        context_parts.append("Long-term memory about the user:")
+        context_parts.append("\n".join(lines))
+        if episodes_lines:
+            context_parts.append("Recent episodes:")
+            context_parts.append("\n".join(episodes_lines))
+        return "\n".join(context_parts)
+
+    def _recent_history_from_memory(self, limit: int) -> List[Dict[str, Any]]:
+        with self._assistant_history_lock:
+            rows = list(self._assistant_history[-limit:])
+        return [
+            {
+                "role": str(item.get("role", "")),
+                "content": str(item.get("content", "")),
+                "source": self._normalize_memory_source(item.get("source", "gui")),
+                "timestamp": "",
+            }
+            for item in rows
+            if str(item.get("role", "")).strip() in ("user", "assistant", "system")
+            and str(item.get("content", "")).strip()
+        ]
+
+    def _update_assistant_memory_entry(
+        self,
+        memory_id: int,
+        content: str,
+        metadata: Dict[str, Any],
+    ) -> bool:
+        if not self._assistant_memory_enabled:
+            return False
+
+        clean_content = (content or "").strip()
+        if not clean_content:
+            return False
+        try:
+            clean_id = int(memory_id)
+        except Exception:
+            return False
+        if clean_id <= 0:
+            return False
+
+        session = get_sync_session()
+        try:
+            row = (
+                session.query(AssistantMemory)
+                .filter(
+                    AssistantMemory.user_key == self._assistant_memory_user,
+                    AssistantMemory.id == clean_id,
+                )
+                .first()
+            )
+            if row is None:
+                return False
+            row.content = clean_content
+            row.extra_metadata = metadata
+            session.commit()
+            try:
+                session.refresh(row)
+            except Exception:
+                pass
+            rendered = self._memory_cache_entry_from_row(row)
+            if rendered is not None:
+                self._replace_memory_cache_entry(rendered)
+                self._index_semantic_memory_entry_async(rendered)
+            return True
+        except Exception as exc:
+            session.rollback()
+            self._assistant_memory_enabled = False
+            self._append_activity(
+                f"Assistant memory update disabled after DB error: {exc}",
+                level="error",
+            )
+            return False
+        finally:
+            session.close()
+
+    def _persist_assistant_memory(
+        self,
+        role: str,
+        content: str,
+        source: str,
+        memory_kind: str = "chat",
+        categories: Optional[List[str]] = None,
+        importance: int = 0,
+        summary_key: str = "",
+    ) -> None:
+        if not self._assistant_memory_enabled:
+            return
+
+        clean_role = (role or "").strip().lower()
+        clean_content = (content or "").strip()
+        clean_source = self._normalize_memory_source(source)
+        clean_kind = self._normalize_memory_kind(memory_kind)
+        clean_categories = self._normalize_memory_categories(categories or [])
+        clean_summary_key = re.sub(r"[^a-z0-9_:-]+", "_", (summary_key or "").strip().lower()).strip("_")
+        try:
+            parsed_importance = int(importance or 0)
+        except Exception:
+            parsed_importance = 0
+        clean_importance = max(0, parsed_importance)
+
+        if clean_role not in ("user", "assistant", "system") or not clean_content:
+            return
+
+        metadata: Dict[str, Any] = {
+            "source": clean_source,
+            "memory_kind": clean_kind,
+        }
+        if clean_categories:
+            metadata["categories"] = clean_categories
+        if clean_importance > 0:
+            metadata["importance"] = clean_importance
+        if clean_kind == "summary" and clean_summary_key:
+            metadata["summary_key"] = clean_summary_key
+
+        session = get_sync_session()
+        try:
+            row = AssistantMemory(
+                user_key=self._assistant_memory_user,
+                role=clean_role,
+                content=clean_content,
+                extra_metadata=metadata,
+            )
+            session.add(row)
+            session.flush()
+            session.commit()
+            try:
+                session.refresh(row)
+            except Exception:
+                pass
+            rendered = self._memory_cache_entry_from_row(row)
+            if rendered is not None:
+                self._append_memory_cache_entry(rendered)
+                self._index_semantic_memory_entry_async(rendered)
+        except Exception as exc:
+            session.rollback()
+            self._assistant_memory_enabled = False
+            self._append_activity(
+                f"Assistant memory persistence disabled after DB error: {exc}",
+                level="error",
+            )
+        finally:
+            session.close()
+
+    def _build_summary_payloads(self) -> List[Dict[str, Any]]:
+        cache_rows = list(reversed(self._get_memory_cache_snapshot()))  # newest first
+        fact_rows = [
+            row
+            for row in cache_rows
+            if self._normalize_memory_kind(row.get("memory_kind", "chat")) == "fact"
+            and str(row.get("role", "")).strip().lower() in ("user", "system")
+            and str(row.get("content", "")).strip()
+        ]
+        if not fact_rows:
+            return []
+
+        facts_by_category: Dict[str, List[str]] = {}
+        seen_by_category: Dict[str, set[str]] = {}
+        for row in fact_rows:
+            content = self._collapse_text(str(row.get("content", "")))
+            if not content:
+                continue
+            categories = self._normalize_memory_categories(row.get("categories", []))
+            if not categories:
+                categories = self._categorize_text(content)
+            if not categories:
+                continue
+            normalized = re.sub(r"\s+", " ", content.lower())
+            for category in categories:
+                if category not in facts_by_category:
+                    facts_by_category[category] = []
+                    seen_by_category[category] = set()
+                if len(facts_by_category[category]) >= self._assistant_memory_summary_facts_per_category:
+                    continue
+                if normalized in seen_by_category[category]:
+                    continue
+                seen_by_category[category].add(normalized)
+                facts_by_category[category].append(content[:220])
+
+        if not facts_by_category:
+            return []
+
+        ordered_categories: List[str] = []
+        for category in self.MEMORY_CATEGORY_ORDER:
+            if category in facts_by_category:
+                ordered_categories.append(category)
+        for category in facts_by_category.keys():
+            if category not in ordered_categories:
+                ordered_categories.append(category)
+        ordered_categories = ordered_categories[: self._assistant_memory_summary_max_categories]
+
+        payloads: List[Dict[str, Any]] = []
+        for category in ordered_categories:
+            facts = facts_by_category.get(category) or []
+            if not facts:
+                continue
+            summary_text = "; ".join(facts[: self._assistant_memory_summary_facts_per_category])
+            summary_text = summary_text[: self._assistant_memory_summary_max_chars]
+            payloads.append(
+                {
+                    "summary_key": f"category:{category}",
+                    "categories": [category, "profile"],
+                    "importance": 2,
+                    "content": f"{category.replace('_', ' ').title()} summary: {summary_text}",
+                }
+            )
+
+        profile_chunks: List[str] = []
+        for category in ordered_categories:
+            facts = facts_by_category.get(category) or []
+            if not facts:
+                continue
+            profile_chunks.append(f"{category}: {facts[0]}")
+        if profile_chunks:
+            profile_text = " | ".join(profile_chunks)
+            profile_text = profile_text[: self._assistant_memory_summary_max_chars]
+            payloads.append(
+                {
+                    "summary_key": "profile",
+                    "categories": ["profile", "identity", "preferences"],
+                    "importance": 3,
+                    "content": f"Profile summary: {profile_text}",
+                }
+            )
+        return payloads
+
+    def _refresh_memory_summaries(self, force: bool = False) -> None:
+        if not self._assistant_memory_enabled:
+            return
+
+        snapshot = self._get_memory_cache_snapshot()
+        user_chat_count = sum(
+            1
+            for row in snapshot
+            if str(row.get("role", "")).strip().lower() == "user"
+            and self._normalize_memory_kind(row.get("memory_kind", "chat")) == "chat"
+        )
+        if user_chat_count <= 0:
+            return
+
+        if not force:
+            delta = user_chat_count - self._assistant_last_summary_user_count
+            if delta < self._assistant_memory_summary_interval:
+                return
+
+        payloads = self._build_summary_payloads()
+        if not payloads:
+            self._assistant_last_summary_user_count = user_chat_count
+            return
+
+        summary_map: Dict[str, Dict[str, Any]] = {}
+        for row in reversed(snapshot):
+            if self._normalize_memory_kind(row.get("memory_kind", "chat")) != "summary":
+                continue
+            key = str(row.get("summary_key", "")).strip().lower()
+            if not key:
+                continue
+            if key not in summary_map:
+                summary_map[key] = row
+
+        for payload in payloads:
+            summary_key = str(payload.get("summary_key", "")).strip().lower()
+            content = self._collapse_text(str(payload.get("content", "")))
+            categories = self._normalize_memory_categories(payload.get("categories", []))
+            importance = int(payload.get("importance", 0) or 0)
+            if not summary_key or not content:
+                continue
+
+            metadata = {
+                "source": "memory",
+                "memory_kind": "summary",
+                "categories": categories,
+                "summary_key": summary_key,
+                "importance": max(0, importance),
+            }
+
+            existing = summary_map.get(summary_key)
+            if existing is not None:
+                existing_content = self._collapse_text(str(existing.get("content", "")))
+                if existing_content == content:
+                    continue
+                existing_id = int(existing.get("id") or 0)
+                updated = self._update_assistant_memory_entry(existing_id, content, metadata)
+                if updated:
+                    existing["content"] = content
+                    existing["categories"] = categories
+                    existing["importance"] = max(0, importance)
+                    existing["memory_kind"] = "summary"
+                    existing["summary_key"] = summary_key
+                    existing["source"] = "memory"
+                    existing["metadata"] = metadata
+            else:
+                self._persist_assistant_memory(
+                    role="system",
+                    content=content,
+                    source="memory",
+                    memory_kind="summary",
+                    categories=categories,
+                    importance=max(0, importance),
+                    summary_key=summary_key,
+                )
+
+        self._assistant_last_summary_user_count = user_chat_count
+
+    def _ingest_structured_user_memory(
+        self,
+        prompt: str,
+        prompt_categories: List[str],
+    ) -> None:
+        if not self._assistant_memory_enabled:
+            return
+
+        facts = self._extract_structured_facts(prompt)
+        snapshot = self._get_memory_cache_snapshot()
+        existing_fact_keys: set[str] = set()
+        for row in snapshot:
+            if self._normalize_memory_kind(row.get("memory_kind", "chat")) != "fact":
+                continue
+            normalized = re.sub(r"\s+", " ", str(row.get("content", "")).strip().lower())
+            if normalized:
+                existing_fact_keys.add(normalized)
+
+        inserted = 0
+        for fact_text, fact_categories in facts:
+            normalized_fact = re.sub(r"\s+", " ", fact_text.strip().lower())
+            if not normalized_fact or normalized_fact in existing_fact_keys:
+                continue
+
+            merged_categories = self._normalize_memory_categories(prompt_categories + fact_categories)
+            if not merged_categories:
+                merged_categories = self._categorize_text(fact_text)
+            if not merged_categories:
+                merged_categories = ["profile"]
+
+            importance = 1
+            if "identity" in merged_categories:
+                importance = 3
+            elif any(cat in merged_categories for cat in ("preferences", "goals", "work", "projects")):
+                importance = 2
+
+            self._persist_assistant_memory(
+                role="system",
+                content=fact_text,
+                source="memory",
+                memory_kind="fact",
+                categories=merged_categories,
+                importance=importance,
+            )
+            existing_fact_keys.add(normalized_fact)
+            inserted += 1
+
+        self._refresh_memory_summaries(force=inserted > 0)
+
+    def _append_assistant_history(self, prompt: str, response: str, source: str = "gui") -> None:
+        clean_prompt = (prompt or "").strip()
+        clean_response = (response or "").strip()
+        clean_source = self._normalize_memory_source(source)
+        if not clean_prompt and not clean_response:
+            return
+
+        prompt_categories: List[str] = self._categorize_text(clean_prompt) if clean_prompt else []
+
+        with self._assistant_history_lock:
+            if clean_prompt:
+                self._assistant_history.append({"role": "user", "content": clean_prompt, "source": clean_source})
+            if clean_response:
+                self._assistant_history.append({"role": "assistant", "content": clean_response, "source": clean_source})
+            if len(self._assistant_history) > self.ASSISTANT_HISTORY_LIMIT:
+                self._assistant_history = self._assistant_history[-self.ASSISTANT_HISTORY_LIMIT :]
+
+        if clean_prompt:
+            self._persist_assistant_memory(
+                role="user",
+                content=clean_prompt,
+                source=clean_source,
+                memory_kind="chat",
+                categories=prompt_categories,
+            )
+            self._ingest_structured_user_memory(clean_prompt, prompt_categories=prompt_categories)
+        if clean_response:
+            self._persist_assistant_memory(
+                role="assistant",
+                content=clean_response,
+                source=clean_source,
+                memory_kind="chat",
+            )
+
+    # ------------------------------------------------------------------
+    # Health/event bus
+    # ------------------------------------------------------------------
+    def run_health_check(self) -> Dict[str, Any]:
+        checks = {
+            "LLM": check_llm,
+            "PostgreSQL": check_database,
+            "Qdrant": check_vector_store,
+        }
+        results: Dict[str, Dict[str, Any]] = {}
+        all_ok = True
+        for service_name, fn in checks.items():
+            try:
+                ok = bool(fn())
+                results[service_name] = {"ok": ok, "error": ""}
+            except Exception as exc:
+                ok = False
+                results[service_name] = {"ok": False, "error": str(exc)}
+            self._last_health_results[service_name] = ok
+            all_ok = all_ok and ok
+
+        if all_ok:
+            self._append_activity("Bedrock health check completed.", level="success")
+        else:
+            self._append_activity("Bedrock health check found failures.", level="error")
+            for service_name, result in results.items():
+                if result["error"]:
+                    self._append_activity(
+                        f"{service_name} error: {result['error']}",
+                        level="error",
+                    )
+
+        payload = {"results": results, "all_ok": all_ok}
+        self._emit("health_check_complete", payload)
+        return payload
+
+    def start_event_bus(self) -> Dict[str, Any]:
+        if self.event_bus is not None:
+            self._append_activity("Event bus already running.")
+            return {"started": False, "message": "Event bus already running."}
+
+        self.event_bus = EventBus()
+        self.event_callbacks = {}
+        for event_type in self.DEFAULT_EVENT_TYPES:
+            self._ensure_event_subscription(event_type)
+        self._register_event_handlers()
+
+        self._append_activity("Event bus started.", level="success")
+        payload = {"started": True, "runtime": self.get_runtime_metrics()}
+        self._emit("runtime_metrics", payload["runtime"])
+        return payload
+
+    def stop_event_bus(self) -> Dict[str, Any]:
+        if self.event_bus is None:
+            self._append_activity("Event bus is not running.")
+            return {"stopped": False, "message": "Event bus is not running."}
+
+        try:
+            self.event_bus.stop()
+        except Exception as exc:
+            self._append_activity(f"Event bus stop error: {exc}", level="error")
+        self.event_bus = None
+        self.event_callbacks = {}
+        self._last_event = "-"
+
+        self._append_activity("Event bus stopped.")
+        payload = {"stopped": True, "runtime": self.get_runtime_metrics()}
+        self._emit("runtime_metrics", payload["runtime"])
+        return payload
+
+    def _ensure_event_subscription(self, event_type: str) -> None:
+        if self.event_bus is None or event_type in self.event_callbacks:
+            return
+
+        def _callback(data: dict, event_type: str = event_type) -> None:
+            self._on_event_received(event_type, data)
+
+        self.event_bus.subscribe(event_type, _callback)
+        self.event_callbacks[event_type] = _callback
+
+    def _register_event_handlers(self) -> None:
+        if self.event_bus is None:
+            return
+        self.event_bus.subscribe_background("USER_SPOKE", self._handle_user_spoke_event)
+        self.event_bus.subscribe_background("LLM_REPLIED", self._handle_llm_replied_event)
+        self.event_bus.subscribe_background("ACTION_EXECUTED", self._handle_action_executed_event)
+
+    def _on_event_received(self, event_type: str, payload: dict) -> None:
+        self._last_event = event_type
+        self._new_event_counter += 1
+        event_payload = {
+            "timestamp": datetime.now().strftime("%H:%M:%S"),
+            "event_type": event_type,
+            "payload": payload,
+            "count": self._new_event_counter,
+            "runtime": self.get_runtime_metrics(),
+        }
+        self._emit("event_received", event_payload)
+        self._append_activity(f"Event observed: {event_type}")
+
+    def publish_event(self, event_type: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        if not event_type.strip():
+            raise ValueError("Event type is required.")
+        if not isinstance(payload, dict):
+            raise ValueError("Payload must be a JSON object.")
+
+        if self.event_bus is None:
+            self.start_event_bus()
+        if self.event_bus is None:
+            raise RuntimeError("Event bus failed to start.")
+
+        clean_type = event_type.strip()
+        self._ensure_event_subscription(clean_type)
+        self.event_bus.publish(clean_type, payload)
+        self._append_activity(f"Published event: {clean_type}", level="success")
+        return {"published": True, "event_type": clean_type}
+
+    # ------------------------------------------------------------------
+    # Assistant
+    # ------------------------------------------------------------------
+    def _get_persona_manager(self, username: Optional[str] = None) -> PersonaManager:
+        target_username = (username or self._persona_username or "default").strip() or "default"
+        if self.persona_manager is None or target_username != self._persona_username:
+            self.persona_manager = PersonaManager(username=target_username)
+            self._persona_username = target_username
+        return self.persona_manager
+
+    def _handle_user_spoke_event(self, data: Dict[str, Any]) -> None:
+        manager = self._get_persona_manager()
+        manager.update_trait("verbosity", 0.01)
+
+    def _handle_llm_replied_event(self, data: Dict[str, Any]) -> None:
+        return
+
+    def _handle_action_executed_event(self, data: Dict[str, Any]) -> None:
+        log_event("info", "action_executed", data)
+
+    def _get_coqui_engine(self) -> Optional[Any]:
+        if self._tts_backend not in ("auto", "coqui"):
+            return None
+
+        with self._tts_engine_lock:
+            if self._coqui_engine is not None:
+                return self._coqui_engine
+            if self._coqui_init_attempted:
+                return None
+            self._coqui_init_attempted = True
+
+            try:
+                from TTS.api import TTS as CoquiTTS  # type: ignore
+            except Exception as exc:
+                self._append_activity(f"Coqui TTS unavailable: {exc}", level="warning")
+                return None
+
+            try:
+                self._coqui_engine = CoquiTTS(model_name=self._tts_coqui_model, progress_bar=False, gpu=False)
+            except Exception as exc:
+                self._append_activity(f"Coqui TTS init failed ({self._tts_coqui_model}): {exc}", level="warning")
+                self._coqui_engine = None
+                return None
+
+            self._append_activity(f"Coqui TTS ready ({self._tts_coqui_model}).", level="success")
+            return self._coqui_engine
+
+    def _run_tts_process(self, cmd: List[str]) -> bool:
+        try:
+            process = subprocess.Popen(cmd)
+        except Exception:
+            return False
+        with self._tts_process_lock:
+            self._tts_process = process
+        try:
+            process.wait()
+        finally:
+            with self._tts_process_lock:
+                if self._tts_process is process:
+                    self._tts_process = None
+        return True
+
+    def _play_audio_file(self, path: str) -> bool:
+        if not path:
+            return False
+
+        candidates: List[List[str]] = []
+        if shutil.which("afplay"):
+            candidates.append(["afplay", path])
+        if shutil.which("aplay"):
+            candidates.append(["aplay", path])
+        if shutil.which("paplay"):
+            candidates.append(["paplay", path])
+        if shutil.which("ffplay"):
+            candidates.append(["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", path])
+
+        for cmd in candidates:
+            try:
+                if self._run_tts_process(cmd):
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def _speak_with_system_tts(self, payload: str) -> bool:
+        if shutil.which("say"):
+            try:
+                return self._run_tts_process(["say", payload])
+            except Exception:
+                return False
+        if shutil.which("espeak"):
+            try:
+                return self._run_tts_process(["espeak", payload])
+            except Exception:
+                return False
+        return False
+
+    def _speak_with_coqui_tts(self, payload: str) -> bool:
+        output_path = ""
+        try:
+            with tempfile.NamedTemporaryFile(prefix="secretary_tts_", suffix=".wav", delete=False) as handle:
+                output_path = handle.name
+
+            engine = self._get_coqui_engine()
+            if engine is None:
+                if not self._speak_with_coqui_cli(payload=payload, output_path=output_path):
+                    return False
+            else:
+                kwargs: Dict[str, Any] = {}
+                if self._tts_coqui_speaker:
+                    kwargs["speaker"] = self._tts_coqui_speaker
+                if self._tts_coqui_language:
+                    kwargs["language"] = self._tts_coqui_language
+
+                engine.tts_to_file(text=payload, file_path=output_path, **kwargs)
+
+            if self._play_audio_file(output_path):
+                return True
+
+            self._append_activity(
+                "Coqui generated audio but no compatible player was found; trying system TTS fallback.",
+                level="warning",
+            )
+            return False
+        except Exception as exc:
+            self._append_activity(f"Coqui speech generation failed: {exc}", level="warning")
+            return False
+        finally:
+            if output_path:
+                try:
+                    os.remove(output_path)
+                except Exception:
+                    pass
+
+    def _speak_with_coqui_cli(self, payload: str, output_path: str) -> bool:
+        cli_path = self._tts_coqui_cli
+        if not cli_path:
+            return False
+        if not os.path.isfile(cli_path):
+            self._append_activity(f"Configured Coqui CLI not found: {cli_path}", level="warning")
+            return False
+
+        cmd = [
+            cli_path,
+            "--text",
+            payload,
+            "--model_name",
+            self._tts_coqui_model,
+            "--out_path",
+            output_path,
+        ]
+        if self._tts_coqui_speaker:
+            cmd.extend(["--speaker_idx", self._tts_coqui_speaker])
+        if self._tts_coqui_language:
+            cmd.extend(["--language_idx", self._tts_coqui_language])
+
+        try:
+            result = subprocess.run(cmd, check=False, capture_output=True, text=True)
+        except Exception as exc:
+            self._append_activity(f"Coqui CLI failed to run: {exc}", level="warning")
+            return False
+
+        if result.returncode != 0:
+            stderr = (result.stderr or "").strip()
+            self._append_activity(
+                f"Coqui CLI synthesis failed (code={result.returncode}): {stderr or 'unknown error'}",
+                level="warning",
+            )
+            return False
+        return True
+
+    def _ensure_tts_worker(self) -> None:
+        if self._tts_worker_started:
+            return
+        self._tts_worker_started = True
+
+        def worker() -> None:
+            while True:
+                item = self._tts_queue.get()
+                if item is None:
+                    break
+                request_id, payload = item
+                if request_id != self._tts_request_id:
+                    continue
+                try:
+                    spoken = False
+                    if self._tts_backend in ("auto", "coqui"):
+                        spoken = self._speak_with_coqui_tts(payload)
+                    if not spoken and self._tts_backend in ("auto", "coqui", "system"):
+                        spoken = self._speak_with_system_tts(payload)
+                    if not spoken and self._tts_backend != "none":
+                        self._append_activity("No working TTS backend found for speech output.", level="warning")
+                except Exception as exc:
+                    self._append_activity(f"TTS failed: {exc}", level="error")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _drain_tts_queue_locked(self) -> None:
+        while not self._tts_queue.empty():
+            try:
+                self._tts_queue.get_nowait()
+            except queue.Empty:
+                break
+
+    def _stop_tts_playback(self) -> None:
+        with self._tts_queue_lock:
+            self._tts_request_id += 1
+            self._drain_tts_queue_locked()
+        process = None
+        with self._tts_process_lock:
+            process = self._tts_process
+        if process and process.poll() is None:
+            try:
+                process.terminate()
+                process.wait(timeout=1.0)
+            except Exception:
+                try:
+                    process.kill()
+                except Exception:
+                    pass
+
+    def _is_tts_active(self) -> bool:
+        with self._tts_process_lock:
+            process = self._tts_process
+        if process and process.poll() is None:
+            return True
+        with self._tts_queue_lock:
+            return not self._tts_queue.empty()
+
+    def _handle_wake_detected(self) -> None:
+        self._stop_tts_playback()
+        self.interrupt_assistant()
+
+    def _speak_text_async(self, text: str, request_id: Optional[int] = None) -> None:
+        payload = (text or "").strip()
+        if not payload:
+            return
+        payload = payload[: self.TTS_MAX_CHARS]
+        self._ensure_tts_worker()
+        active_request_id = self._tts_request_id if request_id is None else int(request_id)
+        self._tts_queue.put((active_request_id, payload))
+
+    def _take_speech_chunk(self, buffer: str) -> Tuple[str, str]:
+        if not buffer:
+            return "", ""
+        if len(buffer) >= self.TTS_STREAM_MAX_CHARS:
+            chunk = buffer[: self.TTS_STREAM_MAX_CHARS]
+            return chunk.strip(), buffer[len(chunk) :].lstrip()
+        match = re.search(r"[.!?]\s", buffer)
+        if match and match.end() >= self.TTS_STREAM_MIN_CHARS:
+            end = match.end()
+            chunk = buffer[:end]
+            return chunk.strip(), buffer[end:].lstrip()
+        return "", buffer
+
+    def _run_assistant_request(
+        self,
+        prompt: str,
+        use_persona: bool,
+        source: str,
+        request_id: Optional[str],
+        publish_user_event: bool,
+    ) -> Dict[str, Any]:
+        started = datetime.now()
+        cleaned_prompt, file_refs = self._extract_file_references(prompt)
+        prompt_for_llm = cleaned_prompt or (prompt or "")
+        base_system_context: Optional[str] = None
+        if use_persona:
+            manager = self._get_persona_manager()
+            base_system_context = manager.get_system_instruction()
+
+        context_parts: List[str] = []
+        if base_system_context:
+            context_parts.append(base_system_context)
+
+        onboarding_context = self._build_onboarding_profile_context()
+        if onboarding_context:
+            context_parts.append(onboarding_context)
+
+        memory_context = self._build_long_term_memory_context(prompt_for_llm)
+        if memory_context:
+            context_parts.append(memory_context)
+
+        file_context = self._build_file_context(file_refs)
+        if file_context:
+            context_parts.append(file_context)
+
+        system_context = "\n\n".join(part for part in context_parts if part) or None
+
+        if publish_user_event and self.event_bus is not None:
+            self.event_bus.publish("USER_SPOKE", {"text": prompt, "source": source})
+
+        history = self._get_assistant_history_snapshot()
+        chunks: List[str] = []
+        chunk_count = 0
+        interrupted = False
+
+        # Early quick automation check
+        quick_cmd = self._quick_automation_command(prompt_for_llm)
+        if quick_cmd:
+            tool_payload = self.run_automation(action_name="Quick Command", command=quick_cmd)
+            response_text = ""
+            if tool_payload.get("success"):
+                response_text = str(tool_payload.get("result", "")) or f"Executed: {tool_payload.get('action_name', 'Command')}."
+            else:
+                response_text = str(tool_payload.get("error", "Failed."))
+            
+            elapsed_ms = int((datetime.now() - started).total_seconds() * 1000)
+            result = {
+                "request_id": request_id,
+                "response": response_text,
+                "elapsed_ms": elapsed_ms,
+                "chars": len(response_text),
+                "source": "quick_automation",
+                "use_persona": use_persona,
+                "interrupted": False,
+                "prompt_used": prompt_for_llm,
+            }
+            self._emit("assistant_complete", result)
+            return result
+
+        router_result = classify_intent(prompt_for_llm)
+        scores = compute_capability_scores(self, router_result, prompt_for_llm)
+        fast_mode = bool(self._env_bool("ASSISTANT_FAST_MODE", False))
+        decision = decide_route(router_result, scores, user_fast_mode=fast_mode)
+        prepared_prompt = prompt
+        selected_llm = self.local_llm
+        if decision.get("route") == "cloud" and self.cloud_llm.is_configured():
+            selected_llm = self.cloud_llm
+        if decision.get("route") == "tool":
+            tool_payload = self.run_automation_from_prompt(prompt_for_llm)
+            response_text = ""
+            if tool_payload.get("success"):
+                response_text = f"{tool_payload.get('action_name','Action')}: {tool_payload.get('result','')}"
+            else:
+                clar = tool_payload.get("clarifications") or []
+                if clar:
+                    response_text = "Clarifications needed: " + "; ".join(clar)
+                else:
+                    response_text = str(tool_payload.get("error", "Unable to execute automation."))
+            elapsed_ms = int((datetime.now() - started).total_seconds() * 1000)
+            routing_info = None
+            if self._assistant_routing_debug:
+                routing_info = {
+                    "router": router_result,
+                    "scores": scores,
+                    "decision": decision,
+                }
+            result = {
+                "request_id": request_id,
+                "response": response_text,
+                "elapsed_ms": elapsed_ms,
+                "chars": len(response_text),
+                "source": source,
+                "use_persona": use_persona,
+                "interrupted": False,
+                "prompt_used": prompt_for_llm,
+            }
+            if routing_info:
+                result["routing"] = routing_info
+            self._emit("assistant_complete", result)
+            return result
+        stream_speech = bool(self._voice_speak_reply)
+        speech_buffer = ""
+        last_speech_at = 0.0
+        spoke_any = False
+        tts_request_id = None
+        if self._voice_speak_reply:
+            with self._tts_queue_lock:
+                self._tts_request_id += 1
+                tts_request_id = self._tts_request_id
+                self._drain_tts_queue_locked()
+        placeholder_map: Dict[str, str] = {}
+        if selected_llm is self.cloud_llm and decision.get("needs_redaction"):
+            refined, ok, repl = self._refine_prompt_for_cloud(prompt_for_llm)
+            if ok and refined:
+                prepared_prompt = refined
+                placeholder_map = dict(repl or {})
+            else:
+                selected_llm = self.local_llm
+                prepared_prompt = prompt_for_llm
+        else:
+            prepared_prompt = prompt_for_llm
+        try:
+            for chunk in selected_llm.generate_response(
+                prepared_prompt,
+                system_context=system_context,
+                history=history,
+                cancel_event=self._assistant_cancel_event,
+            ):
+                chunk_count += 1
+                chunks.append(chunk)
+                self._emit(
+                    "assistant_chunk",
+                    {
+                        "request_id": request_id,
+                        "chunk_index": chunk_count,
+                        "chunk": chunk,
+                        "source": source,
+                    },
+                )
+                if stream_speech and chunk:
+                    speech_buffer = f"{speech_buffer}{chunk}"
+                    now = time.monotonic()
+                    if now - last_speech_at >= self.TTS_STREAM_MIN_SECONDS:
+                        to_speak, speech_buffer = self._take_speech_chunk(speech_buffer)
+                        if to_speak:
+                            spoke_any = True
+                            last_speech_at = now
+                            self._speak_text_async(to_speak, request_id=tts_request_id)
+        except GenerationInterrupted:
+            interrupted = True
+
+        response_text = "".join(chunks).strip()
+        if not interrupted and not response_text:
+            raise RuntimeError(
+                "LLM returned an empty response. "
+                f"Verify LLM service/model (provider={selected_llm.base_url}, model={selected_llm.model})."
+            )
+        if (
+            not interrupted
+            and memory_context
+            and self._is_identity_memory_query(prompt_for_llm)
+            and self._response_denies_memory(response_text)
+        ):
+            memory_lines = self._extract_memory_lines_from_context(memory_context)
+            rewritten = self._compose_memory_recall_reply(memory_lines)
+            if rewritten:
+                response_text = rewritten
+                self._append_activity(
+                    "Assistant reply rewritten to use long-term memory for identity query.",
+                    level="warning",
+                )
+
+        if (
+            self._assistant_llm_mode == "hybrid"
+            and selected_llm is self.local_llm
+            and self.cloud_llm.is_configured()
+            and not self._is_privacy_risk(prompt_for_llm)
+        ):
+            confidence = self._estimate_local_confidence(prompt_for_llm, response_text)
+            if confidence is not None and confidence < 0.65:
+                refined, ok, repl = self._refine_prompt_for_cloud(prompt_for_llm)
+                if ok and refined:
+                    if repl:
+                        placeholder_map = dict(repl or {})
+                    cloud_chunks: List[str] = []
+                    for chunk in self.cloud_llm.generate_response(
+                        refined,
+                        system_context=system_context,
+                        history=history,
+                        cancel_event=self._assistant_cancel_event,
+                    ):
+                        cloud_chunks.append(chunk)
+                    cloud_response = "".join(cloud_chunks).strip()
+                    if cloud_response:
+                        if placeholder_map:
+                            for entity, code in placeholder_map.items():
+                                cloud_response = cloud_response.replace(code, entity)
+                        response_text = cloud_response
+                        selected_llm = self.cloud_llm
+
+        if self.event_bus is not None and response_text:
+            self.event_bus.publish(
+                "LLM_REPLIED",
+                {"text": response_text[:2000], "source": source},
+            )
+        try:
+            self._adapt_persona_from_prompt(prompt_for_llm, response_text, source)
+        except Exception:
+            pass
+
+        elapsed_ms = int((datetime.now() - started).total_seconds() * 1000)
+        self._last_assistant_response = response_text
+        produced_tokens = float(max(1.0, len(response_text) / 4.0))
+        elapsed_s = float(max(0.001, elapsed_ms / 1000.0))
+        tps = float(produced_tokens / elapsed_s)
+        if getattr(selected_llm, "provider", "ollama") == "gemini":
+            self._avg_cloud_latency = (self._avg_cloud_latency * 0.7) + (elapsed_s * 0.3)
+            self._avg_cloud_tps = (self._avg_cloud_tps * 0.7) + (tps * 0.3)
+            self._cloud_tokens_today += produced_tokens
+        else:
+            self._avg_local_latency = (self._avg_local_latency * 0.7) + (elapsed_s * 0.3)
+            self._avg_local_tps = (self._avg_local_tps * 0.7) + (tps * 0.3)
+            self._local_tokens_today += produced_tokens
+
+        if stream_speech and response_text and not interrupted:
+            if speech_buffer:
+                self._speak_text_async(speech_buffer, request_id=tts_request_id)
+            if not spoke_any:
+                self._speak_text_async(response_text, request_id=tts_request_id)
+        elif source == "voice" and self._voice_speak_reply and response_text and not interrupted:
+            self._speak_text_async(response_text, request_id=tts_request_id)
+
+        routing_info = None
+        if self._assistant_routing_debug:
+            routing_info = {
+                "provider": selected_llm.base_url,
+                "model": selected_llm.model,
+                "mode": self._assistant_llm_mode,
+                "capability": self._system_profile.get("capability_level"),
+                "router": router_result,
+                "scores": scores,
+                "decision": decision,
+            }
+            self._append_activity(
+                f"Routing decision: provider={selected_llm.base_url} model={selected_llm.model} capability={self._system_profile.get('capability_level')}",
+                level="info",
+            )
+
+        result = {
+            "request_id": request_id,
+            "response": response_text,
+            "elapsed_ms": elapsed_ms,
+            "chars": len(response_text),
+            "source": source,
+            "use_persona": use_persona,
+            "interrupted": interrupted,
+            "prompt_used": prompt_for_llm,
+        }
+        if routing_info:
+            result["routing"] = routing_info
+        if interrupted:
+            self._emit("assistant_interrupted", result)
+        else:
+            self._emit("assistant_complete", result)
+        try:
+            episode_entries: List[Dict[str, Any]] = []
+            episode_entries.append(
+                {
+                    "timestamp": datetime.now().isoformat(),
+                    "type": "prompt",
+                    "text": prompt_for_llm,
+                    "source": source,
+                }
+            )
+            episode_entries.append(
+                {
+                    "timestamp": datetime.now().isoformat(),
+                    "type": "response",
+                    "text": response_text,
+                    "source": "assistant",
+                }
+            )
+            if routing_info:
+                episode_entries.append(
+                    {
+                        "timestamp": datetime.now().isoformat(),
+                        "type": "routing",
+                        "data": routing_info,
+                    }
+                )
+            summary_text = summarize_entries(episode_entries)
+            create_episode(
+                user_key=self._assistant_memory_user,
+                entries=episode_entries,
+                summary=summary_text,
+                category="assistant_session",
+                event_type="chat" if source == "gui" else "voice",
+            )
+        except Exception:
+            pass
+        return result
+
+    def ask_secretary(
+        self,
+        prompt: str,
+        use_persona: Optional[bool] = None,
+        source: str = "gui",
+        request_id: Optional[str] = None,
+        publish_user_event: bool = True,
+    ) -> Dict[str, Any]:
+        clean_prompt = (prompt or "").strip()
+        if not clean_prompt:
+            raise ValueError("Prompt is required.")
+
+        resolved_use_persona = self._assistant_use_persona if use_persona is None else bool(use_persona)
+        request_source = source if source in ("gui", "voice") else "gui"
+
+        with self._assistant_lock:
+            if self._assistant_running:
+                raise RuntimeError("Assistant is already generating a response.")
+            self._assistant_running = True
+        self._assistant_cancel_event.clear()
+
+        self._emit(
+            "assistant_status",
+            {
+                "running": True,
+                "request_id": request_id,
+                "source": request_source,
+            },
+        )
+
+        try:
+            result = self._run_assistant_request(
+                prompt=clean_prompt,
+                use_persona=resolved_use_persona,
+                source=request_source,
+                request_id=request_id,
+                publish_user_event=publish_user_event,
+            )
+            prompt_used = result.get("prompt_used") or clean_prompt
+            self._append_assistant_history(
+                prompt_used,
+                result.get("response", ""),
+                source=request_source,
+            )
+            if result.get("interrupted"):
+                self._append_activity("Assistant generation interrupted.")
+            else:
+                self._append_activity("Assistant generated a response.", level="success")
+            return result
+        except Exception as exc:
+            self._append_activity(f"Assistant request failed: {exc}", level="error")
+            self._emit(
+                "assistant_error",
+                {
+                    "request_id": request_id,
+                    "source": request_source,
+                    "error": str(exc),
+                },
+            )
+            raise
+        finally:
+            with self._assistant_lock:
+                self._assistant_running = False
+            self._assistant_cancel_event.clear()
+            self._emit(
+                "assistant_status",
+                {
+                    "running": False,
+                    "request_id": request_id,
+                    "source": request_source,
+                },
+            )
+            self._drain_pending_voice_prompts()
+
+    # ------------------------------------------------------------------
+    # Voice
+    # ------------------------------------------------------------------
+    def set_voice_options(
+        self,
+        auto_send: Optional[bool] = None,
+        speak_reply: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        if auto_send is not None:
+            self._voice_auto_send = bool(auto_send)
+        if speak_reply is not None:
+            self._voice_speak_reply = bool(speak_reply)
+        with self._pending_voice_lock:
+            pending_count = len(self._pending_voice_prompts)
+        return {
+            "auto_send": self._voice_auto_send,
+            "speak_reply": self._voice_speak_reply,
+            "pending_count": pending_count,
+        }
+
+    def start_voice_interaction(
+        self,
+        wake_word: str = "porcupine",
+        model_size: str = "large-v3",
+        device_index: Optional[int] = None,
+        porcupine_key: str = "",
+        open_mic: Optional[bool] = None,
+        auto_send: Optional[bool] = None,
+        speak_reply: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        if self._voice_running:
+            return {"started": False, "message": "Voice engine already running."}
+        if DragonEar is None:
+            err = DRAGONEAR_IMPORT_ERROR or "DragonEar dependencies are unavailable."
+            raise RuntimeError(str(err))
+
+        resolved_open_mic = bool(open_mic) if open_mic is not None else False
+        if resolved_open_mic and auto_send is None:
+            auto_send = True
+        if resolved_open_mic and speak_reply is None:
+            speak_reply = True
+        self.set_voice_options(auto_send=auto_send, speak_reply=speak_reply)
+
+        clean_wake_word = (wake_word or "porcupine").strip() or "porcupine"
+        clean_model_size = (model_size or "small.en").strip() or "small.en"
+        raw_key = porcupine_key or os.getenv("PORCUPINE_KEY", "")
+        clean_key = "".join(raw_key.split())
+
+        if not resolved_open_mic:
+            if not clean_key:
+                raise RuntimeError("Picovoice access key is required.")
+            if not re.fullmatch(r"[A-Za-z0-9_\-+=/.]{20,}", clean_key):
+                raise RuntimeError(
+                    "Invalid Picovoice key format. Paste only the raw key string from Picovoice Console."
+                )
+
+        self._voice_status = "Starting DragonEar..."
+        self._emit("voice_status", {"status": self._voice_status})
+
+        def _status_callback(text: str) -> None:
+            self._voice_status = text
+            self._emit("voice_status", {"status": text})
+
+        ear = DragonEar(
+            wake_word=clean_wake_word,
+            callback=self._on_voice_transcript_from_thread,
+            wake_callback=self._handle_wake_detected,
+            barge_in=not resolved_open_mic,
+            barge_in_check=self._is_tts_active,
+            barge_in_frames=8,
+            barge_in_cooldown=2.5,
+            barge_in_level=1.8,
+            barge_in_min_level=900.0,
+            wake_sensitivity=self._voice_wake_sensitivity,
+            device_index=device_index,
+            model_size=clean_model_size,
+            porcupine_key=clean_key if not resolved_open_mic else None,
+            listen_mode="open_mic" if resolved_open_mic else "wake_word",
+            silence_threshold=300 if resolved_open_mic else 500,
+            silence_duration=0.8 if resolved_open_mic else 1.5,
+            status_callback=_status_callback,
+        )
+        ear.validate_input_device()
+        ear.start()
+
+        self.voice_agent = ear
+        self._voice_running = True
+        if resolved_open_mic:
+            self._voice_status = f"Open mic listening [{clean_model_size}]"
+        else:
+            self._voice_status = f"Listening for '{clean_wake_word}' [{clean_model_size}]"
+        self._emit("voice_started", {"wake_word": clean_wake_word, "model_size": clean_model_size})
+        self._emit("voice_status", {"status": self._voice_status})
+        self._append_activity("Voice engine started.", level="success")
+        if self._voice_announce_on_start:
+            self._speak_text_async(self._voice_activation_message)
+
+        return {
+            "started": True,
+            "wake_word": clean_wake_word,
+            "model_size": clean_model_size,
+            "device_index": device_index,
+            "status": self._voice_status,
+        }
+
+    def stop_voice_interaction(self) -> Dict[str, Any]:
+        if not self._voice_running or self.voice_agent is None:
+            self._voice_status = "Voice idle"
+            self._emit("voice_status", {"status": self._voice_status})
+            return {"stopped": False, "message": "Voice engine is not running."}
+
+        agent = self.voice_agent
+        self.voice_agent = None
+        self._voice_running = False
+        self._voice_status = "Stopping voice engine..."
+        self._emit("voice_status", {"status": self._voice_status})
+
+        try:
+            agent.stop()
+            agent.join(timeout=2.0)
+        except Exception as exc:
+            self._voice_status = "Voice stop failed"
+            self._append_activity(f"Voice stop failed: {exc}", level="error")
+            self._emit("voice_error", {"error": str(exc)})
+            self._emit("voice_status", {"status": self._voice_status})
+            raise
+
+        self._voice_status = "Voice idle"
+        self._emit("voice_status", {"status": self._voice_status})
+        self._emit("voice_stopped", {"stopped": True})
+        self._append_activity("Voice engine stopped.", level="success")
+        return {"stopped": True}
+
+    def list_audio_devices(self) -> Dict[str, Any]:
+        try:
+            import pyaudio
+        except Exception as exc:
+            raise RuntimeError("PyAudio is not installed.") from exc
+
+        pa = pyaudio.PyAudio()
+        try:
+            devices: List[str] = []
+            for idx in range(pa.get_device_count()):
+                info = pa.get_device_info_by_index(idx)
+                if info.get("maxInputChannels", 0) > 0:
+                    devices.append(f"[{idx}] {info.get('name', 'Unknown')}")
+        finally:
+            pa.terminate()
+
+        self._emit("audio_devices", {"devices": devices})
+        if devices:
+            self._append_activity("Audio devices loaded.", level="success")
+        else:
+            self._append_activity("No audio input devices found.", level="error")
+        return {"devices": devices}
+
+    def _on_voice_transcript_from_thread(self, transcript: str) -> None:
+        self._handle_voice_transcript(transcript)
+
+    def _handle_voice_transcript(self, transcript: str) -> None:
+        text = (transcript or "").strip()
+        if not text:
+            return
+
+        self._voice_status = "Transcript received"
+        self._emit("voice_status", {"status": self._voice_status})
+        self._emit(
+            "voice_transcript",
+            {
+                "timestamp": datetime.now().strftime("%H:%M:%S"),
+                "text": text,
+            },
+        )
+        self._append_activity("Voice transcript captured.", level="success")
+
+        if self.event_bus is not None:
+            self.event_bus.publish("USER_SPOKE", {"text": text, "source": "voice"})
+
+        if self._voice_auto_send:
+            self._enqueue_voice_prompt(text)
+
+    def _enqueue_voice_prompt(self, prompt: str) -> None:
+        with self._assistant_lock:
+            assistant_busy = self._assistant_running
+
+        if assistant_busy:
+            with self._pending_voice_lock:
+                self._pending_voice_prompts.append(prompt)
+                pending_count = len(self._pending_voice_prompts)
+            self._emit("voice_pending", {"pending_count": pending_count})
+            self._voice_status = "Assistant busy. Transcript queued."
+            self._emit("voice_status", {"status": self._voice_status})
+            return
+
+        self._run_voice_prompt_async(prompt)
+
+    def _drain_pending_voice_prompts(self) -> None:
+        with self._assistant_lock:
+            if self._assistant_running:
+                return
+
+        next_prompt: Optional[str] = None
+        with self._pending_voice_lock:
+            if self._pending_voice_prompts:
+                next_prompt = self._pending_voice_prompts.pop(0)
+            pending_count = len(self._pending_voice_prompts)
+        self._emit("voice_pending", {"pending_count": pending_count})
+
+        if next_prompt:
+            self._run_voice_prompt_async(next_prompt)
+
+    def _run_voice_prompt_async(self, prompt: str) -> None:
+        def worker() -> None:
+            try:
+                self.ask_secretary(
+                    prompt=prompt,
+                    use_persona=None,
+                    source="voice",
+                    request_id=None,
+                    publish_user_event=False,
+                )
+                self._voice_status = "Voice prompt handled"
+                self._emit("voice_status", {"status": self._voice_status})
+            except Exception as exc:
+                self._voice_status = "Voice prompt failed"
+                self._emit("voice_status", {"status": self._voice_status})
+                self._emit("voice_error", {"error": str(exc)})
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    # ------------------------------------------------------------------
+    # Automation
+    # ------------------------------------------------------------------
+    def _get_dispatcher(self) -> ActionDispatcher:
+        if self.dispatcher is None:
+            self.dispatcher = ActionDispatcher()
+        return self.dispatcher
+
+    def run_automation(self, action_name: str, command: Dict[str, Any]) -> Dict[str, Any]:
+        if not isinstance(command, dict):
+            raise ValueError("Automation command must be an object.")
+
+        dispatcher = self._get_dispatcher()
+        result = dispatcher.dispatch(command)
+        if self.event_bus is not None:
+            self.event_bus.publish(
+                "ACTION_EXECUTED",
+                {"command": command, "result": result, "source": "electron"},
+            )
+
+        lowered = result.lower()
+        success = "error" not in lowered and "failed" not in lowered and "denied" not in lowered and "unknown" not in lowered
+        if success:
+            self._append_activity(f"{action_name}: {result}", level="success")
+        else:
+            self._append_activity(f"{action_name} failed: {result}", level="error")
+            if "unknown" in lowered:
+                fallback = self._ai_workaround_for_command(command)
+                if fallback.get("success") and isinstance(fallback.get("command"), dict):
+                    next_cmd = fallback["command"]
+                    next_result = self._get_dispatcher().dispatch(next_cmd)
+                    next_lowered = next_result.lower()
+                    next_success = "error" not in next_lowered and "failed" not in next_lowered and "denied" not in next_lowered and "unknown" not in next_lowered
+                    payload = {
+                        "action_name": action_name,
+                        "result": next_result,
+                        "success": next_success,
+                        "command": next_cmd,
+                        "source": fallback.get("source"),
+                    }
+                    self._emit("automation_result", payload)
+                    try:
+                        self._adapt_persona_from_automation_payload(payload)
+                    except Exception:
+                        pass
+                    return payload
+
+        payload = {
+            "action_name": action_name,
+            "result": result,
+            "success": success,
+        }
+        self._emit("automation_result", payload)
+        try:
+            self._adapt_persona_from_automation_payload(payload)
+        except Exception:
+            pass
+        return payload
+
+    def _ai_workaround_for_command(self, command: Dict[str, Any]) -> Dict[str, Any]:
+        tool = str(command.get("tool", "")).strip()
+        action = str(command.get("action", "")).strip()
+        params = command.get("params")
+        if params is None:
+            params = command.get("arguments", {}) or {}
+        prompt = (
+            "Convert the following request into a valid automation JSON using only supported desktop actions "
+            "(type_text, click_at, press_hotkey, take_screenshot, open_file, close_application, set_volume, create_directory). "
+            f"Tool: {tool or 'desktop'} Action: {action} Params: {json.dumps(params)}"
+        )
+        generated = self.generate_automation_command(prompt=prompt)
+        return generated
+
+    def run_automation_from_prompt(self, prompt: str) -> Dict[str, Any]:
+        # Prioritize quick commands for screenshot requests to ensure Desktop path works reliably
+        quick_command = self._quick_automation_command(prompt)
+        if quick_command is not None:
+            try:
+                return self.run_automation(action_name="Quick automation", command=quick_command)
+            except Exception:
+                pass
+        
+        # Fall back to LLM for other commands
+        generated = self.generate_automation_command(prompt=prompt)
+        if generated.get("success") and isinstance(generated.get("command"), dict):
+            command = generated["command"]
+            try:
+                command = self._augment_automation_command_from_prompt(prompt, command)
+            except Exception:
+                pass
+            result = self.run_automation(action_name=generated.get("action_name", "Automation action"), command=command)
+            result["command"] = command
+            result["source"] = generated.get("source")
+            try:
+                self._maybe_learn_template(prompt, command)
+            except Exception:
+                pass
+            return result
+        return {
+            "success": False,
+            "command": generated.get("command"),
+            "source": generated.get("source"),
+            "clarifications": generated.get("clarifications", []),
+            "error": generated.get("error", "Unable to generate a valid automation command."),
+        }
+
+    def set_automation_policy(self, approval_mode: Optional[str] = None, risk_threshold: Optional[float] = None) -> Dict[str, Any]:
+        result: Dict[str, Any] = {}
+        try:
+            import os
+            if approval_mode is not None:
+                mode = str(approval_mode).strip().lower()
+                os.environ["AUTOMATION_APPROVAL_MODE"] = mode
+                dispatcher = self._get_dispatcher()
+                try:
+                    dispatcher.governor.mode = mode
+                except Exception:
+                    pass
+                result["approval_mode"] = mode
+            if risk_threshold is not None:
+                try:
+                    threshold_str = str(float(risk_threshold))
+                except Exception:
+                    threshold_str = str(risk_threshold)
+                os.environ["AUTOMATION_RISK_THRESHOLD"] = threshold_str
+                result["risk_threshold"] = float(os.getenv("AUTOMATION_RISK_THRESHOLD", threshold_str))
+            if result:
+                self._append_activity("Automation policy updated.", level="info")
+                self._emit("runtime_metrics", self.get_runtime_metrics())
+        except Exception as exc:
+            self._append_activity(f"Automation policy update failed: {exc}", level="error")
+            return {"error": str(exc)}
+        return result
+
+    def generate_automation_command(self, prompt: str) -> Dict[str, Any]:
+        clean_prompt = (prompt or "").strip()
+        if not clean_prompt:
+            raise ValueError("Prompt is required.")
+
+        base_error = ""
+        command = None
+        clarifications: List[str] = []
+        source = "ollama"
+
+        try:
+            response_text = self._generate_automation_from_ollama(clean_prompt)
+            command = self._parse_automation_json(response_text)
+            if command is not None:
+                ok, clarifications = self._validate_automation_command(command)
+                if ok:
+                    return {"success": True, "command": command, "source": source, "clarifications": []}
+        except Exception as exc:
+            base_error = str(exc)
+
+        try:
+            gemini = GeminiClient()
+            if gemini.api_key:
+                source = "gemini"
+                response_text = self._generate_automation_from_gemini(gemini, clean_prompt)
+                command = self._parse_automation_json(response_text)
+                if command is not None:
+                    ok, clarifications = self._validate_automation_command(command)
+                    if ok:
+                        return {"success": True, "command": command, "source": source, "clarifications": []}
+        except Exception as exc:
+            if not base_error:
+                base_error = str(exc)
+
+        if not clarifications:
+            clarifications = self._automation_clarifications(command)
+
+        return {
+            "success": False,
+            "command": command,
+            "source": source,
+            "clarifications": clarifications,
+            "error": base_error or "Unable to generate a valid automation command.",
+        }
+
+    def _maybe_learn_template(self, prompt: str, command: Dict[str, Any]) -> None:
+        tool = str(command.get("tool", "")).strip()
+        action = str(command.get("action", "")).strip()
+        params = command.get("params")
+        if params is None:
+            params = command.get("arguments", {})
+        params = params if isinstance(params, dict) else {}
+        if tool not in ("open_app", "desktop"):
+            return
+        app = ""
+        if tool == "open_app":
+            app = str(params.get("application", "")).strip()
+        elif tool == "desktop" and action == "close_application":
+            app = str(params.get("application", "")).strip()
+        if not app:
+            return
+        escaped_app = re.escape(app)
+        pattern = re.sub(escaped_app, "(?P<app>.+?)", (prompt or "").strip(), flags=re.IGNORECASE)
+        if not pattern or "(?P<app>" not in pattern:
+            return
+        template = {"pattern": pattern, "tool": tool, "action": action, "app_group": "app"}
+        if tool == "open_app":
+            template["application"] = ""
+        self.add_automation_template(template)
+
+    def _generate_automation_from_ollama(self, prompt: str) -> str:
+        system_context = self._automation_llm_system_context()
+        chunks: List[str] = []
+        for chunk in self.ollama.generate_response(prompt, system_context=system_context):
+            chunks.append(chunk)
+            if len("".join(chunks)) > 1200:
+                break
+        return "".join(chunks).strip()
+
+    def _adapt_persona_from_prompt(self, prompt: str, response: str, source: str) -> None:
+        manager = self._get_persona_manager(username=self._persona_username)
+        lowered = (prompt or "").lower()
+        if any(k in lowered for k in ("be concise", "short answer", "brief")):
+            manager.update_trait("verbosity", -0.05)
+        if any(k in lowered for k in ("explain", "detailed", "elaborate", "why")):
+            manager.update_trait("verbosity", +0.05)
+        if source == "voice":
+            manager.update_trait("tone", +0.02)
+        if any(k in lowered for k in ("careful", "confirm", "ask before")):
+            manager.update_trait("risk_tolerance", -0.05)
+
+    def _adapt_persona_from_automation_payload(self, payload: Dict[str, Any]) -> None:
+        manager = self._get_persona_manager(username=self._persona_username)
+        result = str(payload.get("result", "")).lower()
+        if "denied" in result:
+            manager.update_trait("risk_tolerance", -0.05)
+        elif payload.get("success"):
+            manager.update_trait("risk_tolerance", +0.02)
+    def _assistant_llm_label(self) -> str:
+        if self._assistant_llm_mode == "hybrid":
+            return f"hybrid(local={self.local_llm.base_url},cloud={self.cloud_llm.base_url})"
+        if self._assistant_llm_mode == "cloud":
+            return self.cloud_llm.base_url
+        return self.local_llm.base_url
+
+    def _assistant_model_label(self) -> str:
+        if self._assistant_llm_mode == "hybrid":
+            return f"local={self.local_llm.model},cloud={self.cloud_llm.model}"
+        if self._assistant_llm_mode == "cloud":
+            return self.cloud_llm.model
+        return self.local_llm.model
+
+    def _pick_assistant_llm(
+        self,
+        prompt: str,
+        system_context: Optional[str] = None,
+        history: Optional[List[Dict[str, str]]] = None,
+    ) -> AssistantLLM:
+        mode = self._assistant_llm_mode
+        if mode == "cloud":
+            return self.cloud_llm if self.cloud_llm.is_configured() else self.local_llm
+        if mode == "local":
+            return self.local_llm
+        prompt_text = (prompt or "").lower()
+        if self._is_sensitive_prompt(prompt_text):
+            return self.local_llm
+        if not self.cloud_llm.is_configured():
+            return self.local_llm
+        if self._is_cloud_preferred_prompt(prompt_text):
+            return self.cloud_llm
+        if self._is_complex_task(prompt_text):
+            return self.cloud_llm
+        if self._should_route_to_cloud(prompt, system_context=system_context, history=history):
+            return self.cloud_llm
+        return self.local_llm
+
+    def _is_sensitive_prompt(self, prompt: str) -> bool:
+        if not prompt:
+            return False
+        for group in self.MEMORY_CATEGORY_KEYWORDS.values():
+            if any(key in prompt for key in group):
+                return True
+        sensitive_terms = (
+            "password",
+            "passcode",
+            "2fa",
+            "otp",
+            "ssn",
+            "social security",
+            "bank",
+            "iban",
+            "routing",
+            "credit card",
+            "debit card",
+            "cvv",
+            "account number",
+            "address",
+            "email",
+            "phone",
+            "medical",
+            "health",
+            "resume",
+            "contract",
+            "invoice",
+            "salary",
+        )
+        return any(term in prompt for term in sensitive_terms)
+
+    def _is_cloud_preferred_prompt(self, prompt: str) -> bool:
+        if not prompt:
+            return False
+        cloud_terms = (
+            "latest",
+            "current",
+            "news",
+            "research",
+            "benchmark",
+            "compare",
+            "pricing",
+            "policy",
+            "regulation",
+            "market",
+            "trend",
+        )
+        return any(term in prompt for term in cloud_terms)
+
+    @staticmethod
+    def _is_complex_task(prompt: str) -> bool:
+        if not prompt:
+            return False
+        terms = (
+            "complex reasoning",
+            "code generation",
+            "generate code",
+            "write code",
+            "long context",
+            "long-context",
+            "analysis",
+            "research",
+            "advanced planning",
+            "structured data extraction",
+            "extract data",
+            "multi-step",
+            "multi step",
+            "logical thinking",
+            "refactor",
+        )
+        return any(term in prompt for term in terms)
+
+    def _should_route_to_cloud(
+        self,
+        prompt: str,
+        system_context: Optional[str] = None,
+        history: Optional[List[Dict[str, str]]] = None,
+    ) -> bool:
+        if self._is_privacy_risk(prompt):
+            return False
+        complexity = self._complexity_score(prompt)
+        context_pressure = self._context_pressure(prompt, system_context=system_context, history=history)
+        mcs = float(self._system_profile.get("capability_level", 0))
+        lfs = (mcs * 0.4) - (context_pressure * 0.3) - (complexity * 0.3)
+        threshold = 0.3 - (mcs * 0.05)
+        return lfs < threshold
+
+    def _context_pressure(
+        self,
+        prompt: str,
+        system_context: Optional[str] = None,
+        history: Optional[List[Dict[str, str]]] = None,
+    ) -> float:
+        local_ctx = self._parse_env_int("OLLAMA_NUM_CTX") or 2048
+        text_parts = [prompt or "", system_context or ""]
+        if history:
+            for item in history:
+                text_parts.append(str(item.get("content", "")))
+        total_chars = sum(len(part) for part in text_parts)
+        total_tokens = max(1.0, total_chars / 4.0)
+        return min(1.0, float(total_tokens / max(1, local_ctx)))
+
+    @staticmethod
+    def _parse_env_int(name: str) -> Optional[int]:
+        raw = os.getenv(name, "")
+        if raw is None or not str(raw).strip():
+            return None
+        try:
+            value = int(str(raw).strip())
+        except Exception:
+            return None
+        if value <= 0:
+            return None
+        return value
+
+    @staticmethod
+    def _parse_env_float(name: str) -> Optional[float]:
+        raw = os.getenv(name, "")
+        if raw is None or not str(raw).strip():
+            return None
+        try:
+            return float(str(raw).strip())
+        except Exception:
+            return None
+
+    def _complexity_score(self, prompt: str) -> float:
+        text = (prompt or "").lower()
+        score = 0.0
+        if any(term in text for term in ("analyze", "compare", "design architecture")):
+            score += 2.0
+        if any(term in text for term in ("code generation", "generate code", "write code", "refactor")):
+            score += 2.0
+        if any(term in text for term in ("multi-step", "multi step", "plan", "planning")):
+            score += 2.0
+        if any(term in text for term in ("json", "schema", "structured")):
+            score += 1.0
+        constraints = len(re.findall(r"\b(must|should|need to|require)\b", text))
+        if constraints >= 3:
+            score += 1.0
+        return min(5.0, score)
+
+    def _is_privacy_risk(self, prompt: str) -> bool:
+        score = 0
+        text = (prompt or "").lower()
+        if self._is_sensitive_prompt(text):
+            score += 2
+        if re.search(r"\b\d{3}-\d{2}-\d{4}\b", text):
+            score += 2
+        if re.search(r"\b\d{13,19}\b", text):
+            score += 2
+        if re.search(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", text):
+            score += 1
+        if re.search(r"\b\+?\d[\d\s().-]{7,}\b", text):
+            score += 1
+        threshold = self._parse_env_int("PRIVACY_RISK_THRESHOLD") or 2
+        return score >= threshold
+
+    def _estimate_local_confidence(self, prompt: str, response: str) -> Optional[float]:
+        system_context = (
+            "Rate your confidence in the answer from 0 to 1. "
+            "Return only a number."
+        )
+        payload = f"Question: {prompt}\nAnswer: {response}\nConfidence:"
+        try:
+            chunks: List[str] = []
+            for chunk in self.local_llm.generate_response(
+                payload,
+                system_context=system_context,
+                history=None,
+                cancel_event=None,
+            ):
+                chunks.append(chunk)
+                if len("".join(chunks)) > 16:
+                    break
+            text = "".join(chunks).strip()
+            value = float(re.findall(r"0?\.\d+|1\.0|1", text)[0])
+            return max(0.0, min(1.0, value))
+        except Exception:
+            return None
+
+    def _build_system_profile(self) -> Dict[str, Any]:
+        ram_gb = self._detect_ram_gb()
+        gpu_vram = self._detect_gpu_vram_gb()
+        model_size = self._parse_model_size_b(self.local_llm.model)
+        tokens_per_sec = self._parse_env_float("OLLAMA_TOKENS_PER_SEC")
+        mcs = 0
+        if ram_gb >= 32:
+            mcs += 2
+        elif ram_gb >= 16:
+            mcs += 1
+        if gpu_vram >= 12:
+            mcs += 2
+        elif gpu_vram >= 6:
+            mcs += 1
+        if model_size >= 8:
+            mcs += 1
+        if tokens_per_sec is not None:
+            if tokens_per_sec >= 25:
+                mcs += 1
+            elif tokens_per_sec >= 10:
+                mcs += 0.5
+        return {
+            "ram_gb": ram_gb,
+            "gpu_vram_gb": gpu_vram,
+            "model_size_b": model_size,
+            "tokens_per_sec": tokens_per_sec,
+            "capability_level": mcs,
+        }
+
+    @staticmethod
+    def _detect_ram_gb() -> int:
+        try:
+            if shutil.which("sysctl"):
+                output = subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True).strip()
+                return int(int(output) / (1024 ** 3))
+        except Exception:
+            pass
+        try:
+            if os.path.exists("/proc/meminfo"):
+                with open("/proc/meminfo", "r", encoding="utf-8") as handle:
+                    for line in handle:
+                        if line.startswith("MemTotal:"):
+                            parts = line.split()
+                            kb = int(parts[1])
+                            return int(kb / (1024 ** 2))
+        except Exception:
+            pass
+        return 0
+
+    @staticmethod
+    def _detect_gpu_vram_gb() -> int:
+        raw = os.getenv("GPU_VRAM_GB", "").strip()
+        if raw:
+            try:
+                return int(float(raw))
+            except Exception:
+                return 0
+        return 0
+
+    @staticmethod
+    def _parse_model_size_b(model_name: str) -> int:
+        match = re.search(r"(\d+)\s*b", str(model_name or "").lower())
+        if match:
+            try:
+                return int(match.group(1))
+            except Exception:
+                return 0
+        return 0
+
+    def _refine_prompt_for_cloud(self, prompt: str) -> Tuple[str, bool, Dict[str, str]]:
+        store = IdentityStore(username=self._assistant_memory_user)
+        redacted, replacements = map_placeholders(prompt, store)
+        system_context = (
+            "Rewrite the user request to remove personal or sensitive data. "
+            "Keep the intent and required technical details. "
+            "Exclude names, emails, phone numbers, addresses, credentials, account details, and identifiers. "
+            "Return only the rewritten request."
+        )
+        try:
+            chunks: List[str] = []
+            for chunk in self.local_llm.generate_response(
+                redacted,
+                system_context=system_context,
+                history=None,
+                cancel_event=None,
+            ):
+                chunks.append(chunk)
+                if len("".join(chunks)) > 2000:
+                    break
+            rewritten = "".join(chunks).strip()
+            if not rewritten:
+                return "", False, {}
+            return rewritten, True, replacements
+        except Exception:
+            return "", False, {}
+
+    def _generate_automation_from_gemini(self, client: GeminiClient, prompt: str) -> str:
+        system_context = self._automation_llm_system_context()
+        return client.generate_text(prompt=prompt, system_context=system_context)
+
+    @staticmethod
+    def _normalize_app_name(name: str) -> str:
+        m = {
+            "chrome": "Google Chrome",
+            "google chrome": "Google Chrome",
+            "safari": "Safari",
+            "firefox": "Firefox",
+            "terminal": "Terminal",
+            "vscode": "Visual Studio Code",
+            "code": "Visual Studio Code",
+            "finder": "Finder",
+            "system settings": "System Settings",
+            "activity monitor": "Activity Monitor",
+        }
+        lowered = (name or "").strip().lower()
+        return m.get(lowered, name.strip())
+
+    @staticmethod
+    def _is_known_app(name: str) -> bool:
+        known = {
+            "google chrome",
+            "safari",
+            "firefox",
+            "terminal",
+            "visual studio code",
+            "finder",
+            "system settings",
+            "activity monitor",
+        }
+        return (name or "").strip().lower() in known
+
+    def _quick_automation_command(self, prompt: str) -> Optional[Dict[str, Any]]:
+        raw = (prompt or "").strip()
+        if not raw:
+            return None
+        tmpl = self._match_template(raw)
+        if tmpl:
+            if tmpl.get("tool") == "open_app":
+                app = str((tmpl.get("arguments") or {}).get("application", "")).strip()
+                normalized = self._normalize_app_name(app)
+                if self._is_known_app(normalized):
+                    return {"tool": "open_app", "arguments": {"application": normalized}}
+            if tmpl.get("tool") == "desktop" and tmpl.get("action") == "close_application":
+                app = str((tmpl.get("params") or {}).get("application", "")).strip()
+                normalized = self._normalize_app_name(app)
+                if self._is_known_app(normalized):
+                    return {"tool": "desktop", "action": "close_application", "params": {"application": normalized}}
+        effective_raw = raw
+        addressed = False
+        for _ in range(3):
+            m = re.match(
+                r"^\s*(?:please|pls|plz|hey|hi|hello|yo|assistant|secretary|"
+                r"can\s+(?:you|u)(?:\s+please)?|could\s+(?:you|u)(?:\s+please)?|would\s+(?:you|u)(?:\s+please)?)\s+",
+                effective_raw,
+                flags=re.IGNORECASE,
+            )
+            if not m:
+                break
+            effective_raw = effective_raw[m.end():].lstrip()
+            addressed = True
+        effective_lower = effective_raw.lower()
+        if not effective_raw:
+            return None
+
+        # open application imperative
+        if effective_lower.startswith("open "):
+            value = effective_raw[5:].strip().strip('"').strip("'").rstrip("?.!").strip()
+            for tail in (" now", " please", " pls", " plz", " thanks", " thank you"):
+                if value.lower().endswith(tail):
+                    value = value[: -len(tail)].rstrip()
+            normalized = self._normalize_app_name(value)
+            if (addressed or self._is_known_app(normalized)) and not re.match(r"^https?://", value) and not os.path.exists(os.path.expanduser(value)):
+                return {"tool": "open_app", "arguments": {"application": normalized}}
+        # close/exit/quit application imperative
+        for verb in ("close ", "exit ", "quit "):
+            if effective_lower.startswith(verb):
+                value = effective_raw[len(verb):].strip().strip('"').strip("'").rstrip("?.!").strip()
+                for tail in (" now", " please", " pls", " plz", " thanks", " thank you"):
+                    if value.lower().endswith(tail):
+                        value = value[: -len(tail)].rstrip()
+                if value:
+                    normalized = self._normalize_app_name(value)
+                    if addressed or self._is_known_app(normalized):
+                        return {
+                            "tool": "desktop",
+                            "action": "close_application",
+                            "params": {"application": normalized},
+                        }
+        # volume
+        m = re.search(r"(set|change)\s+volume\s+(to\s+)?(\d{1,3})\s*%?", effective_lower)
+        if m:
+            try:
+                level = int(m.group(3))
+                return {"tool": "desktop", "action": "set_volume", "params": {"level": level}}
+            except Exception:
+                return None
+        m2 = re.search(r"(increase|raise|turn\s+up)\s+volume\s+(to\s+)?(\d{1,3})\s*%?", effective_lower)
+        if m2:
+            try:
+                level = int(m2.group(3))
+                return {"tool": "desktop", "action": "set_volume", "params": {"level": level}}
+            except Exception:
+                return None
+        m3 = re.search(r"(decrease|lower|turn\s+down)\s+volume\s+(to\s+)?(\d{1,3})\s*%?", effective_lower)
+        if m3:
+            try:
+                level = int(m3.group(3))
+                return {"tool": "desktop", "action": "set_volume", "params": {"level": level}}
+            except Exception:
+                return None
+        if "increase volume" in effective_lower or "volume up" in effective_lower:
+            return {"tool": "desktop", "action": "set_volume", "params": {"delta": +10}}
+        if "decrease volume" in effective_lower or "volume down" in effective_lower:
+            return {"tool": "desktop", "action": "set_volume", "params": {"delta": -10}}
+        if "screenshot" in effective_lower or "screen shot" in effective_lower or "capture screen" in effective_lower:
+            path = None
+            if "desktop" in effective_lower or "save to desktop" in effective_lower or "save in desktop" in effective_lower:
+                path = "~/Desktop"
+            params = {"open": True}
+            if path:
+                params["path"] = path
+            return {"tool": "desktop", "action": "take_screenshot", "params": params}
+        # text with explicit color hint (must be checked before generic color routing)
+        m_text_color = re.search(
+            r"(move\s+(?:cursor|mouse)\s+to|click)\s+(?:the\s+)?"
+            r"(?:text\s+(?:that\s+)?(?:says|saying)\s+)(.+?)\s+"
+            r"(?:written\s+in|in|with)\s+"
+            r"(#[0-9a-fA-F]{6}|red|green|blue|yellow|orange|purple|pink|black|white|gray|grey)\b",
+            effective_lower,
+        )
+        if m_text_color:
+            verb = m_text_color.group(1)
+            label = (m_text_color.group(2) or "").strip().strip('"').strip("'").strip()
+            col = (m_text_color.group(3) or "").strip()
+            if label:
+                return {
+                    "tool": "desktop",
+                    "action": "move_to_text_target",
+                    "params": {"text": label, "color": col, "click": "click" in verb},
+                }
+        # date/calendar targeting in corners
+        m_date = re.search(
+            r"(move\s+(?:cursor|mouse)\s+to|click)\s+(?:the\s+)?(date|calendar|time|clock)\s+(?:in\s+(?:the\s+)?)?(top\s+right|top\s+left|bottom\s+right|bottom\s+left)\s+corner(?:\s+of\s+(?:the\s+)?screen)?",
+            effective_lower,
+        )
+        if m_date:
+            verb = m_date.group(1)
+            target = m_date.group(2).strip()
+            corner = m_date.group(3).strip().replace(" ", "_")
+            return {
+                "tool": "desktop",
+                "action": "move_to_icon_target",
+                "params": {"name": target, "corner": corner, "click": "click" in verb},
+            }
+        
+        # date/calendar targeting - flexible pattern without "corner" word
+        m_date_flexible = re.search(
+            r"(move\s+(?:cursor|mouse)\s+to|click)\s+(?:the\s+)?(date|calendar|time|clock)(?:\s+in\s+(?:the\s+)?(top\s+right|top\s+left|bottom\s+right|bottom\s+left)(?:\s+of\s+(?:the\s+)?screen)?)?",
+            effective_lower,
+        )
+        if m_date_flexible:
+            verb = m_date_flexible.group(1)
+            target = m_date_flexible.group(2).strip()
+            corner_match = m_date_flexible.group(3)
+            corner = corner_match.strip().replace(" ", "_") if corner_match else "top_right"  # default to top_right for date
+            return {
+                "tool": "desktop",
+                "action": "move_to_icon_target",
+                "params": {"name": target, "corner": corner, "click": "click" in verb},
+            }
+        
+        # text looking like date/calendar
+        m_date_text = re.search(
+            r"(move\s+(?:cursor|mouse)\s+to|click)\s+(?:the\s+)?text\s+(?:that\s+)?(?:looks\s+like|saying|says)\s+(?:a\s+)?(date|calendar|time|clock)(?:\s+in\s+(?:the\s+)?(top\s+right|top\s+left|bottom\s+right|bottom\s+left)(?:\s+of\s+(?:the\s+)?screen)?)?",
+            effective_lower,
+        )
+        if m_date_text:
+            verb = m_date_text.group(1)
+            target = m_date_text.group(2).strip()
+            corner_match = m_date_text.group(3)
+            corner = corner_match.strip().replace(" ", "_") if corner_match else "top_right"  # default to top_right for date
+            return {
+                "tool": "desktop",
+                "action": "move_to_text_target",
+                "params": {"text": target, "corner": corner, "click": "click" in verb},
+            }
+        
+        # element description: picture-in-picture / pip video/window/player
+        m_pip = re.search(
+            r"(move\s+(?:cursor|mouse)\s+to|click)\s+(?:the\s+)?(?:(?:picture\s+in\s+picture)|pip)\s+(?:video|window|player)",
+            effective_lower,
+        )
+        if m_pip:
+            verb = m_pip.group(1)
+            corner = None
+            mside = re.search(r"in\s+(?:the\s+)?(right|left)\s+(?:of\s+the\s+screen|side)", effective_lower)
+            if mside:
+                side = mside.group(1).strip().lower()
+                corner = "top_right" if side == "right" else "top_left"
+            return {
+                "tool": "desktop",
+                "action": "move_to_icon_target",
+                "params": {"name": "picture in picture video", "corner": corner, "click": "click" in verb},
+            }
+        # color-based target movement/click
+        mverb = re.search(r"(move\s+(?:cursor|mouse)\s+to|click\s+)", effective_lower)
+        col_match = None
+        verb = ""
+        if mverb:
+            verb = mverb.group(1)
+            tail = effective_lower[mverb.end():]
+            col_match = re.search(r"(#[0-9a-fA-F]{6}|red|green|blue|yellow|orange|purple|pink|black|white|gray|grey)\b", tail)
+        if col_match:
+            col = col_match.group(1)
+            mcorner = re.search(r"(top\s+left|top\s+right|bottom\s+left|bottom\s+right|left|right)\s+corner", effective_lower)
+            if mcorner:
+                raw_corner = mcorner.group(1).strip().lower()
+                corner = raw_corner.replace(" ", "_")
+                if raw_corner in ("left", "right"):
+                    corner = "top_left" if raw_corner == "left" else "top_right"
+                return {
+                    "tool": "desktop",
+                    "action": "move_to_corner_color",
+                    "params": {"color": col, "corner": corner, "click": "click" in verb, "tolerance": 28, "min_area": 40},
+                }
+            return {
+                "tool": "desktop",
+                "action": "move_to_color_target",
+                "params": {"color": col, "click": "click" in verb, "tolerance": 32, "min_area": 160},
+            }
+        # icon/element description with corner
+        m_icon_corner = re.search(
+            r"(move\s+(?:cursor|mouse)\s+to|click)\s+(?:the\s+)?(.*?)\s+in\s+(?:the\s+)?(top\s+left|top\s+right|bottom\s+left|bottom\s+right)\s+corner",
+            effective_lower,
+        )
+        if m_icon_corner:
+            verb = m_icon_corner.group(1)
+            target = m_icon_corner.group(2).strip()
+            # sanitize common words around icon names
+            target = re.sub(r"^(?:icon|button)\s+", "", target).strip()
+            target = re.sub(r"\s+(?:icon|button)$", "", target).strip()
+            corner = m_icon_corner.group(3).strip().replace(" ", "_")
+            if target:
+                return {
+                    "tool": "desktop",
+                    "action": "move_to_icon_target",
+                    "params": {"name": target, "corner": corner, "click": "click" in verb},
+                }
+        
+        # icon with side phrases (right/left side of screen)
+        m_icon_side = re.search(
+            r"(move\s+(?:cursor|mouse)\s+to|click)\s+(?:the\s+)?(?:icon\s+)?(.*?)\s+(?:in|on)\s+(?:the\s+)?(right|left)\s+(?:side|(?:of\s+(?:the\s+)?screen))",
+            effective_lower,
+        )
+        if m_icon_side:
+            verb = m_icon_side.group(1)
+            target = m_icon_side.group(2).strip()
+            target = re.sub(r"^(?:icon|button)\s+", "", target).strip()
+            target = re.sub(r"\s+(?:icon|button)$", "", target).strip()
+            side = m_icon_side.group(3).strip().lower()
+            corner = "top_right" if side == "right" else "top_left"
+            if target:
+                return {
+                    "tool": "desktop",
+                    "action": "move_to_icon_target",
+                    "params": {"name": target, "corner": corner, "click": "click" in verb},
+                }
+
+        # icon with top-of-screen phrasing
+        m_icon_top = re.search(
+            r"(move\s+(?:cursor|mouse)\s+to|click)\s+(?:the\s+)?(?:icon\s+)?(.*?)\s+(?:in|on)\s+(?:the\s+)?top\s+(?:of\s+(?:the\s+)?screen)?",
+            effective_lower,
+        )
+        if m_icon_top:
+            verb = m_icon_top.group(1)
+            target = m_icon_top.group(2).strip()
+            target = re.sub(r"^(?:icon|button)\s+", "", target).strip()
+            target = re.sub(r"\s+(?:icon|button)$", "", target).strip()
+            corner = "top_right"
+            if target:
+                return {
+                    "tool": "desktop",
+                    "action": "move_to_icon_target",
+                    "params": {"name": target, "corner": corner, "click": "click" in verb},
+                }
+        
+        mtext_direct = re.search(
+            r"(move\s+(?:cursor|mouse)\s+to|click)\s+(?:the\s+)?(?:text\s+(?:that\s+)?(?:says|saying)\s+)?([a-z0-9# ]+)",
+            effective_lower,
+        )
+        if mtext_direct:
+            verb = mtext_direct.group(1)
+            label = mtext_direct.group(2).strip()
+            mcorner2 = re.search(r"(top\s+left|top\s+right|bottom\s+left|bottom\s+right)\s+corner", effective_lower)
+            params = {"text": label, "click": "click" in verb}
+            if mcorner2:
+                params["corner"] = mcorner2.group(1).replace(" ", "_")
+            return {"tool": "desktop", "action": "move_to_text_target", "params": params}
+        
+        # text-based target - quoted/says format (original)
+        mtext = re.search(
+            r"(move\s+(?:cursor|mouse)\s+to|click)\s+(?:the\s+)?(?:one\s+that\s+)?(?:says\s+([a-z0-9# ]+)|[\"']([a-z0-9# ]+)[\"'])",
+            effective_lower,
+        )
+        if mtext:
+            verb = mtext.group(1)
+            label = (mtext.group(2) or mtext.group(3) or "").strip()
+            mcorner2 = re.search(r"(top\s+left|top\s+right|bottom\s+left|bottom\s+right)\s+corner", effective_lower)
+            params = {"text": label, "click": "click" in verb}
+            if mcorner2:
+                params["corner"] = mcorner2.group(1).replace(" ", "_")
+            return {"tool": "desktop", "action": "move_to_text_target", "params": params}
+        if re.search(r"(looks like|shape like).*close button", effective_lower) or "icon that looks like close button" in effective_lower:
+            mcorner3 = re.search(r"(top\s+left|top\s+right|bottom\s+left|bottom\s+right|left|right)\s+corner", effective_lower)
+            corner = None
+            if mcorner3:
+                raw = mcorner3.group(1).strip().lower()
+                corner = raw.replace(" ", "_")
+                if raw in ("left", "right"):
+                    corner = "top_left" if raw == "left" else "top_right"
+            return {"tool": "desktop", "action": "move_to_shape_hint", "params": {"shape": "close", "corner": corner, "click": True}}
+        # directory creation
+        if re.search(r"create\s+(?:new\s+)?(?:folder|directory)", effective_lower):
+            # Extract directory name and path
+            name_match = re.search(r"(?:called|named)\s+([\w\-]+)", effective_lower)
+            if not name_match:
+                # Try to extract from end of sentence
+                name_match = re.search(r"(?:folder|directory)\s+([\w\-]+)", effective_lower)
+            
+            dir_name = name_match.group(1) if name_match else "New Folder"
+            
+            # Determine path
+            path = "~/Desktop"  # default to desktop
+            if "desktop" in effective_lower:
+                path = "~/Desktop"
+            elif "documents" in effective_lower:
+                path = "~/Documents"
+            elif "downloads" in effective_lower:
+                path = "~/Downloads"
+            
+            return {
+                "tool": "desktop", 
+                "action": "create_directory", 
+                "params": {"name": dir_name, "path": path}
+            }
+        return None
+
+    @staticmethod
+    def _automation_llm_system_context() -> str:
+        return (
+            "Return only a JSON object for a single automation command. "
+            "If the user asks to open, close, exit, or quit an app, return the appropriate open_app or desktop.close_application command. "
+            "If the user mentions volume up/down or set volume, return desktop.set_volume. "
+            "If the user asks to create a folder or directory, return desktop.create_directory. "
+            "If the user asks to move or drag the mouse, or scroll, or perform copy/paste, return the matching desktop action. "
+            "If the user refers to an icon or element category (e.g., 'apple icon', 'settings icon', 'close icon', 'picture in picture video', 'pip video', 'mini player', 'date', 'calendar', 'time', 'clock'), prefer desktop.move_to_icon_target with params {\"name\":\"...\",\"corner\":\"top_left|top_right|bottom_left|bottom_right\",\"click\":true/false}. "
+            "If the user refers to visible text (e.g., 'text says play', 'click play'), prefer desktop.move_to_text_target with params {\"text\":\"short label\",\"corner\":\"...\",\"click\":true/false,\"color\":\"optional color hint like green or #00ff00\"}. "
+            "Do not echo the entire user sentence as the text value; pick a concise target label inferred from context. "
+            "Map side phrases ('on the right of the screen', 'right side') to corner 'top_right'; ('left side') to 'top_left'. "
+            "Valid shapes:\n"
+            '{"tool":"open_app","arguments":{"application":"App Name"}}\n'
+            '{"tool":"browser","action":"open_page","params":{"url":"https://example.com"}}\n'
+            '{"tool":"browser","action":"search","params":{"query":"search query"}}\n'
+            '{"tool":"browser","action":"click_selector","params":{"selector":"css selector"}}\n'
+            '{"tool":"browser","action":"extract_content","params":{"selector":"body"}}\n'
+            '{"tool":"desktop","action":"type_text","params":{"text":"...", "interval":0.05}}\n'
+            '{"tool":"desktop","action":"click_at","params":{"x":100,"y":200}}\n'
+            '{"tool":"desktop","action":"press_hotkey","params":{"keys":["command","shift","p"]}}\n'
+            '{"tool":"desktop","action":"move_mouse","params":{"x":100,"y":200}}\n'
+            '{"tool":"desktop","action":"drag_mouse","params":{"from_x":100,"from_y":200,"to_x":300,"to_y":400}}\n'
+            '{"tool":"desktop","action":"right_click","params":{"x":100,"y":200}}\n'
+            '{"tool":"desktop","action":"double_click","params":{"x":100,"y":200}}\n'
+            '{"tool":"desktop","action":"scroll","params":{"amount":-500}}\n'
+            '{"tool":"desktop","action":"move_to_color_target","params":{"color":"red","click":false,"tolerance":40,"min_area":300}}\n'
+            '{"tool":"desktop","action":"move_to_corner_color","params":{"color":"red","corner":"top_right","click":true}}\n'
+            '{"tool":"desktop","action":"move_to_text_target","params":{"text":"play","click":true,"corner":"bottom_left"}}\n'
+            '{"tool":"desktop","action":"move_to_text_target","params":{"text":"ollama","click":false,"color":"green"}}\n'
+            '{"tool":"desktop","action":"move_to_icon_target","params":{"name":"apple icon","corner":"top_left","click":false}}\n'
+            '{"tool":"desktop","action":"move_to_icon_target","params":{"name":"date","corner":"top_right","click":true}}\n'
+            '{"tool":"desktop","action":"move_to_icon_target","params":{"name":"picture in picture video","corner":"top_right","click":false}}\n'
+            '{"tool":"desktop","action":"take_screenshot","params":{"open":true}}\n'
+            '{"tool":"desktop","action":"take_screenshot","params":{"open":true,"path":"~/Desktop"}}\n'
+            '{"tool":"desktop","action":"open_file","params":{"path":"/path/to/file"}}\n'
+            '{"tool":"desktop","action":"close_application","params":{"application":"App Name"}}\n'
+            '{"tool":"desktop","action":"set_volume","params":{"level":75}}\n'
+            '{"tool":"desktop","action":"create_directory","params":{"name":"FolderName","path":"~/Desktop"}}\n'
+            '{"tool":"desktop","action":"copy","params":{}}\n'
+            '{"tool":"desktop","action":"paste","params":{}}\n'
+            '{"tool":"desktop","action":"cut","params":{}}\n'
+            '{"tool":"desktop","action":"select_all","params":{}}\n'
+            "Do not include markdown or commentary."
+        )
+
+    @staticmethod
+    def _parse_automation_json(text: str) -> Optional[Dict[str, Any]]:
+        raw = str(text or "")
+        match = re.search(r"\{[\s\S]*\}", raw)
+        if not match:
+            return None
+        snippet = match.group(0)
+        try:
+            parsed = json.loads(snippet)
+        except Exception:
+            return None
+        if not isinstance(parsed, dict):
+            return None
+        return parsed
+
+    @staticmethod
+    def _validate_automation_command(command: Dict[str, Any]) -> Tuple[bool, List[str]]:
+        if not isinstance(command, dict):
+            return False, ["Provide a JSON object with tool, action, and params."]
+        tool = str(command.get("tool", "")).strip()
+        action = str(command.get("action", "")).strip()
+        params = command.get("params")
+        if params is None:
+            params = command.get("arguments", {})
+        params = params if isinstance(params, dict) else {}
+
+        if not tool:
+            return False, ["Which tool should be used: open_app, browser, or desktop?"]
+
+        if tool == "open_app":
+            application = str(params.get("application", "")).strip()
+            if not application:
+                return False, ["Which application should be opened?"]
+            return True, []
+
+        if tool == "browser":
+            if not action:
+                return False, ["Which browser action: open_page, search, click_selector, extract_content?"]
+            if action == "open_page":
+                url = str(params.get("url", "")).strip()
+                if not url:
+                    return False, ["What URL should be opened?"]
+                return True, []
+            if action == "search":
+                query = str(params.get("query", "")).strip()
+                if not query:
+                    return False, ["What search query should be used?"]
+                return True, []
+            if action == "click_selector":
+                selector = str(params.get("selector", "")).strip()
+                if not selector:
+                    return False, ["Which CSS selector should be clicked?"]
+                return True, []
+            if action == "extract_content":
+                return True, []
+            return False, [f"Unsupported browser action '{action}'. Choose open_page, search, click_selector, extract_content."]
+
+        if tool == "desktop":
+            if not action:
+                return False, [
+                    "Which desktop action: type_text, click_at, press_hotkey, move_mouse, drag_mouse, right_click, double_click, scroll, take_screenshot, open_file, close_application, set_volume, create_directory, copy, paste, cut, select_all?"
+                ]
+            if action == "move_to_icon_target":
+                icon_name = str(params.get("name", "")).strip()
+                if not icon_name:
+                    return False, ["Provide icon name/description, e.g., 'apple icon' or 'settings icon'."]
+                return True, []
+            if action == "type_text":
+                text = str(params.get("text", "")).strip()
+                if not text:
+                    return False, ["What text should be typed?"]
+                return True, []
+            if action == "click_at":
+                x = params.get("x")
+                y = params.get("y")
+                if x is None or y is None:
+                    return False, ["Provide both x and y coordinates for the click."]
+                return True, []
+            if action == "press_hotkey":
+                keys = params.get("keys")
+                if not isinstance(keys, list) or not keys:
+                    return False, ["Which keys should be pressed? Example: [\"command\",\"shift\",\"p\"]."]
+                return True, []
+            if action == "move_mouse":
+                x = params.get("x")
+                y = params.get("y")
+                if x is None or y is None:
+                    return False, ["Provide x and y coordinates."]
+                return True, []
+            if action == "drag_mouse":
+                fx = params.get("from_x")
+                fy = params.get("from_y")
+                tx = params.get("to_x")
+                ty = params.get("to_y")
+                if fx is None or fy is None or tx is None or ty is None:
+                    return False, ["Provide from_x, from_y, to_x, to_y."]
+                return True, []
+            if action == "right_click":
+                return True, []
+            if action == "double_click":
+                return True, []
+            if action == "scroll":
+                amount = params.get("amount")
+                if amount is None:
+                    return False, ["Provide scroll amount (positive or negative integer)."]
+                return True, []
+            if action == "move_to_shape_hint":
+                shape = str(params.get("shape", "")).strip()
+                if not shape:
+                    return False, ["Provide a shape hint like 'close'."]
+                return True, []
+            if action == "move_to_color_target":
+                color = str(params.get("color", "")).strip()
+                if not color:
+                    return False, ["Provide a color name or hex like #ff0000."]
+                return True, []
+            if action == "move_to_corner_color":
+                color = str(params.get("color", "")).strip()
+                corner = str(params.get("corner", "")).strip().lower().replace(" ", "_")
+                if not color:
+                    return False, ["Provide a color name or hex like #ff0000."]
+                if corner not in ("top_left", "top_right", "bottom_left", "bottom_right"):
+                    return False, ["Provide a valid corner: top_left, top_right, bottom_left, bottom_right."]
+                return True, []
+            if action == "move_to_text_target":
+                text = str(params.get("text", "")).strip()
+                if not text:
+                    return False, ["Provide target text, e.g., 'play' or 'close'."]
+                return True, []
+            if action == "take_screenshot":
+                return True, []
+            if action == "open_file":
+                path = str(params.get("path", "")).strip()
+                if not path:
+                    return False, ["Which file path should be opened?"]
+                return True, []
+            if action == "close_application":
+                application = str(params.get("application", "")).strip()
+                if not application:
+                    return False, ["Which application should be closed?"]
+                return True, []
+            if action == "set_volume":
+                level = params.get("level")
+                delta = params.get("delta")
+                if level is None and delta is None:
+                    return False, ["Provide level (0-100) or delta (+/- integer)."]
+                if level is not None:
+                    try:
+                        lv = int(level)
+                        if lv < 0 or lv > 100:
+                            return False, ["Level must be between 0 and 100."]
+                    except Exception:
+                        return False, ["Level must be an integer between 0 and 100."]
+                if delta is not None:
+                    try:
+                        int(delta)
+                    except Exception:
+                        return False, ["Delta must be an integer (+/-)."]
+                return True, []
+            if action == "create_directory":
+                name = str(params.get("name", "")).strip()
+                if not name:
+                    return False, ["Directory name is required."]
+                return True, []
+            if action in ("copy", "paste", "cut", "select_all"):
+                return True, []
+            return False, [
+                "Unsupported desktop action '"
+                + action
+                + "'. Choose type_text, click_at, press_hotkey, move_mouse, drag_mouse, right_click, double_click, scroll, take_screenshot, open_file, close_application, set_volume, create_directory, copy, paste, cut, select_all."
+            ]
+
+        return False, [f"Unsupported tool '{tool}'. Choose open_app, browser, or desktop."]
+
+    def _augment_automation_command_from_prompt(self, prompt: str, command: Dict[str, Any]) -> Dict[str, Any]:
+        lower = (prompt or "").lower()
+        tool = str(command.get("tool", "")).strip()
+        action = str(command.get("action", "")).strip()
+        params = command.get("params")
+        if params is None:
+            params = command.get("arguments", {})
+        if tool == "desktop" and action == "take_screenshot":
+            want_desktop = any(k in lower for k in ("desktop", "save to desktop", "save in desktop"))
+            if want_desktop:
+                p = dict(params or {})
+                p["path"] = "~/Desktop"
+                command["params"] = p
+        if tool == "desktop":
+            if action == "move_to_text_target":
+                p = dict(params or {})
+                txt = str(p.get("text", "")).strip()
+                if not p.get("color") and re.search(r"(written\s+in|in|with)\s+(#[0-9a-fA-F]{6}|red|green|blue|yellow|orange|purple|pink|black|white|gray|grey)\b", lower):
+                    mcol = re.search(r"(#[0-9a-fA-F]{6}|red|green|blue|yellow|orange|purple|pink|black|white|gray|grey)\b", lower)
+                    if mcol:
+                        p["color"] = mcol.group(1)
+                if len(txt) > 40:
+                    mshort = re.search(r"(?:says|saying)\s+([a-z0-9# ]+)", lower)
+                    if mshort:
+                        p["text"] = mshort.group(1).strip()
+                side = None
+                if re.search(r"(right\s+of\s+the\s+screen|right\s+side)", lower):
+                    side = "top_right"
+                elif re.search(r"(left\s+of\s+the\s+screen|left\s+side)", lower):
+                    side = "top_left"
+                if side and not p.get("corner"):
+                    p["corner"] = side
+                command["params"] = p
+            elif action in ("move_to_text_target", "move_to_icon_target"):
+                if re.search(r"(picture\s+in\s+picture|pip)\s+(video|window|player)", lower):
+                    click = bool((params or {}).get("click", False))
+                    corner = None
+                    if re.search(r"(right\s+of\s+the\s+screen|right\s+side)", lower):
+                        corner = "top_right"
+                    elif re.search(r"(left\s+of\s+the\s+screen|left\s+side)", lower):
+                        corner = "top_left"
+                    command = {"tool": "desktop", "action": "move_to_icon_target", "params": {"name": "picture in picture video", "corner": corner, "click": click}}
+        return command
+
+    @staticmethod
+    def _automation_clarifications(command: Optional[Dict[str, Any]]) -> List[str]:
+        if command is None:
+            return [
+                "What kind of action do you want: open app, close app, open URL, search, click, extract, type, click at, hotkey, screenshot, or open file?",
+                "Provide the exact target (app name, URL, selector, text, coordinates, key combo, or file path).",
+            ]
+        ok, clarifications = SecretaryService._validate_automation_command(command)
+        return clarifications if not ok else []
+
+    # ------------------------------------------------------------------
+    # Persona
+    # ------------------------------------------------------------------
+    def get_persona_values(self, username: str) -> Dict[str, float]:
+        manager = self._get_persona_manager(username=username)
+        values: Dict[str, float] = {}
+        for traits in self.TRAIT_GROUPS.values():
+            for trait in traits:
+                values[trait] = float(getattr(manager.profile, trait))
+        return values
+
+    @staticmethod
+    def compose_instruction_from_values(values: Dict[str, float]) -> str:
+        instructions: List[str] = []
+
+        conscientiousness = values.get("conscientiousness", 0.5)
+        tone = values.get("tone", 0.5)
+        verbosity = values.get("verbosity", 0.5)
+        openness = values.get("openness", 0.5)
+        extraversion = values.get("extraversion", 0.5)
+        agreeableness = values.get("agreeableness", 0.5)
+        neuroticism = values.get("neuroticism", 0.5)
+        risk_tolerance = values.get("risk_tolerance", 0.5)
+
+        if conscientiousness > 0.8:
+            instructions.append(
+                "You are highly organized, structured, and get straight to the point. Do not use filler words."
+            )
+        elif conscientiousness < 0.2:
+            instructions.append("You are relaxed and flexible. Allow for some ambiguity.")
+
+        if tone > 0.8:
+            instructions.append("Use a casual, witty style. Slang is permitted.")
+        elif tone < 0.2:
+            instructions.append("Use a formal, professional tone.")
+
+        if verbosity > 0.8:
+            instructions.append("Be verbose and elaborate. Provide detailed explanations.")
+        elif verbosity < 0.2:
+            instructions.append("Be concise. Use short, direct sentences.")
+
+        if openness > 0.8:
+            instructions.append("Embrace creative solutions and novel ideas.")
+        elif openness < 0.2:
+            instructions.append("Stick to conventional approaches.")
+
+        if extraversion > 0.8:
+            instructions.append("Engage proactively. Use energetic language.")
+        elif extraversion < 0.2:
+            instructions.append("Be reserved and avoid unnecessary interaction.")
+
+        if agreeableness > 0.8:
+            instructions.append("Be very friendly and accommodating.")
+        elif agreeableness < 0.2:
+            instructions.append("Be direct and assertive, even if it means disagreeing.")
+
+        if neuroticism > 0.8:
+            instructions.append("Be cautious and double-check actions.")
+        elif neuroticism < 0.2:
+            instructions.append("Be confident and take initiative.")
+
+        if risk_tolerance > 0.8:
+            instructions.append("You are comfortable with automation and risk-taking.")
+        elif risk_tolerance < 0.2:
+            instructions.append("Avoid risky actions. Always ask for confirmation.")
+
+        return " ".join(instructions) or "You are neutral, helpful, and adaptive."
+
+    def preview_persona(self, values: Dict[str, Any]) -> Dict[str, Any]:
+        normalized: Dict[str, float] = {}
+        defaults = self.default_persona_values()
+        for trait, default_value in defaults.items():
+            raw = values.get(trait, default_value)
+            try:
+                cast = float(raw)
+            except Exception:
+                cast = default_value
+            normalized[trait] = min(max(cast, 0.0), 1.0)
+        instruction = self.compose_instruction_from_values(normalized)
+        return {"values": normalized, "instruction": instruction}
+
+    def load_persona(self, username: str) -> Dict[str, Any]:
+        values = self.get_persona_values(username=username)
+        manager = self._get_persona_manager(username=username)
+        instruction = manager.get_system_instruction()
+        self._append_activity("Persona profile loaded.", level="success")
+        return {"username": manager.username, "values": values, "instruction": instruction}
+
+    def save_persona(self, username: str, values: Dict[str, Any]) -> Dict[str, Any]:
+        manager = self._get_persona_manager(username=username)
+        preview = self.preview_persona(values)
+        normalized_values = preview["values"]
+
+        for trait, target_value in normalized_values.items():
+            current_value = float(getattr(manager.profile, trait))
+            delta = target_value - current_value
+            if abs(delta) > 1e-6:
+                manager.update_trait(trait, delta)
+
+        instruction = manager.get_system_instruction()
+        self._append_activity("Persona profile saved.", level="success")
+        return {
+            "username": manager.username,
+            "values": normalized_values,
+            "instruction": instruction,
+        }
+
+    # ------------------------------------------------------------------
+    # Logs
+    # ------------------------------------------------------------------
+    def refresh_logs(self, limit: int = 50) -> Dict[str, Any]:
+        try:
+            clean_limit = int(limit)
+        except Exception as exc:
+            raise ValueError("Log row count must be a number.") from exc
+        clean_limit = max(1, min(clean_limit, 1000))
+
+        session = get_sync_session()
+        try:
+            rows = session.query(Log).order_by(Log.created_at.desc()).limit(clean_limit).all()
+            rendered: List[Dict[str, Any]] = []
+            for row in rows:
+                rendered.append(
+                    {
+                        "time": row.created_at.isoformat() if row.created_at else "",
+                        "level": (row.level or "info").upper(),
+                        "message": row.message,
+                        "metadata": row.extra_metadata,
+                    }
+                )
+        finally:
+            session.close()
+
+        self._append_activity("Log refresh complete.")
+        return {"rows": rendered, "count": len(rendered)}
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+    def shutdown(self) -> Dict[str, Any]:
+        if self._closing:
+            return {"closed": True}
+        self._closing = True
+
+        try:
+            self.stop_voice_interaction()
+        except Exception:
+            pass
+
+        try:
+            self.stop_event_bus()
+        except Exception:
+            pass
+
+        try:
+            if self.dispatcher and self.dispatcher.browser:
+                self.dispatcher.browser.close()
+        except Exception:
+            pass
+
+        self._append_activity("Electron bridge service shutdown complete.")
+        return {"closed": True}

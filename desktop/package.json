@@ -1,0 +1,67 @@
+{
+  "name": "secretary-electron-console",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Electron + React operator console for Cognitive Secretary",
+  "main": "electron/main.cjs",
+  "type": "module",
+  "scripts": {
+    "dev": "concurrently -k \"vite --port 5174\" \"wait-on tcp:5174 && ELECTRON_RENDERER_URL=http://127.0.0.1:5174 electron .\"",
+    "build": "vite build",
+    "build:bridge": "PYINSTALLER_CONFIG_DIR=./bridge_cache ../.venv/bin/pyinstaller --name secretary-bridge --onefile --clean --paths .. --distpath ./bridge_dist --workpath ./bridge_build ../app/gui/secretary_bridge.py",
+    "dist": "npm run build && npm run build:bridge && electron-builder",
+    "start": "electron ."
+  },
+  "dependencies": {
+    "react-markdown": "^9.0.1",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "remark-breaks": "^4.0.0",
+    "remark-gfm": "^4.0.0"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^4.3.4",
+    "concurrently": "^9.2.1",
+    "electron": "^30.5.1",
+    "electron-builder": "^24.13.3",
+    "vite": "^5.4.11",
+    "wait-on": "^8.0.5"
+  },
+  "build": {
+    "appId": "ai.secretary.desktop",
+    "productName": "Secretary",
+    "asar": true,
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "dist/**",
+      "electron/**",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "bridge_dist",
+        "to": "bridge",
+        "filter": [
+          "**/*"
+        ]
+      }
+    ],
+    "mac": {
+      "target": [
+        "dmg"
+      ]
+    },
+    "win": {
+      "target": [
+        "nsis"
+      ]
+    },
+    "linux": {
+      "target": [
+        "AppImage"
+      ]
+    }
+  }
+}

@@ -1,0 +1,140 @@
+from typing import Any, Dict, Optional
+import json
+import re
+from app.llm_client import OllamaClient
+try:
+    from app.privacy.sensitivity import compute_privacy
+except Exception:
+    compute_privacy = None  # type: ignore
+
+ROUTER_SYSTEM_CONTEXT = (
+    "You are a routing classifier. Return a strict JSON object with keys: "
+    'intent, sensitivity, complexity, tool_required, requires_long_context, confidence. '
+    "Valid intents: reasoning, memory_query, automation, casual, coding, analysis. "
+    "Prioritize intent over exact words (e.g., 'I need to shut down Chrome', 'please open safari', 'volume up' are all automation). "
+    "If the user asks to perform an action on the computer (open, close, type, click, volume), intent is ALWAYS automation. "
+    "All numbers must be between 0 and 1. Return only JSON."
+)
+
+def _run_router(ollama: OllamaClient, prompt: str) -> str:
+    chunks = []
+    for chunk in ollama.generate_response(prompt, system_context=ROUTER_SYSTEM_CONTEXT, history=None, cancel_event=None):
+        chunks.append(chunk)
+        if len(''.join(chunks)) >= 600:
+            break
+        if '}' in ''.join(chunks):
+            break
+    return ''.join(chunks).strip()
+
+def _safe_parse_json(text: str) -> Optional[Dict[str, Any]]:
+    match = re.search(r"\{[\s\S]*\}", text)
+    if not match:
+        return None
+    snippet = match.group(0)
+    try:
+        return json.loads(snippet)
+    except Exception:
+        return None
+
+def _fallback_classify(prompt: str) -> Dict[str, Any]:
+    p = (prompt or "").lower()
+    intent = "casual"
+    if any(k in p for k in ("code", "generate code", "write code", "refactor", "bug")):
+        intent = "coding"
+    elif any(k in p for k in ("analyze", "compare", "research", "design", "architecture", "plan")):
+        intent = "analysis"
+    elif any(k in p for k in ("memory", "who am i", "profile", "notes", "log", "remember")):
+        intent = "memory_query"
+    elif any(
+        k in p
+        for k in (
+            "open app",
+            "open ",
+            "search ",
+            "click",
+            "type",
+            "hotkey",
+            "screenshot",
+            "automation",
+            "close ",
+            "exit ",
+            "quit ",
+            "volume",
+            "mute",
+            "unmute",
+        )
+    ):
+        intent = "automation"
+    sensitivity = 0.0
+    if any(k in p for k in ("password", "email", "phone", "address", "ssn", "credit", "iban", "account", "medical", "salary")):
+        sensitivity = 0.7
+    complexity = 0.0
+    if any(k in p for k in ("multi-step", "multi step", "long context", "research", "complex", "architecture")):
+        complexity = 0.7
+    requires_long_context = any(k in p for k in ("long context", "long-context", "big file", "project", "many files"))
+    tool_required = any(
+        k in p
+        for k in (
+            "open app",
+            "open ",
+            "browser",
+            "click",
+            "type",
+            "hotkey",
+            "screenshot",
+            "close ",
+            "exit ",
+            "quit ",
+            "volume",
+            "mute",
+            "unmute",
+        )
+    )
+    confidence = 0.5
+    return {
+        "intent": intent,
+        "sensitivity": float(min(max(sensitivity, 0.0), 1.0)),
+        "complexity": float(min(max(complexity, 0.0), 1.0)),
+        "tool_required": bool(tool_required),
+        "requires_long_context": bool(requires_long_context),
+        "confidence": float(min(max(confidence, 0.0), 1.0)),
+    }
+
+def classify_intent(prompt: str) -> Dict[str, Any]:
+    router = OllamaClient(timeout=30)
+    original_options = dict(router.generation_options)
+    try:
+        router.generation_options["temperature"] = 0.0
+        router.generation_options["num_predict"] = 128
+        router.generation_options["num_ctx"] = max(256, original_options.get("num_ctx", 2048))
+        text = _run_router(router, prompt)
+        parsed = _safe_parse_json(text)
+        if not parsed:
+            result = _fallback_classify(prompt)
+        else:
+            intent = str(parsed.get("intent", "casual")) or "casual"
+            sensitivity = float(parsed.get("sensitivity", 0.0))
+            complexity = float(parsed.get("complexity", 0.0))
+            tool_required = bool(parsed.get("tool_required", False))
+            requires_long_context = bool(parsed.get("requires_long_context", False))
+            confidence = float(parsed.get("confidence", 0.5))
+            result = {
+                "intent": intent,
+                "sensitivity": float(min(max(sensitivity, 0.0), 1.0)),
+                "complexity": float(min(max(complexity, 0.0), 1.0)),
+                "tool_required": bool(tool_required),
+                "requires_long_context": bool(requires_long_context),
+                "confidence": float(min(max(confidence, 0.0), 1.0)),
+            }
+        if compute_privacy is not None:
+            priv = compute_privacy(prompt)
+            try:
+                s = float(priv.get("score", 0.0) or 0.0)
+            except Exception:
+                s = 0.0
+            result["sensitivity"] = float(min(max(max(result.get("sensitivity", 0.0), s), 0.0), 1.0))
+        return result
+    except Exception:
+        return _fallback_classify(prompt)
+    finally:
+        router.generation_options = original_options

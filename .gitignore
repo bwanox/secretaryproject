@@ -1,0 +1,69 @@
+# Secrets and local environment files
+.env
+.env.*
+!.env.example
+
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.pyc.*
+
+# Python tooling caches
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.pyre/
+.hypothesis/
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/
+.ipynb_checkpoints/
+
+# Python virtual environments and packaging artifacts
+.venv/
+venv/
+env/
+ENV/
+.venv-*/
+build/
+dist/
+site/
+.eggs/
+*.egg
+*.egg-info/
+pip-wheel-metadata/
+
+# Runtime logs and local databases
+*.log
+*.pid
+*.out
+*.err
+*.sqlite3
+*.db
+*.db-journal
+
+# Editor and OS artifacts
+.vscode/
+.idea/
+*.iml
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# Project-specific local artifacts
+/.pycache/
+/browser_profile/
+/desktop/node_modules/
+/desktop/dist/
+/desktop/bridge_build/
+/desktop/bridge_cache/
+/desktop/bridge_dist/
+/desktop/.env
+/desktop/.env.*
+/desktop/*.log

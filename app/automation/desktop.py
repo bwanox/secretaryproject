@@ -1,0 +1,1662 @@
+import importlib
+import os
+import datetime
+import platform
+import subprocess
+import sys
+import tempfile
+import base64
+import io
+import json
+import urllib.request
+import time
+from typing import List, Optional
+
+try:
+    import pyautogui
+
+    pyautogui.FAILSAFE = True
+except Exception:  # pragma: no cover - runtime environment dependent
+    pyautogui = None
+
+try:
+    import mss
+except Exception:
+    mss = None
+
+try:
+    from PIL import Image
+except Exception:
+    Image = None
+
+try:
+    from ultralytics import YOLO as UltralyticsYOLO
+except Exception:
+    UltralyticsYOLO = None
+
+_PYAUTOGUI_INSTALL_ATTEMPTED = False
+_SCREENSHOT_DEPS_ATTEMPTED = False
+
+class DesktopController:
+    """
+    Controls desktop actions using PyAutoGUI. All actions require explicit user approval.
+    """
+    
+    # AI Vision Configuration
+    SECRETARY_VISION_ENABLED = os.getenv("SECRETARY_VISION_ENABLED", "false").lower() in ("true", "1", "yes", "on")
+    SECRETARY_VISION_MAX_DIM = int(os.getenv("SECRETARY_VISION_MAX_DIM", "1024") or "1024")
+    SECRETARY_VISION_JPEG_QUALITY = int(os.getenv("SECRETARY_VISION_JPEG_QUALITY", "65") or "65")
+    SECRETARY_VISION_MIN_CONF = float(os.getenv("SECRETARY_VISION_MIN_CONF", "0.25") or "0.25")
+    SECRETARY_CORNER_COLOR_MIN_SCORE = float(os.getenv("SECRETARY_CORNER_COLOR_MIN_SCORE", "55") or "55")
+    SECRETARY_USE_MSS = os.getenv("SECRETARY_USE_MSS", "true").lower() in ("true", "1", "yes", "on")
+    SECRETARY_YOLO_ENABLED = os.getenv("SECRETARY_YOLO_ENABLED", "true").lower() in ("true", "1", "yes", "on")
+    SECRETARY_YOLO_MODEL = os.getenv("SECRETARY_YOLO_MODEL", "yolov8n.pt")
+    SECRETARY_YOLO_DEVICE = os.getenv("SECRETARY_YOLO_DEVICE", "").strip()
+    SECRETARY_YOLO_CONF = float(os.getenv("SECRETARY_YOLO_CONF", "0.25") or "0.25")
+    SECRETARY_YOLO_MAX_BOXES = int(os.getenv("SECRETARY_YOLO_MAX_BOXES", "20") or "20")
+    SECRETARY_YOLO_RETRY_FRAMES = int(os.getenv("SECRETARY_YOLO_RETRY_FRAMES", "0") or "0")
+    SECRETARY_YOLO_RETRY_INTERVAL = float(os.getenv("SECRETARY_YOLO_RETRY_INTERVAL", "0.3") or "0.3")
+    
+    def _install_packages(self, packages: List[str]) -> Optional[str]:
+        if not packages:
+            return None
+        try:
+            result = subprocess.run(
+                [sys.executable, "-m", "pip", "install", "--upgrade", *packages],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except Exception as exc:
+            return str(exc)
+        if result.returncode == 0:
+            return None
+        output = (result.stderr or result.stdout or "").strip()
+        return output[:400] if output else "pip install failed"
+
+    def _ensure_pyautogui(self) -> Optional[str]:
+        global pyautogui, _PYAUTOGUI_INSTALL_ATTEMPTED
+        if pyautogui is not None:
+            return None
+        if _PYAUTOGUI_INSTALL_ATTEMPTED:
+            return "Error: pyautogui is not installed."
+        _PYAUTOGUI_INSTALL_ATTEMPTED = True
+        install_error = self._install_packages(["pyautogui", "pyscreeze", "pillow"])
+        if install_error:
+            return f"Error: pyautogui auto-install failed: {install_error}"
+        try:
+            pyautogui = importlib.import_module("pyautogui")
+            pyautogui.FAILSAFE = True
+            return None
+        except Exception as exc:
+            return f"Error: pyautogui import failed after install: {exc}"
+
+    def _ensure_screenshot_ready(self) -> Optional[str]:
+        if pyautogui is None:
+            unavailable = self._ensure_pyautogui()
+            if unavailable:
+                return unavailable
+        try:
+            importlib.import_module("pyscreeze")
+            importlib.import_module("PIL")
+            return None
+        except Exception:
+            deps_error = self._ensure_screenshot_deps()
+            if deps_error:
+                return deps_error
+        try:
+            importlib.invalidate_caches()
+            importlib.import_module("pyscreeze")
+            importlib.import_module("PIL")
+            return None
+        except Exception as exc:
+            return f"Error: screenshot dependencies still unavailable: {exc}"
+
+    def _ensure_screenshot_deps(self) -> Optional[str]:
+        global _SCREENSHOT_DEPS_ATTEMPTED
+        if _SCREENSHOT_DEPS_ATTEMPTED:
+            return "Error: screenshot dependencies are unavailable."
+        _SCREENSHOT_DEPS_ATTEMPTED = True
+        install_error = self._install_packages(["pyscreeze", "pillow"])
+        if install_error:
+            return f"Error: screenshot dependency install failed: {install_error}"
+        try:
+            importlib.invalidate_caches()
+            importlib.import_module("pyscreeze")
+            return None
+        except Exception as exc:
+            return f"Error: screenshot dependency import failed: {exc}"
+
+    def type_text(self, text: str, interval: float = 0.05):
+        unavailable = self._ensure_pyautogui()
+        if unavailable:
+            return unavailable
+        try:
+            pyautogui.typewrite(text, interval=interval)
+            return "Typed successfully."
+        except Exception as e:
+            return f"Error typing text: {e}"
+
+    def click_at(self, x: int, y: int):
+        unavailable = self._ensure_pyautogui()
+        if unavailable:
+            return unavailable
+        try:
+            pyautogui.moveTo(x, y)
+            pyautogui.click()
+            return "Clicked successfully."
+        except Exception as e:
+            return f"Error clicking at ({x}, {y}): {e}"
+
+    def press_hotkey(self, *keys):
+        unavailable = self._ensure_pyautogui()
+        if unavailable:
+            return unavailable
+        try:
+            pyautogui.hotkey(*keys)
+            return "Hotkey pressed successfully."
+        except Exception as e:
+            return f"Error pressing hotkey {keys}: {e}"
+
+    def _ensure_numpy(self) -> Optional[str]:
+        try:
+            import numpy  # type: ignore
+            return None
+        except Exception:
+            error = self._install_packages(["numpy"])
+            if error:
+                return f"Error: numpy install failed: {error}"
+            try:
+                importlib.invalidate_caches()
+                importlib.import_module("numpy")
+                return None
+            except Exception as exc:
+                return f"Error: numpy import failed: {exc}"
+
+    @staticmethod
+    def _parse_color_string(color: str) -> Optional["tuple[int,int,int]"]:
+        name = (str(color or "").strip().lower())
+        named = {
+            "red": (255, 0, 0),
+            "green": (0, 255, 0),
+            "blue": (0, 0, 255),
+            "yellow": (255, 255, 0),
+            "orange": (255, 165, 0),
+            "purple": (128, 0, 128),
+            "pink": (255, 192, 203),
+            "black": (0, 0, 0),
+            "white": (255, 255, 255),
+            "gray": (128, 128, 128),
+            "grey": (128, 128, 128),
+        }
+        if name in named:
+            return named[name]
+        if name.startswith("#") and len(name) == 7:
+            try:
+                r = int(name[1:3], 16)
+                g = int(name[3:5], 16)
+                b = int(name[5:7], 16)
+                return (r, g, b)
+            except Exception:
+                return None
+        return None
+
+    def _create_color_mask(self, arr, color_str: str, tolerance: int = 40):
+        """
+        Creates a boolean mask for the given color string using perceptual heuristics
+        for common names, or strict RGB tolerance for hex codes.
+        """
+        import numpy as np
+        color = color_str.lower().strip()
+        # Convert to int16 to avoid overflow/underflow during arithmetic
+        arr_int = arr.astype(np.int16)
+        r, g, b = arr_int[:, :, 0], arr_int[:, :, 1], arr_int[:, :, 2]
+
+        if color in ("red", "redish"):
+            # Red dominant: High R, significantly higher than G and B
+            # macOS close button is approx (255, 95, 87)
+            # Also detect bright red buttons with relaxed tolerance
+            bright_red = (r > 180) & (r > (g + 50)) & (r > (b + 50))
+            standard_red = (r > 160) & (r > (g + 40)) & (r > (b + 40))
+            return bright_red | standard_red
+        elif color in ("green", "greenish"):
+            return (g > 160) & (g > (r + 40)) & (g > (b + 40))
+        elif color in ("blue", "blueish"):
+            return (b > 160) & (b > (r + 40)) & (b > (g + 40))
+        elif color in ("yellow", "yellowish"):
+            # High R and G, low B
+            return (r > 160) & (g > 160) & (b < 100) & (np.abs(r - g) < 60)
+        elif color in ("white",):
+            return (r > 240) & (g > 240) & (b > 240)
+        elif color in ("black",):
+            return (r < 30) & (g < 30) & (b < 30)
+        elif color in ("gray", "grey"):
+            # Low saturation, medium brightness
+            return (np.abs(r - g) < 20) & (np.abs(g - b) < 20) & (np.abs(r - b) < 20) & (r > 50) & (r < 200)
+
+        # Fallback to strict hex/tuple matching
+        target = self._parse_color_string(color)
+        if target:
+            tr, tg, tb = target
+            return (np.abs(r - tr) <= tolerance) & (np.abs(g - tg) <= tolerance) & (np.abs(b - tb) <= tolerance)
+        
+        return np.zeros(r.shape, dtype=bool)
+
+    def move_to_color_target(self, color: str, click: bool = False, tolerance: int = 40, min_area: int = 300) -> str:
+        unavailable = self._ensure_pyautogui()
+        if unavailable:
+            return unavailable
+        np_error = self._ensure_numpy()
+        if np_error:
+            return np_error
+        try:
+            import numpy as np  # type: ignore
+            shot = pyautogui.screenshot()
+            shot = shot.convert("RGB")
+            arr = np.array(shot)
+            
+            mask = self._create_color_mask(arr, color, tolerance)
+            count = int(mask.sum())
+            if count < int(min_area):
+                vx, vy, vconf, _ = self._ai_locate_point(f"the {color} button or icon")
+                min_conf = self.SECRETARY_VISION_MIN_CONF
+                if vx is not None and vy is not None and vconf >= min_conf:
+                    pyautogui.moveTo(vx, vy, duration=0.25)
+                    if click:
+                        pyautogui.click()
+                    action = "Clicked" if click else "Moved"
+                    return f"{action} at ({vx}, {vy}) for color '{color}' (vision confidence {vconf:.1%})."
+                return "Error: target color region not found."
+            ys, xs = np.nonzero(mask)
+            cy = int(np.mean(ys))
+            cx = int(np.mean(xs))
+            pyautogui.moveTo(cx, cy, duration=0.25)
+            if click:
+                pyautogui.click()
+            action = "Clicked" if click else "Moved"
+            return f"{action} at ({cx}, {cy}) for color '{color}'."
+        except Exception as e:
+            return f"Error locating color target: {e}"
+
+    def _intelligent_find_button(self, arr, color: str, corner: str, tolerance: int = 40) -> tuple:
+        """
+        Intelligent button detection using color, shape, and position analysis.
+        Returns (x, y, confidence) or (None, None, 0) if not found.
+        """
+        import numpy as np
+        h, w = arr.shape[:2]
+        
+        # Create color mask with relaxed tolerance for initial detection
+        mask = self._create_color_mask(arr, color, tolerance + 20)
+        
+        # Apply corner quadrant filtering
+        corner_key = corner.strip().lower().replace(" ", "_")
+        if corner_key == "top_left":
+            mask[h // 2 :, :] = False
+            mask[:, w // 2 :] = False
+        elif corner_key == "top_right":
+            mask[h // 2 :, :] = False
+            mask[:, : w // 2] = False
+        elif corner_key == "bottom_left":
+            mask[: h // 2, :] = False
+            mask[:, w // 2 :] = False
+        elif corner_key == "bottom_right":
+            mask[: h // 2, :] = False
+            mask[:, : w // 2] = False
+        
+        # Find connected components
+        ys, xs = np.nonzero(mask)
+        if ys.size == 0:
+            return None, None, 0
+        
+        # Analyze each connected component
+        visited = np.zeros(mask.shape, dtype=bool)
+        anchor_y = 0 if corner_key.startswith("top") else (h - 1)
+        anchor_x = 0 if corner_key.endswith("left") else (w - 1)
+        
+        best_candidate = None
+        best_score = 0
+        
+        # Sort by distance from corner anchor
+        dists = (ys - anchor_y) ** 2 + (xs - anchor_x) ** 2
+        order = np.argsort(dists)
+        
+        for idx in order[:200]:  # Check top 200 candidates for performance
+            sy, sx = int(ys[idx]), int(xs[idx])
+            if visited[sy, sx] or not mask[sy, sx]:
+                continue
+                
+            # Find connected component
+            comp_pixels = []
+            queue = [(sy, sx)]
+            visited[sy, sx] = True
+            
+            while queue and len(comp_pixels) < 2000:  # Limit component size
+                py, px = queue.pop(0)
+                comp_pixels.append((py, px))
+                
+                # Check 4-connected neighbors (faster than 8-connected)
+                for dy, dx in [(-1, 0), (1, 0), (0, -1), (0, 1)]:
+                    ny, nx = py + dy, px + dx
+                    if 0 <= ny < mask.shape[0] and 0 <= nx < mask.shape[1]:
+                        if not visited[ny, nx] and mask[ny, nx]:
+                            visited[ny, nx] = True
+                            queue.append((ny, nx))
+            
+            if len(comp_pixels) < 15:  # Too small
+                continue
+                
+            # Analyze component properties
+            ys_c = np.array([p[0] for p in comp_pixels])
+            xs_c = np.array([p[1] for p in comp_pixels])
+            
+            min_y, max_y = int(ys_c.min()), int(ys_c.max())
+            min_x, max_x = int(xs_c.min()), int(xs_c.max())
+            
+            bb_h = max_y - min_y + 1
+            bb_w = max_x - min_x + 1
+            area = len(comp_pixels)
+            
+            # Skip if bounding box is too large (likely background)
+            if bb_w > w // 3 or bb_h > h // 3:
+                continue
+                
+            aspect = bb_w / float(bb_h) if bb_h > 0 else 0.0
+            fill_ratio = area / float(bb_w * bb_h) if bb_w * bb_h > 0 else 0.0
+            
+            # Calculate centroid
+            centroid_y = int(ys_c.mean())
+            centroid_x = int(xs_c.mean())
+            
+            # Scoring system
+            score = 0
+            
+            # Distance from corner (closer is better)
+            distance_score = 1.0 / (1.0 + np.sqrt(dists[idx]) / 100.0)
+            score += distance_score * 30
+            
+            # Shape score (button-like characteristics)
+            if 0.6 <= aspect <= 1.4:  # Roughly square/circular
+                score += 25
+            if 0.4 <= fill_ratio <= 0.9:  # Reasonable fill
+                score += 20
+                
+            # Size score (not too small, not too large)
+            if 25 <= area <= 500:  # Reasonable button size
+                score += 15
+                
+            # Color intensity score (check actual color values at centroid)
+            if 0 <= centroid_y < h and 0 <= centroid_x < w:
+                r_val, g_val, b_val = arr[centroid_y, centroid_x]
+                if color.lower() == "red" and r_val > g_val + 30 and r_val > b_val + 30:
+                    score += 15  # Increased for red buttons
+                    # Bonus for bright red (like macOS close button)
+                    if r_val > 200 and g_val < 100 and b_val < 100:
+                        score += 10
+                elif color.lower() == "green" and g_val > r_val + 30 and g_val > b_val + 30:
+                    score += 10
+                elif color.lower() == "blue" and b_val > r_val + 30 and b_val > g_val + 30:
+                    score += 10
+            
+            # Button-specific scoring for small red buttons
+            if color.lower() == "red" and 15 <= area <= 200:  # Small button size
+                # Check if it's roughly circular/square (common for close buttons)
+                if 0.7 <= aspect <= 1.3:
+                    score += 20
+                # Check for consistent color within the component
+                if len(comp_pixels) > 0:
+                    color_variance = np.var([arr[py, px][0] for py, px in comp_pixels])
+                    if color_variance < 100:  # Consistent color
+                        score += 10
+            
+            # Position consistency score (prefer top-left area for top-left corner)
+            if corner_key == "top_left":
+                position_score = (1.0 - centroid_x / w) * (1.0 - centroid_y / h)
+            elif corner_key == "top_right":
+                position_score = (centroid_x / w) * (1.0 - centroid_y / h)
+            elif corner_key == "bottom_left":
+                position_score = (1.0 - centroid_x / w) * (centroid_y / h)
+            else:  # bottom_right
+                position_score = (centroid_x / w) * (centroid_y / h)
+            score += position_score * 10
+            
+            if score > best_score:
+                best_score = score
+                best_candidate = (centroid_x, centroid_y, score)
+        
+        if best_candidate:
+            return best_candidate
+        return None, None, 0
+
+    def move_to_corner_color(self, color: str, corner: str, click: bool = False, tolerance: int = 40, min_area: int = 200) -> str:
+        unavailable = self._ensure_pyautogui()
+        if unavailable:
+            return unavailable
+        np_error = self._ensure_numpy()
+        if np_error:
+            return np_error
+        try:
+            import numpy as np  # type: ignore
+            corner_key = (corner or "").strip().lower()
+            valid_corners = {"top_left", "top_right", "bottom_left", "bottom_right"}
+            if corner_key.replace(" ", "_") not in valid_corners:
+                return "Error: corner must be one of top_left, top_right, bottom_left, bottom_right."
+            
+            shot = pyautogui.screenshot().convert("RGB")
+            arr = np.array(shot)
+            
+            # Use intelligent button detection
+            cx, cy, confidence = self._intelligent_find_button(arr, color, corner, tolerance)
+            
+            min_score = self.SECRETARY_CORNER_COLOR_MIN_SCORE
+            if cx is None or float(confidence or 0) < min_score:
+                instruction = f"the {color} button"
+                if str(color or "").strip().lower() == "red" and corner_key.replace(" ", "_") in ("top_left", "top_right"):
+                    instruction = "the red close button (small circular window control)"
+                vx, vy, vconf, _ = self._ai_locate_point(instruction, corner=corner_key.replace(" ", "_"))
+                min_conf = self.SECRETARY_VISION_MIN_CONF
+                if vx is not None and vy is not None and vconf >= min_conf:
+                    pyautogui.moveTo(vx, vy, duration=0.25)
+                    if click:
+                        pyautogui.click()
+                    return (
+                        f"{'Clicked' if click else 'Moved'} to corner {corner_key} color '{color}' at ({vx},{vy}) "
+                        f"(vision confidence {vconf:.1%})."
+                    )
+                if cx is None or confidence == 0:
+                    return self._fallback_corner_color(color, corner, click, tolerance, min_area)
+            
+            pyautogui.moveTo(cx, cy, duration=0.25)
+            if click:
+                pyautogui.click()
+            return f"{'Clicked' if click else 'Moved'} to corner {corner_key} color '{color}' at ({cx},{cy}) with {confidence:.1f}% confidence."
+        except Exception as e:
+            return f"Error locating corner color target: {e}"
+    
+    def _fallback_corner_color(self, color: str, corner: str, click: bool = False, tolerance: int = 40, min_area: int = 200) -> str:
+        """Original corner color detection as fallback method."""
+        try:
+            import numpy as np  # type: ignore
+            corner_key = (corner or "").strip().lower()
+            
+            shot = pyautogui.screenshot().convert("RGB")
+            arr = np.array(shot)
+            h, w = arr.shape[:2]
+            
+            mask = self._create_color_mask(arr, color, tolerance)
+            
+            if corner_key in ("top_left", "topleft"):
+                mask[h // 2 :, :] = False
+                mask[:, w // 2 :] = False
+            elif corner_key in ("top_right", "topright"):
+                mask[h // 2 :, :] = False
+                mask[:, : w // 2] = False
+            elif corner_key in ("bottom_left", "bottomleft"):
+                mask[: h // 2, :] = False
+                mask[:, w // 2 :] = False
+            else:
+                mask[: h // 2, :] = False
+                mask[:, : w // 2] = False
+                
+            ys, xs = np.nonzero(mask)
+            if ys.size == 0:
+                return "Error: corner color region not found."
+                
+            anchor_y = 0 if corner_key.startswith("top") else (h - 1)
+            anchor_x = 0 if corner_key.endswith("left") else (w - 1)
+            dists = (ys - anchor_y) ** 2 + (xs - anchor_x) ** 2
+            nearest_idx = np.argmin(dists)
+            cy = int(ys[nearest_idx])
+            cx = int(xs[nearest_idx])
+            
+            pyautogui.moveTo(cx, cy, duration=0.25)
+            if click:
+                pyautogui.click()
+            return f"{'Clicked' if click else 'Moved'} to corner {corner_key} color '{color}' at ({cx},{cy})."
+        except Exception as e:
+            return f"Error in fallback corner color detection: {e}"
+
+    def _ensure_pytesseract(self) -> Optional[str]:
+        try:
+            import pytesseract  # type: ignore
+            return None
+        except Exception:
+            error = self._install_packages(["pytesseract"])
+            if error:
+                return f"Error: pytesseract install failed: {error}"
+            try:
+                importlib.invalidate_caches()
+                importlib.import_module("pytesseract")
+                return None
+            except Exception as exc:
+                return f"Error: pytesseract import failed: {exc}"
+
+    def _capture_screen_image(self):
+        try:
+            if mss and self.SECRETARY_USE_MSS and Image is not None:
+                with mss.mss() as sct:
+                    mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+                    shot = sct.grab(mon)
+                    return Image.frombytes("RGB", shot.size, shot.rgb)
+            if pyautogui:
+                return pyautogui.screenshot().convert("RGB")
+        except Exception:
+            return None
+        return None
+
+    def _get_yolo_model(self):
+        if not self.SECRETARY_YOLO_ENABLED:
+            return None
+        if UltralyticsYOLO is None:
+            return None
+        model = getattr(self, "_yolo_model", None)
+        if model is None:
+            try:
+                model = UltralyticsYOLO(self.SECRETARY_YOLO_MODEL)
+                setattr(self, "_yolo_model", model)
+            except Exception:
+                return None
+        return model
+
+    def _yolo_text_lookup(self, text: str, corner: Optional[str] = None, color: Optional[str] = None):
+        try:
+            import pytesseract  # type: ignore
+        except Exception:
+            return None, None, 0.0, "ocr_unavailable"
+        if not self.SECRETARY_YOLO_ENABLED:
+            return None, None, 0.0, "disabled"
+        model = self._get_yolo_model()
+        if model is None:
+            return None, None, 0.0, "yolo_unavailable"
+        img = self._capture_screen_image()
+        if img is None:
+            return None, None, 0.0, "no_screenshot"
+        try:
+            results = model.predict(img, device=(self.SECRETARY_YOLO_DEVICE or None), conf=self.SECRETARY_YOLO_CONF, verbose=False)
+        except Exception as exc:
+            return None, None, 0.0, f"yolo_error: {exc}"
+        if not results or not getattr(results[0], "boxes", None):
+            return None, None, 0.0, "no_boxes"
+        boxes = results[0].boxes.xyxy
+        if hasattr(boxes, "cpu"):
+            boxes = boxes.cpu().numpy()
+        elif hasattr(boxes, "numpy"):
+            boxes = boxes.numpy()
+        else:
+            boxes = []
+        needle = (text or "").strip().lower()
+        candidates = []
+        for i, b in enumerate(boxes[: max(1, self.SECRETARY_YOLO_MAX_BOXES)]):
+            try:
+                x1, y1, x2, y2 = [int(v) for v in b[:4]]
+                crop = img.crop((x1, y1, x2, y2))
+                data = pytesseract.image_to_data(crop, output_type=pytesseract.Output.DICT)
+                n = len(data.get("level", []))
+                for j in range(n):
+                    s = str(data["text"][j] or "").strip()
+                    if not s:
+                        continue
+                    if needle in s.lower() or s.lower() in needle:
+                        lx = int(data["left"][j])
+                        ty = int(data["top"][j])
+                        w = int(data["width"][j])
+                        h = int(data["height"][j])
+                        cx = x1 + lx + (w // 2)
+                        cy = y1 + ty + (h // 2)
+                        conf = float(data.get("conf", ["0"])[j] or 0.0)
+                        candidates.append((cx, cy, w, h, conf, x1, y1, x2, y2))
+            except Exception:
+                continue
+        if not candidates:
+            return None, None, 0.0, "text_not_found"
+        try:
+            import numpy as np  # type: ignore
+        except Exception:
+            np = None  # type: ignore
+        color_key = str(color or "").strip().lower()
+        shot_w, shot_h = img.size
+        scored = []
+        for (cx, cy, w, h, conf, bx1, by1, bx2, by2) in candidates:
+            score = conf
+            if 10 <= h <= 100 and 20 <= w <= 400:
+                score += 10
+            if corner:
+                ck = corner.strip().lower().replace(" ", "_")
+                if ck == "top_left":
+                    anchor = (0, 0)
+                elif ck == "top_right":
+                    anchor = (shot_w, 0)
+                elif ck == "bottom_left":
+                    anchor = (0, shot_h)
+                else:
+                    anchor = (shot_w, shot_h)
+                dist = ((cx - anchor[0]) ** 2 + (cy - anchor[1]) ** 2) ** 0.5
+                score += max(0.0, 100.0 - dist / 10.0)
+            if color_key and np is not None:
+                try:
+                    px = max(bx1, cx - w // 2)
+                    py = max(by1, cy - h // 2)
+                    qx = min(bx2, cx + w // 2)
+                    qy = min(by2, cy + h // 2)
+                    patch = img.crop((px, py, qx, qy))
+                    arr = np.array(patch)
+                    r = float(arr[:, :, 0].mean())
+                    g = float(arr[:, :, 1].mean())
+                    b = float(arr[:, :, 2].mean())
+                    if color_key.startswith("#") and len(color_key) == 7:
+                        tr = int(color_key[1:3], 16)
+                        tg = int(color_key[3:5], 16)
+                        tb = int(color_key[5:7], 16)
+                        dist = ((r - tr) ** 2 + (g - tg) ** 2 + (b - tb) ** 2) ** 0.5
+                        score += max(-40.0, 60.0 - dist / 2.0)
+                    elif color_key in ("green",):
+                        if g > r + 20 and g > b + 20:
+                            score += 35
+                        else:
+                            score -= 25
+                    elif color_key in ("red",):
+                        if r > g + 20 and r > b + 20:
+                            score += 35
+                        else:
+                            score -= 25
+                    elif color_key in ("blue",):
+                        if b > r + 20 and b > g + 20:
+                            score += 35
+                        else:
+                            score -= 25
+                    elif color_key in ("yellow",):
+                        if r > 140 and g > 140 and b < 140:
+                            score += 25
+                        else:
+                            score -= 20
+                    elif color_key in ("white",):
+                        if r > 200 and g > 200 and b > 200:
+                            score += 20
+                        else:
+                            score -= 15
+                    elif color_key in ("black",):
+                        if r < 60 and g < 60 and b < 60:
+                            score += 20
+                        else:
+                            score -= 15
+                    elif color_key in ("gray", "grey"):
+                        if abs(r - g) < 15 and abs(g - b) < 15 and 60 <= r <= 200:
+                            score += 15
+                        else:
+                            score -= 10
+                except Exception:
+                    pass
+            scored.append((score, cx, cy))
+        scored.sort(key=lambda t: t[0], reverse=True)
+        best = scored[0]
+        return best[1], best[2], min(1.0, max(0.0, best[0] / 100.0)), "yolo_ocr"
+    @staticmethod
+    def _truthy_env(name: str) -> bool:
+        value = os.getenv(name, "")
+        return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+    @staticmethod
+    def _extract_json_object(text: str) -> Optional[dict]:
+        raw = (text or "").strip()
+        if not raw:
+            return None
+        start = raw.find("{")
+        end = raw.rfind("}")
+        if start == -1 or end == -1 or end <= start:
+            return None
+        candidate = raw[start : end + 1]
+        try:
+            obj = json.loads(candidate)
+            return obj if isinstance(obj, dict) else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _safe_int(value, min_value: int, max_value: int) -> Optional[int]:
+        try:
+            ivalue = int(float(value))
+        except Exception:
+            return None
+        if ivalue < min_value or ivalue > max_value:
+            return None
+        return ivalue
+
+    @staticmethod
+    def _safe_float(value, min_value: float, max_value: float) -> Optional[float]:
+        try:
+            fvalue = float(value)
+        except Exception:
+            return None
+        if fvalue < min_value:
+            return min_value
+        if fvalue > max_value:
+            return max_value
+        return fvalue
+
+    def _ollama_base_url(self) -> str:
+        preferred = os.getenv("OLLAMA_BASE_URL", "").strip()
+        fallback = os.getenv("OLLAMA_FALLBACK_BASE_URL", "").strip()
+        if preferred:
+            return preferred
+        if fallback:
+            return fallback
+        return "http://localhost:11434"
+
+    def _ollama_chat_with_image(self, prompt: str, image_b64: str, timeout_s: float = 30.0) -> str:
+        base_url = self._ollama_base_url().rstrip("/")
+        url = f"{base_url}/api/chat"
+        model = os.getenv("OLLAMA_VISION_MODEL", "").strip() or os.getenv("OLLAMA_MODEL_NAME", "").strip() or "llava"
+        system = (
+            "You are a GUI target locator. Return only a JSON object with keys: x, y, confidence. "
+            "x and y must be integer pixel coordinates in the provided screenshot."
+        )
+        payload = {
+            "model": model,
+            "stream": False,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": prompt, "images": [image_b64]},
+            ],
+        }
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            body = resp.read()
+        decoded = json.loads(body.decode("utf-8"))
+        message = decoded.get("message") or {}
+        return str(message.get("content") or "").strip()
+
+    def _ai_locate_complex_element(self, element_description: str, corner: Optional[str] = None) -> tuple:
+        """Use AI to locate complex UI elements like buttons, icons, menus, etc."""
+        if not self.SECRETARY_VISION_ENABLED and not os.getenv("OLLAMA_VISION_MODEL", "").strip():
+            return None, None, 0.0, "disabled"
+        
+        unavailable = self._ensure_screenshot_ready()
+        if unavailable:
+            return None, None, 0.0, "no_screenshot"
+        
+        try:
+            shot = pyautogui.screenshot().convert("RGB")
+            orig_w, orig_h = shot.size
+            w, h = orig_w, orig_h
+            max_dim = self.SECRETARY_VISION_MAX_DIM
+            if max_dim > 0 and (w > max_dim or h > max_dim):
+                scale = float(max_dim) / float(max(w, h))
+                nw = max(1, int(w * scale))
+                nh = max(1, int(h * scale))
+                shot = shot.resize((nw, nh))
+                w, h = shot.size
+            
+            buf = io.BytesIO()
+            quality = self.SECRETARY_VISION_JPEG_QUALITY
+            shot.save(buf, format="JPEG", quality=max(20, min(95, quality)), optimize=True)
+            image_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+            
+            corner_hint = ""
+            if corner:
+                corner_hint = f" Focus on the {corner.strip().lower().replace('_', ' ')} corner of the screen."
+            
+            # More sophisticated prompt for complex element recognition
+            prompt = (
+                f"Screenshot size: {w}x{h} pixels. You are an expert UI/UX analyst. "
+                f"Find the UI element described as: {element_description}.{corner_hint} "
+                "Analyze the interface carefully and identify the most likely target. "
+                "Consider: visual hierarchy, common design patterns, element relationships, "
+                "semantic meaning, and user interface conventions. "
+                "For buttons: aim for the clickable center area. "
+                "For icons: aim for the center of the icon. "
+                "For menus/headers: aim for the interactive area. "
+                "Return JSON: {\"x\":123,\"y\":456,\"confidence\":0.7,\"element_type\":\"button/icon/menu\",\"reason\":\"brief explanation of why this matches\"}."
+            )
+            
+            content = self._ollama_chat_with_image(prompt=prompt, image_b64=image_b64)
+            obj = self._extract_json_object(content)
+            if not obj:
+                return None, None, 0.0, "ollama_vision_no_json"
+            
+            x = self._safe_int(obj.get("x"), 0, w - 1)
+            y = self._safe_int(obj.get("y"), 0, h - 1)
+            conf = self._safe_float(obj.get("confidence", 0.0), 0.0, 1.0) or 0.0
+            element_type = str(obj.get("element_type", "unknown")).strip()
+            reason = str(obj.get("reason", "")).strip()
+            
+            if x is None or y is None:
+                return None, None, 0.0, "ollama_vision_invalid"
+            
+            # Log detailed analysis for debugging
+            if reason and conf > 0.3:
+                print(f"AI Complex Element Detection: Found {element_type} at ({x},{y}) with {conf:.1%} confidence: {reason}")
+            
+            # Map coordinates back to original resolution
+            if w != orig_w or h != orig_h:
+                mapped_x = int(round(x * (orig_w / float(w))))
+                mapped_y = int(round(y * (orig_h / float(h))))
+                mapped_x = max(0, min(orig_w - 1, mapped_x))
+                mapped_y = max(0, min(orig_h - 1, mapped_y))
+                return mapped_x, mapped_y, conf, f"ai_complex_{element_type}"
+            
+            return x, y, conf, f"ai_complex_{element_type}"
+            
+        except Exception as exc:
+            error_msg = str(exc).lower()
+            if "connection" in error_msg or "network" in error_msg:
+                return None, None, 0.0, "ollama_vision_connection_error"
+            elif "timeout" in error_msg:
+                return None, None, 0.0, "ollama_vision_timeout"
+            elif "model" in error_msg or "not found" in error_msg:
+                return None, None, 0.0, "ollama_vision_model_error"
+            else:
+                return None, None, 0.0, f"ollama_vision_error: {exc}"
+        if not self._truthy_env("SECRETARY_VISION_ENABLED") and not os.getenv("OLLAMA_VISION_MODEL", "").strip():
+            return None, None, 0.0, "disabled"
+        unavailable = self._ensure_screenshot_ready()
+        if unavailable:
+            return None, None, 0.0, "no_screenshot"
+        try:
+            shot = pyautogui.screenshot().convert("RGB")
+            orig_w, orig_h = shot.size
+            w, h = orig_w, orig_h
+            max_dim = int(os.getenv("SECRETARY_VISION_MAX_DIM", "1024") or "1024")
+            if max_dim > 0 and (w > max_dim or h > max_dim):
+                scale = float(max_dim) / float(max(w, h))
+                nw = max(1, int(w * scale))
+                nh = max(1, int(h * scale))
+                shot = shot.resize((nw, nh))
+                w, h = shot.size
+            buf = io.BytesIO()
+            quality = int(os.getenv("SECRETARY_VISION_JPEG_QUALITY", "65") or "65")
+            shot.save(buf, format="JPEG", quality=max(20, min(95, quality)), optimize=True)
+            image_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+            corner_hint = ""
+            if corner:
+                corner_hint = f" Prefer targets in the {corner.strip().lower().replace('_', ' ')} corner."
+            
+            # Enhanced prompt for better page recognition
+            prompt = (
+                f"Screenshot size: {w}x{h} pixels. You are an AI assistant that identifies UI elements. "
+                f"Find the best click point for: {instruction}.{corner_hint} "
+                "Analyze the screenshot carefully and identify the most likely target. "
+                "Consider visual hierarchy, common UI patterns, and element relationships. "
+                "For buttons, aim for the center. For text targets, aim for the text itself. "
+                "For icons, aim for the center of the icon. "
+                "Return only JSON like {\"x\":123,\"y\":456,\"confidence\":0.7,\"element_type\":\"button\",\"reason\":\"brief explanation\"}."
+            )
+            content = self._ollama_chat_with_image(prompt=prompt, image_b64=image_b64)
+            obj = self._extract_json_object(content)
+            if not obj:
+                return None, None, 0.0, "ollama_vision_no_json"
+            x = self._safe_int(obj.get("x"), 0, w - 1)
+            y = self._safe_int(obj.get("y"), 0, h - 1)
+            conf = self._safe_float(obj.get("confidence", 0.0), 0.0, 1.0) or 0.0
+            element_type = str(obj.get("element_type", "unknown")).strip()
+            reason = str(obj.get("reason", "")).strip()
+            
+            if x is None or y is None:
+                return None, None, 0.0, "ollama_vision_invalid"
+            
+            # Log the AI's reasoning for debugging
+            if reason and conf > 0.5:
+                print(f"AI Vision: Found {element_type} at ({x},{y}) with {conf:.1%} confidence: {reason}")
+            if w != orig_w or h != orig_h:
+                mapped_x = int(round(x * (orig_w / float(w))))
+                mapped_y = int(round(y * (orig_h / float(h))))
+                mapped_x = max(0, min(orig_w - 1, mapped_x))
+                mapped_y = max(0, min(orig_h - 1, mapped_y))
+                return mapped_x, mapped_y, conf, "ollama_vision"
+            return x, y, conf, "ollama_vision"
+        except Exception as exc:
+            error_msg = str(exc).lower()
+            if "connection" in error_msg or "network" in error_msg:
+                return None, None, 0.0, "ollama_vision_connection_error"
+            elif "timeout" in error_msg:
+                return None, None, 0.0, "ollama_vision_timeout"
+            elif "model" in error_msg or "not found" in error_msg:
+                return None, None, 0.0, "ollama_vision_model_error"
+            else:
+                return None, None, 0.0, f"ollama_vision_error: {exc}"
+
+    def _intelligent_text_detection(self, text: str, corner: Optional[str] = None, color: Optional[str] = None) -> tuple:
+        """
+        Enhanced text detection with visual context analysis.
+        Returns (x, y, confidence, method) or (None, None, 0, "none") if not found.
+        """
+        try:
+            import pytesseract  # type: ignore
+            import numpy as np
+            
+            shot = pyautogui.screenshot().convert("RGB")
+            proc = shot
+            scale = 1
+            if color:
+                try:
+                    import numpy as np
+                    from PIL import Image
+                    arr = np.array(proc)
+                    r = arr[:, :, 0].astype(float)
+                    g = arr[:, :, 1].astype(float)
+                    b = arr[:, :, 2].astype(float)
+                    mask = None
+                    ck = str(color or "").strip().lower()
+                    if ck.startswith("#") and len(ck) == 7:
+                        tr = int(ck[1:3], 16)
+                        tg = int(ck[3:5], 16)
+                        tb = int(ck[5:7], 16)
+                        dist = np.sqrt((r - tr) ** 2 + (g - tg) ** 2 + (b - tb) ** 2)
+                        mask = dist < 80.0
+                    elif ck in ("green",):
+                        mask = (g > r + 20) & (g > b + 20)
+                    elif ck in ("red",):
+                        mask = (r > g + 20) & (r > b + 20)
+                    elif ck in ("blue",):
+                        mask = (b > r + 20) & (b > g + 20)
+                    elif ck in ("yellow",):
+                        mask = (r > 140) & (g > 140) & (b < 140)
+                    elif ck in ("white",):
+                        mask = (r > 200) & (g > 200) & (b > 200)
+                    elif ck in ("black",):
+                        mask = (r < 60) & (g < 60) & (b < 60)
+                    elif ck in ("gray", "grey"):
+                        mask = (np.abs(r - g) < 15) & (np.abs(g - b) < 15) & (r >= 60) & (r <= 200)
+                    if mask is not None:
+                        dark = (arr * 0.25).astype(np.uint8)
+                        boosted = np.clip(arr * 1.2, 0, 255).astype(np.uint8)
+                        arr2 = np.where(mask[..., None], boosted, dark)
+                        proc = Image.fromarray(arr2)
+                        scale = 2
+                        proc = proc.resize((proc.size[0] * scale, proc.size[1] * scale), resample=Image.LANCZOS)
+                except Exception:
+                    pass
+            data = pytesseract.image_to_data(proc, output_type=pytesseract.Output.DICT, config="--psm 6")
+            
+            targets = []
+            needle = (text or "").strip().lower()
+            n = int(data.get("level", [0]) and len(data["level"]))
+            
+            for i in range(n):
+                s = str(data["text"][i] or "").strip()
+                if not s:
+                    continue
+                
+                # Fuzzy matching - allow partial matches
+                if needle in s.lower() or s.lower() in needle:
+                    x = int(data["left"][i] // max(1, scale))
+                    y = int(data["top"][i] // max(1, scale))
+                    w = int(data["width"][i] // max(1, scale))
+                    h = int(data["height"][i] // max(1, scale))
+                    cx = x + w // 2
+                    cy = y + h // 2
+                    conf = float(data.get("conf", ["0"])[i] or 0.0)
+                    
+                    # Enhanced scoring
+                    score = conf
+                    
+                    # Size bonus for reasonable text size (not too small/large)
+                    if 10 <= h <= 100 and 20 <= w <= 400:
+                        score += 10
+                    
+                    # Corner proximity bonus
+                    if corner:
+                        corner_key = corner.strip().lower().replace(" ", "_")
+                        shot_w, shot_h = shot.size
+                        if corner_key == "top_left":
+                            anchor = (0, 0)
+                        elif corner_key == "top_right":
+                            anchor = (shot_w, 0)
+                        elif corner_key == "bottom_left":
+                            anchor = (0, shot_h)
+                        else:  # bottom_right
+                            anchor = (shot_w, shot_h)
+                        
+                        # Distance penalty (closer to corner = better)
+                        dist = np.sqrt((cx - anchor[0])**2 + (cy - anchor[1])**2)
+                        distance_score = max(0, 100 - dist / 10)  # Max 100 points
+                        score += distance_score
+                    
+                    if color:
+                        try:
+                            color_key = str(color or "").strip().lower()
+                            if color_key:
+                                x0 = max(0, x - 2)
+                                y0 = max(0, y - 2)
+                                x1 = min(shot.size[0], x + w + 2)
+                                y1 = min(shot.size[1], y + h + 2)
+                                patch = shot.crop((x0, y0, x1, y1))
+                                arr = np.array(patch)
+                                r = float(arr[:, :, 0].mean())
+                                g = float(arr[:, :, 1].mean())
+                                b = float(arr[:, :, 2].mean())
+                                if color_key.startswith("#") and len(color_key) == 7:
+                                    tr = int(color_key[1:3], 16)
+                                    tg = int(color_key[3:5], 16)
+                                    tb = int(color_key[5:7], 16)
+                                    dist = ((r - tr) ** 2 + (g - tg) ** 2 + (b - tb) ** 2) ** 0.5
+                                    adj = max(-40.0, 60.0 - dist / 2.0)
+                                    score += adj
+                                elif color_key in ("green",):
+                                    if g > r + 20 and g > b + 20:
+                                        score += 35
+                                    else:
+                                        score -= 25
+                                elif color_key in ("red",):
+                                    if r > g + 20 and r > b + 20:
+                                        score += 35
+                                    else:
+                                        score -= 25
+                                elif color_key in ("blue",):
+                                    if b > r + 20 and b > g + 20:
+                                        score += 35
+                                    else:
+                                        score -= 25
+                                elif color_key in ("yellow",):
+                                    if r > 140 and g > 140 and b < 140:
+                                        score += 25
+                                    else:
+                                        score -= 20
+                                elif color_key in ("white",):
+                                    if r > 200 and g > 200 and b > 200:
+                                        score += 20
+                                    else:
+                                        score -= 15
+                                elif color_key in ("black",):
+                                    if r < 60 and g < 60 and b < 60:
+                                        score += 20
+                                    else:
+                                        score -= 15
+                                elif color_key in ("gray", "grey"):
+                                    if abs(r - g) < 15 and abs(g - b) < 15 and 60 <= r <= 200:
+                                        score += 15
+                                    else:
+                                        score -= 10
+                        except Exception:
+                            pass
+                    
+                    targets.append((cx, cy, w, h, score))
+            
+            if not targets:
+                return None, None, 0, "none"
+            
+            # Sort by score (highest first)
+            targets.sort(key=lambda t: t[4], reverse=True)
+            
+            # Return best match
+            best_cx, best_cy, best_w, best_h, best_score = targets[0]
+            
+            # Normalize score to percentage
+            confidence = min(100, best_score) / 100.0
+            
+            return best_cx, best_cy, confidence, "ocr"
+            
+        except Exception as e:
+            return None, None, 0, f"ocr_error: {e}"
+
+    def move_to_text_target(self, text: str, click: bool = False, corner: Optional[str] = None, color: Optional[str] = None) -> str:
+        unavailable = self._ensure_pyautogui()
+        if unavailable:
+            return unavailable
+        tess_error = self._ensure_pytesseract()
+        if tess_error:
+            return tess_error + " (Tesseract OCR binary may be required on your system.)"
+        try:
+            yx, yy, yconf, ymethod = self._yolo_text_lookup(text, corner, color)
+            if yx is not None and yy is not None and float(yconf or 0) >= 0.5:
+                pyautogui.moveTo(yx, yy, duration=0.25)
+                if click:
+                    pyautogui.click()
+                return f"{'Clicked' if click else 'Moved'} to text '{text}' at ({yx},{yy}) using YOLO+OCR."
+            rf = max(0, int(self.SECRETARY_YOLO_RETRY_FRAMES))
+            iv = max(0.05, float(self.SECRETARY_YOLO_RETRY_INTERVAL))
+            for _ in range(rf):
+                time.sleep(iv)
+                yx, yy, yconf, ymethod = self._yolo_text_lookup(text, corner, color)
+                if yx is not None and yy is not None and float(yconf or 0) >= 0.5:
+                    pyautogui.moveTo(yx, yy, duration=0.25)
+                    if click:
+                        pyautogui.click()
+                    return f"{'Clicked' if click else 'Moved'} to text '{text}' at ({yx},{yy}) using YOLO+OCR."
+            cx, cy, confidence, method = self._intelligent_text_detection(text, corner, color)
+            if cx is not None and confidence > 0:
+                pyautogui.moveTo(cx, cy, duration=0.25)
+                if click:
+                    pyautogui.click()
+                return f"{'Clicked' if click else 'Moved'} to text '{text}' at ({cx},{cy}) with {confidence:.1%} confidence."
+            fallback = self._fallback_text_target(text, click, corner)
+            if isinstance(fallback, str) and fallback.startswith("Error") and self.SECRETARY_VISION_ENABLED:
+                vx, vy, vconf, _ = self._ai_locate_point(f"text '{text}'", corner=corner)
+                min_conf = self.SECRETARY_VISION_MIN_CONF
+                if vx is not None and vy is not None and vconf >= min_conf:
+                    pyautogui.moveTo(vx, vy, duration=0.25)
+                    if click:
+                        pyautogui.click()
+                    return f"{'Clicked' if click else 'Moved'} to text '{text}' at ({vx},{vy}) (AI vision confidence {vconf:.1%})."
+            return fallback
+        except Exception as e:
+            return f"Could not locate '{text}' - {e}"
+    
+    def _fallback_text_target(self, text: str, click: bool = False, corner: Optional[str] = None) -> str:
+        """Original text detection as fallback method."""
+        try:
+            import pytesseract  # type: ignore
+            shot = pyautogui.screenshot().convert("RGB")
+            data = pytesseract.image_to_data(shot, output_type=pytesseract.Output.DICT)
+            targets = []
+            needle = (text or "").strip().lower()
+            n = int(data.get("level", [0]) and len(data["level"]))
+            for i in range(n):
+                s = str(data["text"][i] or "").strip()
+                if not s:
+                    continue
+                if needle in s.lower():
+                    x = int(data["left"][i])
+                    y = int(data["top"][i])
+                    w = int(data["width"][i])
+                    h = int(data["height"][i])
+                    cx = x + w // 2
+                    cy = y + h // 2
+                    conf = float(data.get("conf", ["0"])[i] or 0.0)
+                    targets.append((cx, cy, w, h, conf))
+            if not targets:
+                return f"Error: text '{text}' not found."
+            if corner:
+                corner_key = corner.strip().lower().replace(" ", "_")
+                # pick nearest to corner anchor
+                shot_w, shot_h = shot.size
+                if corner_key == "top_left":
+                    anchor = (0, 0)
+                elif corner_key == "top_right":
+                    anchor = (shot_w, 0)
+                elif corner_key == "bottom_left":
+                    anchor = (0, shot_h)
+                else:
+                    anchor = (shot_w, shot_h)
+                cx, cy, *_ = min(targets, key=lambda t: (t[0] - anchor[0]) ** 2 + (t[1] - anchor[1]) ** 2)
+            else:
+                # pick highest confidence, then largest area
+                cx, cy, *_ = sorted(targets, key=lambda t: (-t[4], -(t[2] * t[3])))[0]
+            pyautogui.moveTo(cx, cy, duration=0.25)
+            if click:
+                pyautogui.click()
+            return f"{'Clicked' if click else 'Moved'} to text '{text}' at ({cx},{cy})."
+        except Exception as e:
+            return f"Error in fallback text detection: {e}"
+    def move_to_icon_target(self, name: str, corner: Optional[str] = None, click: bool = False) -> str:
+        unavailable = self._ensure_pyautogui()
+        if unavailable:
+            return unavailable
+        clean = (name or "").strip().lower()
+        corner_key = (corner or "").strip().lower().replace(" ", "_")
+        try:
+            # macOS Apple menu heuristic (always top-left)
+            if platform.system() == "Darwin" and "apple" in clean:
+                x, y = 20, 14
+                pyautogui.moveTo(x, y, duration=0.25)
+                if click:
+                    pyautogui.click()
+                return f"{'Clicked' if click else 'Moved'} to Apple menu icon at ({x},{y})."
+            # macOS date/time heuristic
+            if platform.system() == "Darwin" and any(k in clean for k in ("date", "time", "clock", "calendar")):
+                tess_error = self._ensure_pytesseract()
+                shot = pyautogui.screenshot().convert("RGB")
+                w, h = shot.size
+                rx0, ry0, rx1, ry1 = w // 2, 0, w, max(20, int(h * 0.12))
+                region = shot.crop((rx0, ry0, rx1, ry1))
+                cx_res, cy_res = None, None
+                try:
+                    import pytesseract  # type: ignore
+                    import re  # type: ignore
+                    data = pytesseract.image_to_data(region, output_type=pytesseract.Output.DICT)
+                    n = len(data.get("text", []))
+                    for i in range(n):
+                        txt = str(data["text"][i] or "").strip()
+                        conf = float(str(data["conf"][i] or "0").split()[-1] or 0)
+                        if conf < 55 or not txt:
+                            continue
+                        if re.search(r"\b\d{1,2}:\d{2}\b", txt) or re.search(r"\b(mon|tue|wed|thu|fri|sat|sun)\b", txt, flags=re.IGNORECASE):
+                            x = int(data["left"][i]) + int(data["width"][i]) // 2
+                            y = int(data["top"][i]) + int(data["height"][i]) // 2
+                            cx_res = rx0 + x
+                            cy_res = ry0 + y
+                            break
+                except Exception:
+                    cx_res, cy_res = None, None
+                if cx_res is None or cy_res is None:
+                    cx_res = max(10, w - 80)
+                    cy_res = 14
+                pyautogui.moveTo(int(cx_res), int(cy_res), duration=0.25)
+                if click:
+                    pyautogui.click()
+                return f"{'Clicked' if click else 'Moved'} to {name} at ({int(cx_res)},{int(cy_res)})."
+            # macOS Docker menu bar heuristic
+            if platform.system() == "Darwin" and "docker" in clean:
+                shot = pyautogui.screenshot().convert("RGB")
+                w, h = shot.size
+                cx_res = max(10, w - 180)
+                cy_res = 14
+                pyautogui.moveTo(int(cx_res), int(cy_res), duration=0.25)
+                if click:
+                    pyautogui.click()
+                return f"{'Clicked' if click else 'Moved'} to icon '{name}' at ({int(cx_res)},{int(cy_res)})."
+            # Try AI complex element detection when enabled (after heuristics)
+            if self.SECRETARY_VISION_ENABLED:
+                vx, vy, vconf, method = self._ai_locate_complex_element(clean or "icon", corner=corner_key or None)
+                min_conf = self.SECRETARY_VISION_MIN_CONF
+                if vx is not None and vy is not None and float(vconf or 0) >= min_conf:
+                    pyautogui.moveTo(vx, vy, duration=0.25)
+                    if click:
+                        pyautogui.click()
+                    return f"{'Clicked' if click else 'Moved'} to icon '{name}' at ({vx},{vy}) (AI vision {vconf:.1%})."
+            # YOLO: choose nearest box to corner if available (generic icon guess)
+            model = self._get_yolo_model()
+            img = self._capture_screen_image()
+            if model and img:
+                results = model.predict(img, device=(self.SECRETARY_YOLO_DEVICE or None), conf=self.SECRETARY_YOLO_CONF, verbose=False)
+                boxes = getattr(results[0], "boxes", None)
+                if boxes and getattr(boxes, "xyxy", None) is not None:
+                    arr = boxes.xyxy
+                    if hasattr(arr, "cpu"):
+                        arr = arr.cpu().numpy()
+                    elif hasattr(arr, "numpy"):
+                        arr = arr.numpy()
+                    shot_w, shot_h = img.size
+                    if corner_key == "top_left":
+                        anchor = (0, 0)
+                    elif corner_key == "top_right":
+                        anchor = (shot_w, 0)
+                    elif corner_key == "bottom_left":
+                        anchor = (0, shot_h)
+                    else:
+                        anchor = (shot_w, shot_h)
+                    best = None
+                    best_dist = None
+                    for b in arr[: max(1, self.SECRETARY_YOLO_MAX_BOXES)]:
+                        try:
+                            x1, y1, x2, y2 = [int(v) for v in b[:4]]
+                            cx = x1 + (x2 - x1) // 2
+                            cy = y1 + (y2 - y1) // 2
+                            dist = (cx - anchor[0]) ** 2 + (cy - anchor[1]) ** 2
+                            if best is None or dist < best_dist:
+                                best = (cx, cy)
+                                best_dist = dist
+                        except Exception:
+                            continue
+                    if best:
+                        pyautogui.moveTo(best[0], best[1], duration=0.25)
+                        if click:
+                            pyautogui.click()
+                        return f"{'Clicked' if click else 'Moved'} to icon '{name}' at ({best[0]},{best[1]}) using YOLO proposal."
+            return f"Error: icon '{name}' not found."
+        except Exception as e:
+            return f"Error locating icon '{name}': {e}"
+    def move_to_shape_hint(self, shape: str, corner: Optional[str] = None, click: bool = False) -> str:
+        unavailable = self._ensure_pyautogui()
+        if unavailable:
+            return unavailable
+        np_error = self._ensure_numpy()
+        if np_error:
+            return np_error
+        try:
+            import numpy as np  # type: ignore
+            shot = pyautogui.screenshot().convert("RGB")
+            arr = np.array(shot)
+            h, w = arr.shape[:2]
+            shape_key = (shape or "").strip().lower()
+            corner_key = (corner or "top_left").strip().lower().replace(" ", "_")
+            y0, y1, x0, x1 = 0, h, 0, w
+            if corner_key == "top_left":
+                y1 = h // 2
+                x1 = w // 2
+            elif corner_key == "top_right":
+                y1 = h // 2
+                x0 = w // 2
+            elif corner_key == "bottom_left":
+                y0 = h // 2
+                x1 = w // 2
+            elif corner_key == "bottom_right":
+                y0 = h // 2
+                x0 = w // 2
+            region = arr[y0:y1, x0:x1]
+            if shape_key in ("close", "x", "close_button", "close icon"):
+                # Use robust red detection
+                mask = self._create_color_mask(region, "red", tolerance=60)
+                ys, xs = np.nonzero(mask)
+                if ys.size == 0:
+                    return "Error: close-shaped red icon not found."
+                anchor_y = 0 if corner_key.startswith("top") else (y1 - y0 - 1)
+                anchor_x = 0 if corner_key.endswith("left") else (x1 - x0 - 1)
+                dists = (ys - anchor_y) ** 2 + (xs - anchor_x) ** 2
+                order = np.argsort(dists)
+                visited = np.zeros(mask.shape, dtype=bool)
+                target_cx, target_cy = None, None
+                for idx in order[:500]:
+                    sy, sx = int(ys[idx]), int(xs[idx])
+                    if visited[sy, sx]:
+                        continue
+                    if not mask[sy, sx]:
+                        continue
+                    comp_pixels = []
+                    queue = [(sy, sx)]
+                    visited[sy, sx] = True
+                    while queue and len(comp_pixels) < 5000:
+                        py, px = queue.pop()
+                        comp_pixels.append((py, px))
+                        for dy in (-1, 0, 1):
+                            for dx in (-1, 0, 1):
+                                ny, nx = py + dy, px + dx
+                                if 0 <= ny < mask.shape[0] and 0 <= nx < mask.shape[1]:
+                                    if not visited[ny, nx] and mask[ny, nx]:
+                                        visited[ny, nx] = True
+                                        queue.append((ny, nx))
+                    if len(comp_pixels) < 20:
+                        continue
+                    ys_c = np.array([p[0] for p in comp_pixels])
+                    xs_c = np.array([p[1] for p in comp_pixels])
+                    min_y, max_y = int(ys_c.min()), int(ys_c.max())
+                    min_x, max_x = int(xs_c.min()), int(xs_c.max())
+                    bb_h = max_y - min_y + 1
+                    bb_w = max_x - min_x + 1
+                    area = len(comp_pixels)
+                    aspect = bb_w / float(bb_h) if bb_h > 0 else 0.0
+                    fill_ratio = area / float(bb_w * bb_h) if bb_w * bb_h > 0 else 0.0
+                    if 0.7 <= aspect <= 1.35 and 0.55 <= fill_ratio <= 0.95 and 40 <= area <= 2500:
+                        cy = int(ys_c.mean())
+                        cx = int(xs_c.mean())
+                        target_cx = x0 + cx
+                        target_cy = y0 + cy
+                        break
+                if target_cx is None or target_cy is None:
+                    return "Error: close-shaped red icon not found."
+                pyautogui.moveTo(int(target_cx), int(target_cy), duration=0.25)
+                if click:
+                    pyautogui.click()
+                return f"{'Clicked' if click else 'Moved'} to close icon at ({int(target_cx)},{int(target_cy)})."
+            return f"Error: unsupported shape hint '{shape}'."
+        except Exception as e:
+            return f"Error locating shape hint '{shape}': {e}"
+    def move_mouse(self, x: int, y: int) -> str:
+        unavailable = self._ensure_pyautogui()
+        if unavailable:
+            return unavailable
+        try:
+            pyautogui.moveTo(int(x), int(y), duration=0.2)
+            return f"Mouse moved to ({x}, {y})."
+        except Exception as e:
+            return f"Error moving mouse to ({x}, {y}): {e}"
+
+    def drag_mouse(self, from_x: int, from_y: int, to_x: int, to_y: int) -> str:
+        unavailable = self._ensure_pyautogui()
+        if unavailable:
+            return unavailable
+        try:
+            pyautogui.moveTo(int(from_x), int(from_y))
+            pyautogui.mouseDown()
+            pyautogui.moveTo(int(to_x), int(to_y), duration=0.3)
+            pyautogui.mouseUp()
+            return f"Dragged from ({from_x}, {from_y}) to ({to_x}, {to_y})."
+        except Exception as e:
+            return f"Error dragging mouse: {e}"
+
+    def right_click(self, x: Optional[int] = None, y: Optional[int] = None) -> str:
+        unavailable = self._ensure_pyautogui()
+        if unavailable:
+            return unavailable
+        try:
+            if x is not None and y is not None:
+                pyautogui.moveTo(int(x), int(y))
+            pyautogui.click(button="right")
+            return "Right-clicked."
+        except Exception as e:
+            return f"Error right-clicking: {e}"
+
+    def double_click(self, x: Optional[int] = None, y: Optional[int] = None) -> str:
+        unavailable = self._ensure_pyautogui()
+        if unavailable:
+            return unavailable
+        try:
+            if x is not None and y is not None:
+                pyautogui.moveTo(int(x), int(y))
+            pyautogui.click(clicks=2)
+            return "Double-clicked."
+        except Exception as e:
+            return f"Error double-clicking: {e}"
+
+    def scroll(self, amount: int) -> str:
+        unavailable = self._ensure_pyautogui()
+        if unavailable:
+            return unavailable
+        try:
+            pyautogui.scroll(int(amount))
+            return f"Scrolled by {amount}."
+        except Exception as e:
+            return f"Error scrolling: {e}"
+
+    def _os_mod_key(self) -> str:
+        system_name = platform.system()
+        return "command" if system_name == "Darwin" else "ctrl"
+
+    def copy(self) -> str:
+        unavailable = self._ensure_pyautogui()
+        if unavailable:
+            return unavailable
+        try:
+            pyautogui.hotkey(self._os_mod_key(), "c")
+            return "Copied to clipboard."
+        except Exception as e:
+            return f"Error copying: {e}"
+
+    def paste(self) -> str:
+        unavailable = self._ensure_pyautogui()
+        if unavailable:
+            return unavailable
+        try:
+            pyautogui.hotkey(self._os_mod_key(), "v")
+            return "Pasted from clipboard."
+        except Exception as e:
+            return f"Error pasting: {e}"
+
+    def cut(self) -> str:
+        unavailable = self._ensure_pyautogui()
+        if unavailable:
+            return unavailable
+        try:
+            pyautogui.hotkey(self._os_mod_key(), "x")
+            return "Cut to clipboard."
+        except Exception as e:
+            return f"Error cutting: {e}"
+
+    def select_all(self) -> str:
+        unavailable = self._ensure_pyautogui()
+        if unavailable:
+            return unavailable
+        try:
+            pyautogui.hotkey(self._os_mod_key(), "a")
+            return "Selected all."
+        except Exception as e:
+            return f"Error selecting all: {e}"
+
+    def open_application(self, application: str) -> str:
+        if not application:
+            return "Error opening application: missing application name."
+        try:
+            system_name = platform.system()
+            if system_name == "Darwin":
+                subprocess.run(["open", "-a", application], check=True)
+            elif system_name == "Windows":
+                subprocess.Popen(["cmd", "/c", "start", "", application])
+            else:
+                subprocess.Popen([application])
+            return f"Opened application: {application}"
+        except Exception as e:
+            return f"Error opening application '{application}': {e}"
+
+    def close_application(self, application: str) -> str:
+        clean_app = str(application or "").strip()
+        if not clean_app:
+            return "Error closing application: missing application name."
+        try:
+            system_name = platform.system()
+            if system_name == "Darwin":
+                script = f'tell application "{clean_app}" to quit'
+                subprocess.run(["osascript", "-e", script], check=True)
+            elif system_name == "Windows":
+                subprocess.run(["taskkill", "/IM", f"{clean_app}.exe", "/F"], check=True)
+            else:
+                subprocess.run(["pkill", "-f", clean_app], check=True)
+            return f"Closed application: {clean_app}"
+        except Exception as e:
+            return f"Error closing application '{clean_app}': {e}"
+
+    def open_file(self, path: str) -> str:
+        clean_path = str(path or "").strip()
+        if not clean_path:
+            return "Error opening file: missing file path."
+        try:
+            system_name = platform.system()
+            if system_name == "Darwin":
+                if self._is_image_file(clean_path):
+                    try:
+                        subprocess.run(["open", "-a", "Preview", clean_path], check=True)
+                    except Exception:
+                        subprocess.run(["open", clean_path], check=True)
+                else:
+                    subprocess.run(["open", clean_path], check=True)
+            elif system_name == "Windows":
+                subprocess.Popen(["cmd", "/c", "start", "", clean_path])
+            else:
+                subprocess.Popen(["xdg-open", clean_path])
+            return f"Opened file: {clean_path}"
+        except Exception as e:
+            return f"Error opening file '{clean_path}': {e}"
+
+    def take_screenshot(self, open_after: bool = True, path: Optional[str] = None) -> str:
+        unavailable = self._ensure_screenshot_ready()
+        if unavailable:
+            return "Screenshot dependencies are installing. Try again in a moment."
+        def _resolve_target_path(target: Optional[str]) -> str:
+            ts = datetime.datetime.now().strftime("%Y-%m-%d %H.%M.%S")
+            default_name = f"Screenshot {ts}.png"
+            if not target:
+                temp_file = tempfile.NamedTemporaryFile(delete=False, suffix=".png")
+                return temp_file.name
+            clean = os.path.expanduser(str(target).strip())
+            # If a directory, create a filename inside
+            if os.path.isdir(clean):
+                return os.path.join(clean, default_name)
+            # If ends with image extension, use as-is; else append .png
+            lower = clean.lower()
+            if lower.endswith((".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tiff", ".webp")):
+                return clean
+            return f"{clean}.png"
+        try:
+            target_path = _resolve_target_path(path)
+            screenshot = pyautogui.screenshot()
+            screenshot.save(target_path)
+            if open_after:
+                open_result = self.open_file(target_path)
+                if open_result.startswith("Error"):
+                    return f"{target_path} (open failed: {open_result})"
+            return f"{target_path} (opened)" if open_after else target_path
+        except Exception as e:
+            message = str(e)
+            if "pyscreeze" in message.lower() or "pillow" in message.lower():
+                fallback = self._take_screenshot_fallback()
+                if fallback:
+                    if open_after:
+                        open_result = self.open_file(fallback)
+                        if open_result.startswith("Error"):
+                            return f"{fallback} (open failed: {open_result})"
+                    return f"{fallback} (opened)" if open_after else fallback
+                deps_error = self._ensure_screenshot_ready()
+                if deps_error:
+                    return "Screenshot dependencies are installing. Try again in a moment."
+                try:
+                    target_path = _resolve_target_path(path)
+                    screenshot = pyautogui.screenshot()
+                    screenshot.save(target_path)
+                    if open_after:
+                        open_result = self.open_file(target_path)
+                        if open_result.startswith("Error"):
+                            return f"{target_path} (open failed: {open_result})"
+                    return f"{target_path} (opened)" if open_after else target_path
+                except Exception as exc:
+                    return f"Error taking screenshot: {exc}"
+            fallback = self._take_screenshot_fallback()
+            if fallback:
+                if open_after:
+                    open_result = self.open_file(fallback)
+                    if open_result.startswith("Error"):
+                        return f"{fallback} (open failed: {open_result})"
+                return f"{fallback} (opened)" if open_after else fallback
+            return f"Error taking screenshot: {e}"
+
+    @staticmethod
+    def _is_image_file(path: str) -> bool:
+        lowered = path.lower()
+        return any(lowered.endswith(ext) for ext in (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tiff", ".webp"))
+
+    def _take_screenshot_fallback(self) -> Optional[str]:
+        system_name = platform.system()
+        if system_name == "Darwin":
+            try:
+                temp_file = tempfile.NamedTemporaryFile(delete=False, suffix=".png")
+                subprocess.run(["screencapture", "-x", temp_file.name], check=True)
+                return temp_file.name
+            except Exception:
+                return None
+        return None
+
+    def create_directory(self, name: str, path: str = "~/Desktop") -> str:
+        """Create a new directory at the specified path."""
+        try:
+            dir_name = str(name or "").strip()
+            if not dir_name:
+                return "Error: Directory name is required."
+            
+            # Expand the path and create full directory path
+            base_path = os.path.expanduser(str(path or "~/Desktop").strip())
+            full_path = os.path.join(base_path, dir_name)
+            
+            # Create the directory
+            os.makedirs(full_path, exist_ok=True)
+            
+            return f"Created directory: {full_path}"
+        except Exception as e:
+            return f"Error creating directory '{name}': {e}"
+
+    def set_volume(self, level: Optional[int] = None, delta: Optional[int] = None) -> str:
+        try:
+            system_name = platform.system()
+            if system_name != "Darwin":
+                return "Error: Volume control is only supported on macOS."
+            # get current volume
+            current = 50
+            try:
+                result = subprocess.run(
+                    ["osascript", "-e", "output volume of (get volume settings)"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                current = int(result.stdout.strip() or "50")
+            except Exception:
+                pass
+            target = current
+            if delta is not None:
+                try:
+                    target = int(current + int(delta))
+                except Exception:
+                    return "Error: delta must be an integer."
+            if level is not None:
+                try:
+                    target = int(level)
+                except Exception:
+                    return "Error: level must be an integer."
+            target = max(0, min(100, target))
+            script = f"set volume output volume {target}"
+            subprocess.run(["osascript", "-e", script], check=True)
+            return f"Set volume to {target}"
+        except Exception as e:
+            return f"Error setting volume: {e}"
