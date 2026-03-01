@@ -338,11 +338,15 @@ npm run dist       # Package for distribution
 - **Command Parsing**: Regex and LLM-based intent recognition
 - **Action Routing**: Intelligent tool selection
 - **Parameter Extraction**: Dynamic argument parsing
+- **Target Label Cleanup**: On-screen text/icon labels are sanitized before routing
 - **Error Handling**: Graceful failure modes
 
 **Computer Vision:**
 - **YOLOv8 Integration**: Object detection for UI elements
 - **Ollama Vision**: Multimodal understanding (LLaVA models)
+- **Unified Vision Fallback**: Shared AI point-locator for text/icon/color fallback
+- **Candidate Ranking**: Combines YOLO + OCR candidates and ranks top targets
+- **Action Verification**: Hover OCR checks and post-click region-change checks
 - **Heuristic Targeting**: Precise control for known OS elements
 - **Color Detection**: RGB and named color matching
 
@@ -359,6 +363,18 @@ npm run dist       # Package for distribution
 - **Browser Automation**: Navigation, form filling, scraping
 - **Screen Capture**: Screenshot and analysis
 - **Color Detection**: Pixel-based targeting
+
+### Intelligent Cursor Navigation (Phase 1)
+
+Recent reliability improvements for on-screen commands:
+
+- **Top Candidate Strategy**: Text targeting now evaluates multiple candidates (instead of single-shot targeting).
+- **Smarter Matching**: Fuzzy text matching improves label lookup for natural phrasing and partial matches.
+- **Safer Clicking**: Low-confidence candidates are skipped unless hover verification passes.
+- **Vision Recovery Path**: If OCR/YOLO fail, AI vision fallback can still return a click point.
+- **Cleaner Prompt Extraction**: Parser trims side/corner filler words to keep target labels concise.
+
+Typical result messages now include verification hints such as `hover_ok=true/false` and `changed=true/false` to make misses easier to debug.
 
 ## 🛠️ Development Guide
 
@@ -557,6 +573,21 @@ python -m app.perception.audio
 # Linux: Add user to input group
 sudo usermod -a -G input $USER
 ```
+
+**Cursor Targeting Misses / Wrong Clicks:**
+```bash
+# Increase retry frames for dynamic UI transitions
+SECRETARY_YOLO_RETRY_FRAMES=1
+SECRETARY_YOLO_RETRY_INTERVAL=0.25
+
+# Raise confidence if false positives are frequent
+SECRETARY_VISION_MIN_CONF=0.35
+
+# Limit YOLO noise on crowded screens
+SECRETARY_YOLO_MAX_BOXES=12
+```
+- If responses report `verification uncertain`, the system exhausted verified candidates and used the best fallback.
+- Prefer commands with explicit hints (for example: corner and color) when multiple similar labels are visible.
 
 ### Performance Issues
 
