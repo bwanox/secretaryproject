@@ -347,6 +347,8 @@ npm run dist       # Package for distribution
 - **Unified Vision Fallback**: Shared AI point-locator for text/icon/color fallback
 - **Candidate Ranking**: Combines YOLO + OCR candidates and ranks top targets
 - **Action Verification**: Hover OCR checks and post-click region-change checks
+- **Corner Region Filtering**: Corner hints are enforced as region constraints for text targeting
+- **HiDPI Coordinate Mapping**: Screenshot coordinates are mapped to screen coordinates before cursor movement
 - **Heuristic Targeting**: Precise control for known OS elements
 - **Color Detection**: RGB and named color matching
 
@@ -370,7 +372,10 @@ Recent reliability improvements for on-screen commands:
 
 - **Top Candidate Strategy**: Text targeting now evaluates multiple candidates (instead of single-shot targeting).
 - **Smarter Matching**: Fuzzy text matching improves label lookup for natural phrasing and partial matches.
-- **Safer Clicking**: Low-confidence candidates are skipped unless hover verification passes.
+- **Safer Clicking**: Unverified candidates are skipped for click actions.
+- **Verified Hovering**: Move-to-text now requires hover verification before reporting success.
+- **Corner Precision**: `top_left/top_right/bottom_left/bottom_right` constraints are applied before ranking.
+- **Retina/HiDPI Alignment**: Candidate points are converted from image space to real cursor space.
 - **Vision Recovery Path**: If OCR/YOLO fail, AI vision fallback can still return a click point.
 - **Cleaner Prompt Extraction**: Parser trims side/corner filler words to keep target labels concise.
 
@@ -586,8 +591,9 @@ SECRETARY_VISION_MIN_CONF=0.35
 # Limit YOLO noise on crowded screens
 SECRETARY_YOLO_MAX_BOXES=12
 ```
-- If responses report `verification uncertain`, the system exhausted verified candidates and used the best fallback.
+- If responses report `none passed verification`, candidates were found but no candidate could be safely verified.
 - Prefer commands with explicit hints (for example: corner and color) when multiple similar labels are visible.
+- Use the correct corner phrase for the intended text location (for example, macOS app menu text like `Electron` is typically in the top-left menu bar).
 
 ### Performance Issues
 
