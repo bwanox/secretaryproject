@@ -27,7 +27,7 @@ class BehaviorAnalyzer(threading.Thread):
         while not self._stop_event.is_set():
             self._analyze_window_events()
             self._analyze_feedback_events()
-            time.sleep(10)
+            self._stop_event.wait(timeout=10.0)
 
     def _analyze_window_events(self):
         # Example: If user spends >2h in VS Code/Terminal, increase technical_focus and conciseness
@@ -47,24 +47,33 @@ class BehaviorAnalyzer(threading.Thread):
                 last = self._iso_to_epoch(times[-1])
                 duration = last - first
                 if duration > 2 * 3600:
-                    self.persona_manager.update_trait("conscientiousness", 0.1)
-                    self.persona_manager.update_trait("verbosity", -0.1)
+                    self._apply_trait("conscientiousness", 0.1)
+                    self._apply_trait("verbosity", -0.1)
         # Spotify/YouTube: increase tone (casual)
         for app in ["Spotify", "YouTube"]:
             times = app_times.get(app, [])
             if len(times) > 0:
-                self.persona_manager.update_trait("tone", 0.05)
+                self._apply_trait("tone", 0.05)
 
     def _analyze_feedback_events(self):
         # Example: Negative sentiment in voice = decrease agreeableness, verbosity
         for event in self.feedback_events:
             sentiment = event.get("sentiment")
             if sentiment == "negative":
-                self.persona_manager.update_trait("agreeableness", -0.1)
-                self.persona_manager.update_trait("verbosity", -0.1)
+                self._apply_trait("agreeableness", -0.1)
+                self._apply_trait("verbosity", -0.1)
             elif sentiment == "positive":
-                self.persona_manager.update_trait("agreeableness", 0.1)
+                self._apply_trait("agreeableness", 0.1)
         self.feedback_events.clear()
+
+    def _apply_trait(self, trait_name: str, delta: float) -> None:
+        try:
+            if hasattr(self.persona_manager, "apply_trait_signal"):
+                self.persona_manager.apply_trait_signal(trait_name, delta, confidence=0.6)
+            else:
+                self.persona_manager.update_trait(trait_name, delta)
+        except Exception:
+            return
 
     def _iso_to_epoch(self, iso_str):
         from datetime import datetime

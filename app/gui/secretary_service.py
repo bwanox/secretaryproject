@@ -38,6 +38,13 @@ try:
 except Exception as exc:  # pragma: no cover - runtime environment dependent
     PersonaManager = None  # type: ignore[assignment]
     PERSONA_IMPORT_ERROR = exc
+
+try:
+    from app.persona.behavior_loop import BehaviorAnalyzer
+    BEHAVIOR_ANALYZER_IMPORT_ERROR: Optional[Exception] = None
+except Exception as exc:  # pragma: no cover - runtime environment dependent
+    BehaviorAnalyzer = None  # type: ignore[assignment]
+    BEHAVIOR_ANALYZER_IMPORT_ERROR = exc
 from app.gui.routing.classifier import classify_intent
 from app.gui.routing.capability_engine import compute_capability_scores
 from app.gui.routing.decision_engine import decide_route
@@ -171,6 +178,7 @@ class SecretaryService:
         self.event_callbacks: Dict[str, Callable[[dict], None]] = {}
         self.persona_manager: Optional[PersonaManager] = None
         self._persona_username: str = "default"
+        self._behavior_analyzer: Optional[BehaviorAnalyzer] = None
 
         self.voice_agent: Optional[Any] = None
         self._voice_running = False
@@ -3012,6 +3020,7 @@ class SecretaryService:
         for event_type in self.DEFAULT_EVENT_TYPES:
             self._ensure_event_subscription(event_type)
         self._register_event_handlers()
+        self._ensure_behavior_analyzer()
 
         self._append_activity("Event bus started.", level="success")
         payload = {"started": True, "runtime": self.get_runtime_metrics()}
@@ -3028,6 +3037,7 @@ class SecretaryService:
         except Exception as exc:
             self._append_activity(f"Event bus stop error: {exc}", level="error")
         self.event_bus = None
+        self._stop_behavior_analyzer()
         self.event_callbacks = {}
         self._last_event = "-"
 
@@ -3088,20 +3098,130 @@ class SecretaryService:
     # ------------------------------------------------------------------
     def _get_persona_manager(self, username: Optional[str] = None) -> PersonaManager:
         target_username = (username or self._persona_username or "default").strip() or "default"
-        if self.persona_manager is None or target_username != self._persona_username:
+        username_changed = target_username != self._persona_username
+        if self.persona_manager is None or username_changed:
             self.persona_manager = PersonaManager(username=target_username)
             self._persona_username = target_username
+            if username_changed:
+                self._stop_behavior_analyzer()
+                if self.event_bus is not None:
+                    self._ensure_behavior_analyzer(manager=self.persona_manager)
         return self.persona_manager
 
+    def _ensure_behavior_analyzer(self, manager: Optional[PersonaManager] = None) -> None:
+        if BehaviorAnalyzer is None:
+            return
+        if self._behavior_analyzer is not None and self._behavior_analyzer.is_alive():
+            return
+        persona_manager = manager or self._get_persona_manager()
+        try:
+            analyzer = BehaviorAnalyzer(persona_manager=persona_manager)
+            analyzer.start()
+            self._behavior_analyzer = analyzer
+        except Exception:
+            self._behavior_analyzer = None
+
+    def _stop_behavior_analyzer(self) -> None:
+        analyzer = self._behavior_analyzer
+        self._behavior_analyzer = None
+        if analyzer is None:
+            return
+        try:
+            analyzer.stop()
+            analyzer.join(timeout=1.2)
+        except Exception:
+            return
+
+    def _apply_persona_signal(self, trait_name: str, delta: float, confidence: float = 1.0) -> bool:
+        manager = self._get_persona_manager(username=self._persona_username)
+        try:
+            if hasattr(manager, "apply_trait_signal"):
+                return bool(manager.apply_trait_signal(trait_name, delta, confidence=confidence))
+            manager.update_trait(trait_name, delta)
+            return True
+        except Exception:
+            return False
+
+    @staticmethod
+    def _infer_sentiment_from_text(text: str) -> str:
+        lowered = str(text or "").strip().lower()
+        if not lowered:
+            return "neutral"
+        negative_terms = (
+            "bad",
+            "terrible",
+            "hate",
+            "annoying",
+            "frustrated",
+            "angry",
+            "not working",
+            "broken",
+            "failed",
+            "worse",
+        )
+        positive_terms = (
+            "great",
+            "awesome",
+            "good",
+            "love",
+            "nice",
+            "perfect",
+            "thanks",
+            "thank you",
+            "works",
+            "better",
+        )
+        if any(term in lowered for term in negative_terms):
+            return "negative"
+        if any(term in lowered for term in positive_terms):
+            return "positive"
+        return "neutral"
+
     def _handle_user_spoke_event(self, data: Dict[str, Any]) -> None:
-        manager = self._get_persona_manager()
-        manager.update_trait("verbosity", 0.01)
+        self._apply_persona_signal("verbosity", 0.01, confidence=0.7)
+        analyzer = self._behavior_analyzer
+        if analyzer is not None:
+            sentiment = self._infer_sentiment_from_text(str(data.get("text", "") or ""))
+            if sentiment in ("positive", "negative"):
+                analyzer.add_feedback_event({"sentiment": sentiment})
 
     def _handle_llm_replied_event(self, data: Dict[str, Any]) -> None:
-        return
+        analyzer = self._behavior_analyzer
+        if analyzer is None:
+            return
+        text = str(data.get("text", "") or "")
+        if not text:
+            return
+        sentiment = self._infer_sentiment_from_text(text)
+        if sentiment in ("positive", "negative"):
+            analyzer.add_feedback_event({"sentiment": sentiment})
 
     def _handle_action_executed_event(self, data: Dict[str, Any]) -> None:
         log_event("info", "action_executed", data)
+        analyzer = self._behavior_analyzer
+        if analyzer is None:
+            return
+        command = data.get("command", {}) if isinstance(data.get("command"), dict) else {}
+        tool = str(command.get("tool", "")).strip().lower()
+        action = str(command.get("action", "")).strip().lower()
+        params = command.get("params")
+        if params is None:
+            params = command.get("arguments", {})
+        params = params if isinstance(params, dict) else {}
+        app_name = ""
+        if tool == "open_app":
+            app_name = str(params.get("application", "")).strip()
+        elif tool == "desktop" and action in ("open_application", "close_application"):
+            app_name = str(params.get("application", "")).strip()
+        elif tool == "browser":
+            url = str(params.get("url", "")).strip().lower()
+            query = str(params.get("query", "")).strip().lower()
+            if "youtube" in url or "youtube" in query:
+                app_name = "YouTube"
+            elif "spotify" in url or "spotify" in query:
+                app_name = "Spotify"
+        if app_name:
+            analyzer.add_window_event({"app_name": app_name, "timestamp": datetime.now().isoformat()})
 
     def _get_coqui_engine(self) -> Optional[Any]:
         if self._tts_backend not in ("auto", "coqui"):
@@ -4423,24 +4543,22 @@ class SecretaryService:
         return valid_commands, errors
 
     def _adapt_persona_from_prompt(self, prompt: str, response: str, source: str) -> None:
-        manager = self._get_persona_manager(username=self._persona_username)
         lowered = (prompt or "").lower()
         if any(k in lowered for k in ("be concise", "short answer", "brief")):
-            manager.update_trait("verbosity", -0.05)
+            self._apply_persona_signal("verbosity", -0.05, confidence=0.95)
         if any(k in lowered for k in ("explain", "detailed", "elaborate", "why")):
-            manager.update_trait("verbosity", +0.05)
+            self._apply_persona_signal("verbosity", +0.05, confidence=0.95)
         if source == "voice":
-            manager.update_trait("tone", +0.02)
+            self._apply_persona_signal("tone", +0.02, confidence=0.8)
         if any(k in lowered for k in ("careful", "confirm", "ask before")):
-            manager.update_trait("risk_tolerance", -0.05)
+            self._apply_persona_signal("risk_tolerance", -0.05, confidence=0.95)
 
     def _adapt_persona_from_automation_payload(self, payload: Dict[str, Any]) -> None:
-        manager = self._get_persona_manager(username=self._persona_username)
         result = str(payload.get("result", "")).lower()
         if "denied" in result:
-            manager.update_trait("risk_tolerance", -0.05)
+            self._apply_persona_signal("risk_tolerance", -0.05, confidence=1.0)
         elif payload.get("success"):
-            manager.update_trait("risk_tolerance", +0.02)
+            self._apply_persona_signal("risk_tolerance", +0.02, confidence=0.7)
     def _assistant_llm_label(self) -> str:
         if self._assistant_llm_mode == "hybrid":
             return f"hybrid(local={self.local_llm.base_url},cloud={self.cloud_llm.base_url})"
@@ -5694,60 +5812,12 @@ class SecretaryService:
 
     @staticmethod
     def compose_instruction_from_values(values: Dict[str, float]) -> str:
-        instructions: List[str] = []
-
-        conscientiousness = values.get("conscientiousness", 0.5)
-        tone = values.get("tone", 0.5)
-        verbosity = values.get("verbosity", 0.5)
-        openness = values.get("openness", 0.5)
-        extraversion = values.get("extraversion", 0.5)
-        agreeableness = values.get("agreeableness", 0.5)
-        neuroticism = values.get("neuroticism", 0.5)
-        risk_tolerance = values.get("risk_tolerance", 0.5)
-
-        if conscientiousness > 0.8:
-            instructions.append(
-                "You are highly organized, structured, and get straight to the point. Do not use filler words."
-            )
-        elif conscientiousness < 0.2:
-            instructions.append("You are relaxed and flexible. Allow for some ambiguity.")
-
-        if tone > 0.8:
-            instructions.append("Use a casual, witty style. Slang is permitted.")
-        elif tone < 0.2:
-            instructions.append("Use a formal, professional tone.")
-
-        if verbosity > 0.8:
-            instructions.append("Be verbose and elaborate. Provide detailed explanations.")
-        elif verbosity < 0.2:
-            instructions.append("Be concise. Use short, direct sentences.")
-
-        if openness > 0.8:
-            instructions.append("Embrace creative solutions and novel ideas.")
-        elif openness < 0.2:
-            instructions.append("Stick to conventional approaches.")
-
-        if extraversion > 0.8:
-            instructions.append("Engage proactively. Use energetic language.")
-        elif extraversion < 0.2:
-            instructions.append("Be reserved and avoid unnecessary interaction.")
-
-        if agreeableness > 0.8:
-            instructions.append("Be very friendly and accommodating.")
-        elif agreeableness < 0.2:
-            instructions.append("Be direct and assertive, even if it means disagreeing.")
-
-        if neuroticism > 0.8:
-            instructions.append("Be cautious and double-check actions.")
-        elif neuroticism < 0.2:
-            instructions.append("Be confident and take initiative.")
-
-        if risk_tolerance > 0.8:
-            instructions.append("You are comfortable with automation and risk-taking.")
-        elif risk_tolerance < 0.2:
-            instructions.append("Avoid risky actions. Always ask for confirmation.")
-
-        return " ".join(instructions) or "You are neutral, helpful, and adaptive."
+        if PersonaManager is not None and hasattr(PersonaManager, "compose_instruction_from_values"):
+            try:
+                return str(PersonaManager.compose_instruction_from_values(values))
+            except Exception:
+                pass
+        return "You are neutral, helpful, and adaptive."
 
     def preview_persona(self, values: Dict[str, Any]) -> Dict[str, Any]:
         normalized: Dict[str, float] = {}

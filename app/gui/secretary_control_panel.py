@@ -2213,51 +2213,12 @@ class SecretaryControlPanel(tk.Tk):
         self.persona_dirty_label.configure(fg=self.palette["warning"] if dirty else self.palette["success"])
 
     def _compose_instruction_from_values(self, values: Dict[str, float]) -> str:
-        instructions: List[str] = []
-
-        if values["conscientiousness"] > 0.8:
-            instructions.append(
-                "You are highly organized, structured, and get straight to the point. Do not use filler words."
-            )
-        elif values["conscientiousness"] < 0.2:
-            instructions.append("You are relaxed and flexible. Allow for some ambiguity.")
-
-        if values["tone"] > 0.8:
-            instructions.append("Use a casual, witty style. Slang is permitted.")
-        elif values["tone"] < 0.2:
-            instructions.append("Use a formal, professional tone.")
-
-        if values["verbosity"] > 0.8:
-            instructions.append("Be verbose and elaborate. Provide detailed explanations.")
-        elif values["verbosity"] < 0.2:
-            instructions.append("Be concise. Use short, direct sentences.")
-
-        if values["openness"] > 0.8:
-            instructions.append("Embrace creative solutions and novel ideas.")
-        elif values["openness"] < 0.2:
-            instructions.append("Stick to conventional approaches.")
-
-        if values["extraversion"] > 0.8:
-            instructions.append("Engage proactively. Use energetic language.")
-        elif values["extraversion"] < 0.2:
-            instructions.append("Be reserved and avoid unnecessary interaction.")
-
-        if values["agreeableness"] > 0.8:
-            instructions.append("Be very friendly and accommodating.")
-        elif values["agreeableness"] < 0.2:
-            instructions.append("Be direct and assertive, even if it means disagreeing.")
-
-        if values["neuroticism"] > 0.8:
-            instructions.append("Be cautious and double-check actions.")
-        elif values["neuroticism"] < 0.2:
-            instructions.append("Be confident and take initiative.")
-
-        if values["risk_tolerance"] > 0.8:
-            instructions.append("You are comfortable with automation and risk-taking.")
-        elif values["risk_tolerance"] < 0.2:
-            instructions.append("Avoid risky actions. Always ask for confirmation.")
-
-        return " ".join(instructions) or "You are neutral, helpful, and adaptive."
+        if hasattr(PersonaManager, "compose_instruction_from_values"):
+            try:
+                return str(PersonaManager.compose_instruction_from_values(values))
+            except Exception:
+                pass
+        return "You are neutral, helpful, and adaptive."
 
     def _update_persona_preview_from_sliders(self) -> None:
         values = self._get_persona_values()

@@ -1,7 +1,9 @@
-from typing import Optional
+import threading
+import time
+from typing import Any, Dict, Optional
 from sqlalchemy.orm import Session
 from app.database import get_sync_session
-from .models import UserProfile, UserProfileModel
+from .models import UserProfile
 
 TRAIT_DESCRIPTIONS = {
     "openness": "You are creative and open to new ideas.",
@@ -18,11 +20,19 @@ class PersonaManager:
     """
     Maintains and updates the user's psychographic profile. Generates LLM instructions based on trait scores.
     """
+    ADAPTIVE_EMA_ALPHA = 0.35
+    ADAPTIVE_COOLDOWN_SECONDS = 8.0
+    ADAPTIVE_MIN_STEP = 0.003
+    ADAPTIVE_MAX_STEP = 0.03
+    ADAPTIVE_MAX_ABS_PER_HOUR = 0.16
+
     def __init__(self, username: str = "default"):
         self.username = username
         self.session: Session = get_sync_session()
         self._ensure_profile_table()
         self.profile: Optional[UserProfile] = self._load_profile()
+        self._trait_lock = threading.Lock()
+        self._adaptive_state: Dict[str, Dict[str, Any]] = {}
 
     def _ensure_profile_table(self) -> None:
         """
@@ -45,39 +55,61 @@ class PersonaManager:
         Maps trait scores to English instructions for the LLM.
         """
         p = self.profile
+        values = {
+            "openness": float(p.openness),
+            "conscientiousness": float(p.conscientiousness),
+            "extraversion": float(p.extraversion),
+            "agreeableness": float(p.agreeableness),
+            "neuroticism": float(p.neuroticism),
+            "verbosity": float(p.verbosity),
+            "tone": float(p.tone),
+            "risk_tolerance": float(p.risk_tolerance),
+        }
+        return self.compose_instruction_from_values(values)
+
+    @staticmethod
+    def compose_instruction_from_values(values: Dict[str, float]) -> str:
         instructions = []
-        # Big Five
-        if p.conscientiousness > 0.8:
+        conscientiousness = float(values.get("conscientiousness", 0.5))
+        tone = float(values.get("tone", 0.5))
+        verbosity = float(values.get("verbosity", 0.5))
+        openness = float(values.get("openness", 0.5))
+        extraversion = float(values.get("extraversion", 0.5))
+        agreeableness = float(values.get("agreeableness", 0.5))
+        neuroticism = float(values.get("neuroticism", 0.5))
+        risk_tolerance = float(values.get("risk_tolerance", 0.5))
+
+        if conscientiousness > 0.8:
             instructions.append("You are highly organized, structured, and get straight to the point. Do not use filler words.")
-        elif p.conscientiousness < 0.2:
+        elif conscientiousness < 0.2:
             instructions.append("You are relaxed and flexible. Allow for some ambiguity.")
-        if p.tone > 0.8:
+        if tone > 0.8:
             instructions.append("Use a casual, witty style. Slang is permitted.")
-        elif p.tone < 0.2:
+        elif tone < 0.2:
             instructions.append("Use a formal, professional tone.")
-        if p.verbosity > 0.8:
+        if verbosity > 0.8:
             instructions.append("Be verbose and elaborate. Provide detailed explanations.")
-        elif p.verbosity < 0.2:
+        elif verbosity < 0.2:
             instructions.append("Be concise. Use short, direct sentences.")
-        if p.openness > 0.8:
+        if openness > 0.8:
             instructions.append("Embrace creative solutions and novel ideas.")
-        elif p.openness < 0.2:
+        elif openness < 0.2:
             instructions.append("Stick to conventional approaches.")
-        if p.extraversion > 0.8:
+        if extraversion > 0.8:
             instructions.append("Engage proactively. Use energetic language.")
-        elif p.extraversion < 0.2:
+        elif extraversion < 0.2:
             instructions.append("Be reserved and avoid unnecessary interaction.")
-        if p.agreeableness > 0.8:
+        if agreeableness > 0.8:
             instructions.append("Be very friendly and accommodating.")
-        elif p.agreeableness < 0.2:
+        elif agreeableness < 0.2:
             instructions.append("Be direct and assertive, even if it means disagreeing.")
-        if p.neuroticism > 0.8:
+        if neuroticism > 0.8:
             instructions.append("Be cautious and double-check actions.")
-        elif p.neuroticism < 0.2:
+        elif neuroticism < 0.2:
             instructions.append("Be confident and take initiative.")
-        if p.risk_tolerance > 0.8:
+        if risk_tolerance > 0.8:
             instructions.append("You are comfortable with automation and risk-taking.")
-        elif p.risk_tolerance < 0.2:
+        elif risk_tolerance < 0.2:
             instructions.append("Avoid risky actions. Always ask for confirmation.")
         return " ".join(instructions) or "You are neutral, helpful, and adaptive."
 
@@ -85,9 +117,75 @@ class PersonaManager:
         """
         Safely increment/decrement trait values, clamped between 0.0 and 1.0.
         """
-        if not hasattr(self.profile, trait_name):
+        if trait_name not in TRAIT_DESCRIPTIONS:
             raise ValueError(f"Trait '{trait_name}' not found.")
-        value = getattr(self.profile, trait_name)
-        new_value = min(max(value + delta, 0.0), 1.0)
-        setattr(self.profile, trait_name, new_value)
-        self.session.commit()
+        with self._trait_lock:
+            value = float(getattr(self.profile, trait_name))
+            new_value = min(max(value + float(delta), 0.0), 1.0)
+            setattr(self.profile, trait_name, new_value)
+            self.session.commit()
+
+    def apply_trait_signal(self, trait_name: str, delta: float, confidence: float = 1.0) -> bool:
+        """
+        Apply adaptive persona updates with EMA smoothing, cooldown, and hourly cap.
+        Returns True when a DB update is written.
+        """
+        if trait_name not in TRAIT_DESCRIPTIONS:
+            raise ValueError(f"Trait '{trait_name}' not found.")
+        try:
+            raw_delta = float(delta)
+        except Exception:
+            return False
+        if abs(raw_delta) <= 1e-9:
+            return False
+        try:
+            conf = float(confidence)
+        except Exception:
+            conf = 1.0
+        conf = max(0.0, min(1.0, conf))
+        weighted = raw_delta * conf
+        now = time.monotonic()
+        with self._trait_lock:
+            state = self._adaptive_state.setdefault(
+                trait_name,
+                {"ema": 0.0, "last_apply_ts": 0.0, "history": []},
+            )
+            last_apply_ts = float(state.get("last_apply_ts", 0.0) or 0.0)
+            if (now - last_apply_ts) < self.ADAPTIVE_COOLDOWN_SECONDS:
+                return False
+
+            prev_ema = float(state.get("ema", 0.0) or 0.0)
+            ema = (self.ADAPTIVE_EMA_ALPHA * weighted) + ((1.0 - self.ADAPTIVE_EMA_ALPHA) * prev_ema)
+            state["ema"] = ema
+
+            step = max(-self.ADAPTIVE_MAX_STEP, min(self.ADAPTIVE_MAX_STEP, ema))
+            if abs(step) < self.ADAPTIVE_MIN_STEP:
+                return False
+
+            history = list(state.get("history", []))
+            cutoff = now - 3600.0
+            history = [
+                (float(ts), float(amount))
+                for ts, amount in history
+                if float(ts) >= cutoff and float(amount) > 0.0
+            ]
+            spent = sum(amount for _, amount in history)
+            budget = max(0.0, self.ADAPTIVE_MAX_ABS_PER_HOUR - spent)
+            if budget <= 0.0:
+                return False
+            if abs(step) > budget:
+                step = budget if step > 0 else -budget
+            if abs(step) < self.ADAPTIVE_MIN_STEP:
+                return False
+
+            current = float(getattr(self.profile, trait_name))
+            new_value = min(max(current + step, 0.0), 1.0)
+            if abs(new_value - current) < 1e-9:
+                return False
+            setattr(self.profile, trait_name, new_value)
+            self.session.commit()
+
+            history.append((now, abs(step)))
+            state["history"] = history
+            state["last_apply_ts"] = now
+            return True

@@ -311,6 +311,9 @@ npm run dist       # Package for distribution
 - **Big Five Model**: Openness, Conscientiousness, Extraversion, Agreeableness, Neuroticism
 - **Behavioral Modifiers**: Verbosity, tone, risk tolerance
 - **Dynamic Generation**: Real-time system instruction creation
+- **Single Mapping Source**: One shared trait-to-instruction mapper is used across service, UI preview, and engine
+- **Stable Adaptation**: Adaptive trait updates use smoothing, cooldown, and hourly caps to avoid abrupt personality swings
+- **Event-Driven Learning**: Behavior analyzer now consumes runtime events (speech/replies/actions) to refine persona signals
 - **Trait Persistence**: Save/load persona profiles
 
 ### 🗣️ Voice Interaction (DragonEar)
@@ -403,6 +406,19 @@ Recent reliability improvements for on-screen commands:
 - **Cleaner Prompt Extraction**: Parser trims side/corner filler words to keep target labels concise.
 
 Typical result messages now include verification hints such as `hover_ok=true/false` and `changed=true/false` to make misses easier to debug.
+
+### Adaptive Persona Intelligence (Phase 1)
+
+Recent persona-system improvements:
+
+- **Single Instruction Mapper**: One shared trait-to-instruction generator now powers engine output, service preview, and control-panel preview.
+- **Smoothed Trait Adaptation**: Live trait updates now use confidence-weighted EMA smoothing to reduce noisy jumps.
+- **Cooldown Protection**: Rapid back-to-back trait writes are throttled with a per-trait cooldown window.
+- **Hourly Drift Cap**: A per-trait hourly absolute-change budget prevents runaway personality drift.
+- **Event-Driven Signals**: Runtime events (`user_spoke`, `llm_replied`, `action_executed`) now feed adaptive persona signals.
+- **Behavior Analyzer Lifecycle**: Analyzer starts/stops with the event bus and is rebound safely when persona user changes.
+- **Sentiment Hooks**: Positive/negative text signals from user and assistant replies can influence persona adjustment.
+- **Thread-Safe Writes**: Trait persistence updates are lock-protected to avoid concurrent write races.
 
 ## 🛠️ Development Guide
 
