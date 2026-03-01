@@ -132,8 +132,18 @@ class DesktopController:
         unavailable = self._ensure_pyautogui()
         if unavailable:
             return unavailable
+        raw_text = "" if text is None else str(text)
+        if not raw_text:
+            return "Typed successfully."
+
+        # Symbol-heavy strings (URLs, selectors, tokens) are often corrupted by
+        # keyboard-layout differences. Prefer clipboard paste for reliability.
+        if self._should_use_clipboard_typing(raw_text):
+            paste_result = self._type_text_via_clipboard(raw_text)
+            if paste_result is None:
+                return "Typed successfully (clipboard paste)."
         try:
-            pyautogui.typewrite(text, interval=interval)
+            pyautogui.typewrite(raw_text, interval=interval)
             return "Typed successfully."
         except Exception as e:
             return f"Error typing text: {e}"
@@ -1347,6 +1357,7 @@ class DesktopController:
                 try:
                     import pytesseract  # type: ignore
                     import re  # type: ignore
+
                     data = pytesseract.image_to_data(region, output_type=pytesseract.Output.DICT)
                     n = len(data.get("text", []))
                     for i in range(n):
@@ -1354,7 +1365,9 @@ class DesktopController:
                         conf = float(str(data["conf"][i] or "0").split()[-1] or 0)
                         if conf < 55 or not txt:
                             continue
-                        if re.search(r"\b\d{1,2}:\d{2}\b", txt) or re.search(r"\b(mon|tue|wed|thu|fri|sat|sun)\b", txt, flags=re.IGNORECASE):
+                        if re.search(r"\b\d{1,2}:\d{2}\b", txt) or re.search(
+                            r"\b(mon|tue|wed|thu|fri|sat|sun)\b", txt, flags=re.IGNORECASE
+                        ):
                             x = int(data["left"][i]) + int(data["width"][i]) // 2
                             y = int(data["top"][i]) + int(data["height"][i]) // 2
                             cx_res = rx0 + x
@@ -1379,6 +1392,7 @@ class DesktopController:
                 if click:
                     pyautogui.click()
                 return f"{'Clicked' if click else 'Moved'} to icon '{name}' at ({int(cx_res)},{int(cy_res)})."
+
             # Try AI complex element detection when enabled (after heuristics)
             if self.SECRETARY_VISION_ENABLED:
                 vx, vy, vconf, method = self._ai_locate_complex_element(clean or "icon", corner=corner_key or None)
@@ -1388,11 +1402,21 @@ class DesktopController:
                     if click:
                         pyautogui.click()
                     return f"{'Clicked' if click else 'Moved'} to icon '{name}' at ({vx},{vy}) (AI vision {vconf:.1%})."
+
+            ai_video = self._ai_click_video_target(clean, corner_key, click=click)
+            if ai_video is not None:
+                return ai_video
+
             # YOLO: choose nearest box to corner if available (generic icon guess)
             model = self._get_yolo_model()
             img = self._capture_screen_image()
             if model and img:
-                results = model.predict(img, device=(self.SECRETARY_YOLO_DEVICE or None), conf=self.SECRETARY_YOLO_CONF, verbose=False)
+                results = model.predict(
+                    img,
+                    device=(self.SECRETARY_YOLO_DEVICE or None),
+                    conf=self.SECRETARY_YOLO_CONF,
+                    verbose=False,
+                )
                 boxes = getattr(results[0], "boxes", None)
                 if boxes and getattr(boxes, "xyxy", None) is not None:
                     arr = boxes.xyxy
@@ -1427,9 +1451,137 @@ class DesktopController:
                         if click:
                             pyautogui.click()
                         return f"{'Clicked' if click else 'Moved'} to icon '{name}' at ({best[0]},{best[1]}) using YOLO proposal."
+
+            heuristic = self._fallback_icon_layout_target(clean, corner_key, click=click)
+            if heuristic is not None:
+                return heuristic
             return f"Error: icon '{name}' not found."
         except Exception as e:
             return f"Error locating icon '{name}': {e}"
+
+    def _ai_click_video_target(self, clean_name: str, corner_key: str, click: bool = False) -> Optional[str]:
+        lowered = str(clean_name or "").strip().lower()
+        wants_video = any(k in lowered for k in ("video thumbnail", "first video", "video card"))
+        if not wants_video:
+            return None
+        if not self.SECRETARY_VISION_ENABLED and not os.getenv("OLLAMA_VISION_MODEL", "").strip():
+            return None
+        try:
+            min_conf = max(0.12, float(self.SECRETARY_VISION_MIN_CONF) * 0.7)
+            prompts = [
+                "the first video thumbnail on the current YouTube page",
+                "the top-left clickable YouTube video card",
+                "the first clickable video result that opens a watch page",
+            ]
+            if click:
+                prompts.insert(0, "the first YouTube video thumbnail that should open a watch page")
+            seen_points: List[Tuple[int, int]] = []
+            for prompt in prompts:
+                x, y, conf, method = self._ai_locate_point(prompt, corner=corner_key or "top_left")
+                if x is None or y is None:
+                    continue
+                if float(conf or 0.0) < min_conf:
+                    continue
+                duplicate = False
+                for sx, sy in seen_points:
+                    if (sx - int(x)) ** 2 + (sy - int(y)) ** 2 <= 24 ** 2:
+                        duplicate = True
+                        break
+                if duplicate:
+                    continue
+                seen_points.append((int(x), int(y)))
+                pyautogui.moveTo(int(x), int(y), duration=0.2)
+                if not click:
+                    return f"Moved to icon 'video thumbnail' at ({int(x)},{int(y)}) using AI video locator (confidence {float(conf):.1%})."
+
+                before = pyautogui.screenshot().convert("RGB")
+                ix, iy = self._screen_to_image_coords(int(x), int(y), before.size)
+                before_region = self._crop_region(before, ix, iy, radius=64)
+                pyautogui.click()
+                time.sleep(0.35)
+                watch_ok = self._is_youtube_watch_url(self._read_active_url_via_clipboard())
+                changed = self._did_click_change_region(before_region, int(x), int(y))
+                if watch_ok:
+                    return (
+                        f"Clicked icon 'video thumbnail' at ({int(x)},{int(y)}) using AI video locator "
+                        f"(confidence {float(conf):.1%}, watch_url=true, changed={str(changed).lower()})."
+                    )
+            return None
+        except Exception:
+            return None
+
+    def _fallback_icon_layout_target(self, clean_name: str, corner_key: str, click: bool = False) -> Optional[str]:
+        lowered = str(clean_name or "").strip().lower()
+        wants_video = any(k in lowered for k in ("video thumbnail", "first video", "video card"))
+        wants_result = any(k in lowered for k in ("search result", "first result", "first link"))
+        if not wants_video and not wants_result:
+            return None
+        try:
+            shot = pyautogui.screenshot().convert("RGB")
+            iw, ih = shot.size
+            is_right = str(corner_key or "").endswith("right")
+            is_bottom = str(corner_key or "").startswith("bottom")
+            if wants_video:
+                ratios: List[Tuple[float, float]] = [
+                    (0.28, 0.30),
+                    (0.42, 0.30),
+                    (0.28, 0.42),
+                    (0.42, 0.42),
+                    (0.56, 0.30),
+                ]
+                label = "video thumbnail"
+            else:
+                ratios = [
+                    (0.24, 0.30),
+                    (0.24, 0.40),
+                    (0.38, 0.30),
+                ]
+                label = "search result"
+
+            attempted: List[Tuple[int, int, bool]] = []
+            for rx, ry in ratios:
+                ax = (1.0 - rx) if is_right else rx
+                ay = min(0.92, ry + 0.32) if is_bottom else ry
+                ix = max(1, min(iw - 2, int(round(iw * ax))))
+                iy = max(1, min(ih - 2, int(round(ih * ay))))
+                sx, sy = self._image_to_screen_coords(ix, iy, shot.size)
+                pyautogui.moveTo(sx, sy, duration=0.2)
+                if not click:
+                    return f"Moved to icon '{label}' at ({sx},{sy}) using layout heuristic."
+                before = self._crop_region(shot, ix, iy, radius=64)
+                pyautogui.click()
+                changed = self._did_click_change_region(before, sx, sy)
+                watch_ok = False
+                if wants_video:
+                    time.sleep(0.35)
+                    watch_ok = self._is_youtube_watch_url(self._read_active_url_via_clipboard())
+                attempted.append((sx, sy, changed and (watch_ok or not wants_video)))
+                if wants_video:
+                    if watch_ok:
+                        return (
+                            f"Clicked icon '{label}' at ({sx},{sy}) using layout heuristic "
+                            f"(changed={str(changed).lower()}, watch_url=true)."
+                        )
+                elif changed:
+                    return (
+                        f"Clicked icon '{label}' at ({sx},{sy}) using layout heuristic "
+                        f"(changed=true)."
+                    )
+                time.sleep(0.10)
+
+            if attempted:
+                sx, sy, success = attempted[0]
+                if wants_video and not success:
+                    return (
+                        f"Error: icon '{label}' click attempts did not open a video watch page."
+                    )
+                return (
+                    f"Clicked icon '{label}' at ({sx},{sy}) using layout heuristic "
+                    f"(changed=false)."
+                )
+            return None
+        except Exception:
+            return None
     def move_to_shape_hint(self, shape: str, corner: Optional[str] = None, click: bool = False) -> str:
         unavailable = self._ensure_pyautogui()
         if unavailable:
@@ -1575,6 +1727,157 @@ class DesktopController:
     def _os_mod_key(self) -> str:
         system_name = platform.system()
         return "command" if system_name == "Darwin" else "ctrl"
+
+    @staticmethod
+    def _should_use_clipboard_typing(text: str) -> bool:
+        value = str(text or "")
+        if re.search(r"https?://|www\.", value, flags=re.IGNORECASE):
+            return True
+        if len(value) >= 24 and re.search(r"[@:/=_%#?&,+]", value):
+            return True
+        if re.search(r"[`~^|<>\\]", value):
+            return True
+        return False
+
+    def _get_clipboard_text(self) -> Optional[str]:
+        system_name = platform.system()
+        try:
+            if system_name == "Darwin":
+                result = subprocess.run(
+                    ["pbpaste"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                return result.stdout
+            if system_name == "Windows":
+                result = subprocess.run(
+                    ["powershell", "-NoProfile", "-Command", "Get-Clipboard -Raw"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                return result.stdout
+            if shutil.which("wl-paste"):
+                result = subprocess.run(
+                    ["wl-paste", "--no-newline"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                return result.stdout
+            if shutil.which("xclip"):
+                result = subprocess.run(
+                    ["xclip", "-selection", "clipboard", "-o"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                return result.stdout
+            if shutil.which("xsel"):
+                result = subprocess.run(
+                    ["xsel", "--clipboard", "--output"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                return result.stdout
+        except Exception:
+            return None
+        return None
+
+    def _set_clipboard_text(self, text: str) -> bool:
+        system_name = platform.system()
+        try:
+            if system_name == "Darwin":
+                subprocess.run(
+                    ["pbcopy"],
+                    input=str(text or ""),
+                    check=True,
+                    text=True,
+                )
+                return True
+            if system_name == "Windows":
+                # Use PowerShell to avoid quoting issues with special characters.
+                cmd = "$input | Set-Clipboard"
+                subprocess.run(
+                    ["powershell", "-NoProfile", "-Command", cmd],
+                    input=str(text or ""),
+                    check=True,
+                    text=True,
+                )
+                return True
+            if shutil.which("wl-copy"):
+                subprocess.run(
+                    ["wl-copy"],
+                    input=str(text or ""),
+                    check=True,
+                    text=True,
+                )
+                return True
+            if shutil.which("xclip"):
+                subprocess.run(
+                    ["xclip", "-selection", "clipboard"],
+                    input=str(text or ""),
+                    check=True,
+                    text=True,
+                )
+                return True
+            if shutil.which("xsel"):
+                subprocess.run(
+                    ["xsel", "--clipboard", "--input"],
+                    input=str(text or ""),
+                    check=True,
+                    text=True,
+                )
+                return True
+        except Exception:
+            return False
+        return False
+
+    def _type_text_via_clipboard(self, text: str) -> Optional[str]:
+        previous_clipboard = self._get_clipboard_text()
+        if not self._set_clipboard_text(text):
+            return "Clipboard unavailable"
+        try:
+            pyautogui.hotkey(self._os_mod_key(), "v")
+            time.sleep(0.03)
+            return None
+        except Exception as exc:
+            return str(exc)
+        finally:
+            if previous_clipboard is not None:
+                self._set_clipboard_text(previous_clipboard)
+
+    def _read_active_url_via_clipboard(self) -> str:
+        unavailable = self._ensure_pyautogui()
+        if unavailable:
+            return ""
+        previous_clipboard = self._get_clipboard_text()
+        try:
+            mod = self._os_mod_key()
+            pyautogui.hotkey(mod, "l")
+            time.sleep(0.06)
+            pyautogui.hotkey(mod, "c")
+            time.sleep(0.08)
+            copied = str(self._get_clipboard_text() or "").strip()
+            try:
+                pyautogui.press("esc")
+            except Exception:
+                pass
+            return copied
+        except Exception:
+            return ""
+        finally:
+            if previous_clipboard is not None:
+                self._set_clipboard_text(previous_clipboard)
+
+    @staticmethod
+    def _is_youtube_watch_url(url: str) -> bool:
+        value = str(url or "").strip().lower()
+        if not value:
+            return False
+        return "youtube.com/watch" in value or "youtu.be/" in value
 
     def copy(self) -> str:
         unavailable = self._ensure_pyautogui()
@@ -1764,6 +2067,55 @@ class DesktopController:
             return f"Created directory: {full_path}"
         except Exception as e:
             return f"Error creating directory '{name}': {e}"
+
+    def stop_music(self, application: Optional[str] = None) -> str:
+        clean_app = str(application or "").strip()
+        system_name = platform.system()
+        try:
+            if system_name == "Darwin":
+                # Prefer direct app pause when available (reliable for Spotify/Music).
+                candidates = []
+                if clean_app:
+                    candidates.append(clean_app)
+                lowered = clean_app.lower()
+                if not clean_app or "spotify" in lowered:
+                    candidates.append("Spotify")
+                if not clean_app or lowered in ("music", "apple music"):
+                    candidates.append("Music")
+                tried = set()
+                for app_name in candidates:
+                    name = str(app_name or "").strip()
+                    if not name:
+                        continue
+                    key = name.lower()
+                    if key in tried:
+                        continue
+                    tried.add(key)
+                    script = (
+                        f'if application "{name}" is running then '
+                        f'tell application "{name}" to pause'
+                    )
+                    try:
+                        subprocess.run(["osascript", "-e", script], check=True, capture_output=True, text=True)
+                        return f"Stopped music in {name}."
+                    except Exception:
+                        continue
+
+                # Fallback media key trigger.
+                try:
+                    pyautogui.press("playpause")
+                    return "Sent media play/pause key."
+                except Exception:
+                    return "Error stopping music: no controllable media app was found."
+
+            # Non-macOS fallback via media key.
+            unavailable = self._ensure_pyautogui()
+            if unavailable:
+                return unavailable
+            pyautogui.press("playpause")
+            return "Sent media play/pause key."
+        except Exception as e:
+            return f"Error stopping music: {e}"
 
     def set_volume(self, level: Optional[int] = None, delta: Optional[int] = None) -> str:
         try:

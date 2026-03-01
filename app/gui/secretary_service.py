@@ -3380,7 +3380,34 @@ class SecretaryService:
         chunk_count = 0
         interrupted = False
 
-        # Early quick automation check
+        # Early quick automation check (supports multi-step compound commands).
+        quick_sequence = self._quick_automation_sequence(prompt_for_llm)
+        if quick_sequence:
+            tool_payload = self._execute_automation_sequence(
+                action_name="Quick Command Sequence",
+                commands=quick_sequence,
+                source="quick_sequence",
+            )
+            response_text = ""
+            if tool_payload.get("success"):
+                response_text = str(tool_payload.get("result", "")) or f"Executed: {tool_payload.get('action_name', 'Command')}."
+            else:
+                response_text = str(tool_payload.get("error", "Failed."))
+
+            elapsed_ms = int((datetime.now() - started).total_seconds() * 1000)
+            result = {
+                "request_id": request_id,
+                "response": response_text,
+                "elapsed_ms": elapsed_ms,
+                "chars": len(response_text),
+                "source": "quick_automation",
+                "use_persona": use_persona,
+                "interrupted": False,
+                "prompt_used": prompt_for_llm,
+            }
+            self._emit("assistant_complete", result)
+            return result
+
         quick_cmd = self._quick_automation_command(prompt_for_llm)
         if quick_cmd:
             tool_payload = self.run_automation(action_name="Quick Command", command=quick_cmd)
@@ -4010,6 +4037,46 @@ class SecretaryService:
             pass
         return payload
 
+    def _execute_automation_sequence(
+        self,
+        action_name: str,
+        commands: List[Dict[str, Any]],
+        source: str = "sequence",
+    ) -> Dict[str, Any]:
+        if not commands:
+            return {"success": False, "action_name": action_name, "error": "No commands to execute."}
+        steps: List[Dict[str, Any]] = []
+        for idx, cmd in enumerate(commands, start=1):
+            step_name = f"{action_name} step {idx}"
+            step_result = self.run_automation(action_name=step_name, command=cmd)
+            steps.append(
+                {
+                    "index": idx,
+                    "command": cmd,
+                    "success": bool(step_result.get("success")),
+                    "result": str(step_result.get("result", "") or ""),
+                }
+            )
+            if not step_result.get("success"):
+                break
+        success = bool(steps) and all(bool(step.get("success")) for step in steps) and len(steps) == len(commands)
+        summary_parts = []
+        for step in steps:
+            result_text = str(step.get("result", "") or "").strip()
+            summary_parts.append(f"step {step.get('index')}: {result_text or ('ok' if step.get('success') else 'failed')}")
+        summary = "; ".join(summary_parts).strip()
+        payload: Dict[str, Any] = {
+            "action_name": action_name,
+            "success": success,
+            "result": summary,
+            "steps": steps,
+            "source": source,
+            "command": commands[-1] if commands else None,
+        }
+        if not success:
+            payload["error"] = summary or "Unable to execute automation sequence."
+        return payload
+
     def _ai_workaround_for_command(self, command: Dict[str, Any]) -> Dict[str, Any]:
         tool = str(command.get("tool", "")).strip()
         action = str(command.get("action", "")).strip()
@@ -4017,14 +4084,28 @@ class SecretaryService:
         if params is None:
             params = command.get("arguments", {}) or {}
         prompt = (
-            "Convert the following request into a valid automation JSON using only supported desktop actions "
-            "(type_text, click_at, press_hotkey, take_screenshot, open_file, close_application, set_volume, create_directory). "
+            "Convert the following request into a valid automation JSON using only supported actions "
+            "(open_app, browser.open_page, browser.search, browser.click_selector, browser.extract_content, "
+            "desktop.type_text, desktop.click_at, desktop.press_hotkey, desktop.move_mouse, desktop.drag_mouse, "
+            "desktop.right_click, desktop.double_click, desktop.scroll, desktop.move_to_color_target, "
+            "desktop.move_to_corner_color, desktop.move_to_text_target, desktop.move_to_icon_target, "
+            "desktop.move_to_shape_hint, desktop.take_screenshot, desktop.open_file, desktop.close_application, "
+            "desktop.set_volume, desktop.stop_music, desktop.create_directory, desktop.copy, desktop.paste, "
+            "desktop.cut, desktop.select_all). "
             f"Tool: {tool or 'desktop'} Action: {action} Params: {json.dumps(params)}"
         )
         generated = self.generate_automation_command(prompt=prompt)
         return generated
 
     def run_automation_from_prompt(self, prompt: str) -> Dict[str, Any]:
+        quick_sequence = self._quick_automation_sequence(prompt)
+        if quick_sequence is not None:
+            return self._execute_automation_sequence(
+                action_name="Quick automation sequence",
+                commands=quick_sequence,
+                source="quick_sequence",
+            )
+
         # Prioritize quick commands for screenshot requests to ensure Desktop path works reliably
         quick_command = self._quick_automation_command(prompt)
         if quick_command is not None:
@@ -4049,12 +4130,37 @@ class SecretaryService:
             except Exception:
                 pass
             return result
+
+        workaround = self._generate_automation_workaround_sequence(prompt=prompt)
+        if workaround.get("success") and isinstance(workaround.get("commands"), list):
+            commands = workaround.get("commands") or []
+            sequence_result = self._execute_automation_sequence(
+                action_name="Automation workaround sequence",
+                commands=commands,
+                source=str(workaround.get("source", "workaround")),
+            )
+            sequence_result["commands"] = commands
+            sequence_result["source"] = workaround.get("source", "workaround")
+            if workaround.get("notes"):
+                sequence_result["notes"] = workaround.get("notes")
+            return sequence_result
+
+        generated_clarifications = generated.get("clarifications") or []
+        workaround_clarifications = workaround.get("clarifications") or []
+        merged_clarifications: List[str] = []
+        for item in list(generated_clarifications) + list(workaround_clarifications):
+            text = str(item or "").strip()
+            if text and text not in merged_clarifications:
+                merged_clarifications.append(text)
+
         return {
             "success": False,
             "command": generated.get("command"),
-            "source": generated.get("source"),
-            "clarifications": generated.get("clarifications", []),
-            "error": generated.get("error", "Unable to generate a valid automation command."),
+            "source": workaround.get("source") or generated.get("source"),
+            "clarifications": merged_clarifications,
+            "error": workaround.get("error")
+            or generated.get("error")
+            or "Unable to generate a valid automation command.",
         }
 
     def set_automation_policy(self, approval_mode: Optional[str] = None, risk_threshold: Optional[float] = None) -> Dict[str, Any]:
@@ -4130,6 +4236,64 @@ class SecretaryService:
             "error": base_error or "Unable to generate a valid automation command.",
         }
 
+    def _generate_automation_workaround_sequence(self, prompt: str) -> Dict[str, Any]:
+        clean_prompt = (prompt or "").strip()
+        if not clean_prompt:
+            return {"success": False, "commands": [], "source": "workaround", "error": "Prompt is required."}
+
+        base_error = ""
+        source = "ollama_workaround"
+        notes = ""
+
+        try:
+            response_text = self._generate_workaround_sequence_from_ollama(clean_prompt)
+            commands, notes = self._parse_automation_sequence_json(response_text)
+            valid_commands, errors = self._filter_valid_automation_commands(commands)
+            if valid_commands:
+                return {
+                    "success": True,
+                    "commands": valid_commands,
+                    "source": source,
+                    "notes": notes,
+                    "clarifications": [],
+                }
+            if errors:
+                base_error = "; ".join(errors)
+        except Exception as exc:
+            base_error = str(exc)
+
+        try:
+            gemini = GeminiClient()
+            if gemini.api_key:
+                source = "gemini_workaround"
+                response_text = self._generate_workaround_sequence_from_gemini(gemini, clean_prompt)
+                commands, notes = self._parse_automation_sequence_json(response_text)
+                valid_commands, errors = self._filter_valid_automation_commands(commands)
+                if valid_commands:
+                    return {
+                        "success": True,
+                        "commands": valid_commands,
+                        "source": source,
+                        "notes": notes,
+                        "clarifications": [],
+                    }
+                if errors and not base_error:
+                    base_error = "; ".join(errors)
+        except Exception as exc:
+            if not base_error:
+                base_error = str(exc)
+
+        return {
+            "success": False,
+            "commands": [],
+            "source": source,
+            "clarifications": [
+                "Try a simpler command or split into steps using 'and then'.",
+                "Examples: 'open spotify', 'stop music', 'set volume to 30'.",
+            ],
+            "error": base_error or "Unable to generate a workaround sequence.",
+        }
+
     def _maybe_learn_template(self, prompt: str, command: Dict[str, Any]) -> None:
         tool = str(command.get("tool", "")).strip()
         action = str(command.get("action", "")).strip()
@@ -4163,6 +4327,100 @@ class SecretaryService:
             if len("".join(chunks)) > 1200:
                 break
         return "".join(chunks).strip()
+
+    def _generate_workaround_sequence_from_ollama(self, prompt: str) -> str:
+        system_context = self._automation_workaround_system_context()
+        chunks: List[str] = []
+        for chunk in self.ollama.generate_response(prompt, system_context=system_context):
+            chunks.append(chunk)
+            if len("".join(chunks)) > 2600:
+                break
+        return "".join(chunks).strip()
+
+    def _generate_workaround_sequence_from_gemini(self, client: GeminiClient, prompt: str) -> str:
+        system_context = self._automation_workaround_system_context()
+        return client.generate_text(prompt=prompt, system_context=system_context)
+
+    @staticmethod
+    def _parse_automation_sequence_json(text: str) -> Tuple[List[Dict[str, Any]], str]:
+        raw = str(text or "").strip()
+        if not raw:
+            return [], ""
+
+        candidates: List[str] = [raw]
+        for match in re.finditer(r"```(?:json)?\s*([\s\S]*?)```", raw, flags=re.IGNORECASE):
+            snippet = str(match.group(1) or "").strip()
+            if snippet:
+                candidates.insert(0, snippet)
+        obj_match = re.search(r"\{[\s\S]*\}", raw)
+        if obj_match:
+            candidates.append(obj_match.group(0))
+        arr_match = re.search(r"\[[\s\S]*\]", raw)
+        if arr_match:
+            candidates.append(arr_match.group(0))
+
+        parsed: Any = None
+        for snippet in candidates:
+            try:
+                parsed = json.loads(snippet)
+                break
+            except Exception:
+                continue
+        if parsed is None:
+            return [], ""
+
+        notes = ""
+        if isinstance(parsed, list):
+            commands = [item for item in parsed if isinstance(item, dict)]
+            return commands, notes
+        if not isinstance(parsed, dict):
+            return [], notes
+
+        notes = str(parsed.get("notes") or parsed.get("note") or parsed.get("reason") or "").strip()
+        commands_raw = parsed.get("commands")
+        if not isinstance(commands_raw, list):
+            for key in ("sequence", "steps", "actions"):
+                value = parsed.get(key)
+                if isinstance(value, list):
+                    commands_raw = value
+                    break
+        if isinstance(commands_raw, list):
+            commands = [item for item in commands_raw if isinstance(item, dict)]
+            return commands, notes
+
+        if "tool" in parsed and ("action" in parsed or "params" in parsed or "arguments" in parsed):
+            return [parsed], notes
+        return [], notes
+
+    def _filter_valid_automation_commands(
+        self, commands: List[Dict[str, Any]]
+    ) -> Tuple[List[Dict[str, Any]], List[str]]:
+        valid_commands: List[Dict[str, Any]] = []
+        errors: List[str] = []
+        for idx, command in enumerate(list(commands or [])[:8], start=1):
+            if not isinstance(command, dict):
+                errors.append(f"Step {idx}: command must be a JSON object.")
+                continue
+            ok, clarifications = self._validate_automation_command(command)
+            if ok:
+                valid_commands.append(command)
+                continue
+
+            recovered = self._ai_workaround_for_command(command)
+            recovered_command = recovered.get("command") if isinstance(recovered, dict) else None
+            if isinstance(recovered, dict) and recovered.get("success") and isinstance(recovered_command, dict):
+                ok2, _ = self._validate_automation_command(recovered_command)
+                if ok2:
+                    valid_commands.append(recovered_command)
+                    continue
+
+            detail = "; ".join(str(c) for c in (clarifications or []) if str(c).strip())
+            action_name = str(command.get("action") or command.get("tool") or "unknown").strip()
+            if detail:
+                errors.append(f"Step {idx} ({action_name}): {detail}")
+            else:
+                errors.append(f"Step {idx} ({action_name}): unsupported command.")
+        return valid_commands, errors
 
     def _adapt_persona_from_prompt(self, prompt: str, response: str, source: str) -> None:
         manager = self._get_persona_manager(username=self._persona_username)
@@ -4533,6 +4791,200 @@ class SecretaryService:
         }
         return (name or "").strip().lower() in known
 
+    def _quick_automation_sequence(self, prompt: str) -> Optional[List[Dict[str, Any]]]:
+        raw = (prompt or "").strip()
+        if not raw:
+            return None
+        def _clean_phrase_tail(value: str) -> str:
+            cleaned = str(value or "").strip()
+            for tail in (" now", " please", " pls", " plz", " thanks", " thank you"):
+                if cleaned.lower().endswith(tail):
+                    cleaned = cleaned[: -len(tail)].rstrip()
+            return cleaned
+
+        def _site_to_url(value: str) -> str:
+            site = str(value or "").strip().strip('"').strip("'").strip().lower()
+            if not site:
+                return ""
+            aliases = {
+                "youtube": "https://www.youtube.com/",
+                "yt": "https://www.youtube.com/",
+                "google": "https://www.google.com/",
+                "gmail": "https://mail.google.com/",
+            }
+            if site in aliases:
+                return aliases[site]
+            if site.startswith("http://") or site.startswith("https://"):
+                return site
+            if "." in site and " " not in site:
+                return f"https://{site}"
+            compact = re.sub(r"\s+", "", site)
+            if compact:
+                return f"https://www.{compact}.com/"
+            return ""
+
+        def _infer_browser_sequence(text: str) -> Optional[List[Dict[str, Any]]]:
+            lowered = str(text or "").lower()
+            browser_name = ""
+            browser_aliases = (
+                ("google chrome", "Google Chrome"),
+                ("chrome", "Google Chrome"),
+                ("safari", "Safari"),
+                ("firefox", "Firefox"),
+            )
+            for alias, normalized in browser_aliases:
+                if re.search(rf"\b{re.escape(alias)}\b", lowered):
+                    browser_name = normalized
+                    break
+            if not browser_name:
+                return None
+
+            wants_new_window = bool(re.search(r"\b(?:new|another)\s+window\b", lowered))
+            wants_first_video = bool(re.search(r"\b(?:first|1st)\s+video\b", lowered))
+            wants_first_result = bool(re.search(r"\b(?:first|1st)\s+(?:result|link)\b", lowered))
+
+            site_url = ""
+            m_site = re.search(
+                r"\bopen\s+(?:in\s+)?(?:a\s+)?new\s+window\s+"
+                r"(?!and\b|then\b|search\b|look\b|find\b)(.+?)"
+                r"(?:\s+(?:and|then|,)\s+|$)",
+                text,
+                flags=re.IGNORECASE,
+            )
+            if m_site:
+                site_value = _clean_phrase_tail(str(m_site.group(1) or "").strip().strip('"').strip("'"))
+                site_url = _site_to_url(site_value)
+
+            query = ""
+            m_query = re.search(
+                r"\b(?:search(?:\s+for)?|look\s+up|find)\s+(.+?)(?:\s+(?:and|then|,)\s+.*)?$",
+                text,
+                flags=re.IGNORECASE,
+            )
+            if m_query:
+                query = _clean_phrase_tail(str(m_query.group(1) or "").strip().strip('"').strip("'"))
+                query = re.sub(
+                    r"\b(?:on|in)\s+(?:safari|google\s+chrome|chrome|firefox)\b",
+                    "",
+                    query,
+                    flags=re.IGNORECASE,
+                ).strip()
+
+            sequence: List[Dict[str, Any]] = [
+                {"tool": "open_app", "arguments": {"application": browser_name}},
+            ]
+            if wants_new_window:
+                sequence.append({"tool": "desktop", "action": "press_hotkey", "params": {"keys": ["command", "n"]}})
+            if site_url:
+                sequence.extend(
+                    [
+                        {"tool": "desktop", "action": "press_hotkey", "params": {"keys": ["command", "l"]}},
+                        {"tool": "desktop", "action": "type_text", "params": {"text": site_url}},
+                        {"tool": "desktop", "action": "press_hotkey", "params": {"keys": ["enter"]}},
+                    ]
+                )
+            if query:
+                sequence.extend(
+                    [
+                        {"tool": "desktop", "action": "press_hotkey", "params": {"keys": ["command", "l"]}},
+                        {"tool": "desktop", "action": "type_text", "params": {"text": query}},
+                        {"tool": "desktop", "action": "press_hotkey", "params": {"keys": ["enter"]}},
+                    ]
+                )
+            if wants_first_video:
+                sequence.append(
+                    {
+                        "tool": "desktop",
+                        "action": "move_to_icon_target",
+                        "params": {"name": "video thumbnail", "corner": "top_left", "click": True},
+                    }
+                )
+            elif wants_first_result:
+                sequence.append(
+                    {
+                        "tool": "desktop",
+                        "action": "move_to_icon_target",
+                        "params": {"name": "search result", "corner": "top_left", "click": True},
+                    }
+                )
+
+            return sequence if len(sequence) > 1 else None
+
+        effective_raw = raw
+        for _ in range(3):
+            m = re.match(
+                r"^\s*(?:please|pls|plz|hey|hi|hello|yo|assistant|secretary|"
+                r"can\s+(?:you|u)(?:\s+please)?|could\s+(?:you|u)(?:\s+please)?|would\s+(?:you|u)(?:\s+please)?)\s+",
+                effective_raw,
+                flags=re.IGNORECASE,
+            )
+            if not m:
+                break
+            effective_raw = effective_raw[m.end():].lstrip()
+
+        inferred_browser_sequence = _infer_browser_sequence(effective_raw)
+        if inferred_browser_sequence:
+            return inferred_browser_sequence
+
+        m_open_and_stop = re.search(
+            r"^\s*open\s+(.+?)\s+(?:and|then|,)\s+(?:stop|pause)\s+(?:the\s+)?music\b",
+            effective_raw,
+            flags=re.IGNORECASE,
+        )
+        if m_open_and_stop:
+            app_name = str(m_open_and_stop.group(1) or "").strip().strip('"').strip("'").strip()
+            if not app_name:
+                return None
+            app_name = _clean_phrase_tail(app_name)
+            normalized = self._normalize_app_name(app_name)
+            if not normalized:
+                return None
+            return [
+                {"tool": "open_app", "arguments": {"application": normalized}},
+                {"tool": "desktop", "action": "stop_music", "params": {"application": normalized}},
+            ]
+
+        m_open_window_search = re.search(
+            r"^\s*open\s+(.+?)\s+(?:and|then|,)\s+(?:open\s+)?(?:a\s+)?new\s+window\s+"
+            r"(?:and|then|,)\s*(?:search\s+for|search|look\s+up)\s+(.+?)\s*$",
+            effective_raw,
+            flags=re.IGNORECASE,
+        )
+        if m_open_window_search:
+            app_name = str(m_open_window_search.group(1) or "").strip().strip('"').strip("'").strip()
+            query = str(m_open_window_search.group(2) or "").strip().strip('"').strip("'").strip()
+            app_name = _clean_phrase_tail(app_name)
+            query = _clean_phrase_tail(query)
+            normalized = self._normalize_app_name(app_name)
+            if normalized.lower() in {"safari", "google chrome", "firefox"} and query:
+                return [
+                    {"tool": "open_app", "arguments": {"application": normalized}},
+                    {"tool": "desktop", "action": "press_hotkey", "params": {"keys": ["command", "n"]}},
+                    {"tool": "desktop", "action": "press_hotkey", "params": {"keys": ["command", "l"]}},
+                    {"tool": "desktop", "action": "type_text", "params": {"text": query}},
+                    {"tool": "desktop", "action": "press_hotkey", "params": {"keys": ["enter"]}},
+                ]
+
+        m_open_search = re.search(
+            r"^\s*open\s+(.+?)\s+(?:and|then|,)\s*(?:search\s+for|search|look\s+up)\s+(.+?)\s*$",
+            effective_raw,
+            flags=re.IGNORECASE,
+        )
+        if m_open_search:
+            app_name = str(m_open_search.group(1) or "").strip().strip('"').strip("'").strip()
+            query = str(m_open_search.group(2) or "").strip().strip('"').strip("'").strip()
+            app_name = _clean_phrase_tail(app_name)
+            query = _clean_phrase_tail(query)
+            normalized = self._normalize_app_name(app_name)
+            if normalized.lower() in {"safari", "google chrome", "firefox"} and query:
+                return [
+                    {"tool": "open_app", "arguments": {"application": normalized}},
+                    {"tool": "desktop", "action": "press_hotkey", "params": {"keys": ["command", "l"]}},
+                    {"tool": "desktop", "action": "type_text", "params": {"text": query}},
+                    {"tool": "desktop", "action": "press_hotkey", "params": {"keys": ["enter"]}},
+                ]
+        return None
+
     def _quick_automation_command(self, prompt: str) -> Optional[Dict[str, Any]]:
         raw = (prompt or "").strip()
         if not raw:
@@ -4632,6 +5084,17 @@ class SecretaryService:
                             "action": "close_application",
                             "params": {"application": normalized},
                         }
+        m_stop_music = re.search(
+            r"(?:^|\b)(?:stop|pause)\s+(?:the\s+)?music(?:\s+(?:in|on)\s+(.+))?$",
+            effective_raw,
+            flags=re.IGNORECASE,
+        )
+        if m_stop_music:
+            app = str(m_stop_music.group(1) or "").strip().strip('"').strip("'").strip()
+            if app:
+                app = self._normalize_app_name(app)
+                return {"tool": "desktop", "action": "stop_music", "params": {"application": app}}
+            return {"tool": "desktop", "action": "stop_music", "params": {}}
         # volume
         m = re.search(r"(set|change)\s+volume\s+(to\s+)?(\d{1,3})\s*%?", effective_lower)
         if m:
@@ -4920,11 +5383,32 @@ class SecretaryService:
         return None
 
     @staticmethod
+    def _automation_workaround_system_context() -> str:
+        return (
+            "Return only JSON. Build the smallest safe automation plan using only supported actions. "
+            "When a request is not directly supported, decompose it into a sequence of valid actions. "
+            "Output schema: {\"commands\":[...],\"notes\":\"optional short rationale\"}. "
+            "Each command must be one valid automation object using one of these tools/actions: "
+            "open_app(application), browser.open_page(url), browser.search(query), browser.click_selector(selector), "
+            "browser.extract_content(selector), desktop.type_text(text, interval), desktop.click_at(x,y), "
+            "desktop.press_hotkey(keys), desktop.move_mouse(x,y), desktop.drag_mouse(from_x,from_y,to_x,to_y), "
+            "desktop.right_click(x,y), desktop.double_click(x,y), desktop.scroll(amount), "
+            "desktop.move_to_color_target(color,click,tolerance,min_area), desktop.move_to_corner_color(color,corner,click), "
+            "desktop.move_to_text_target(text,click,corner,color), desktop.move_to_icon_target(name,corner,click), "
+            "desktop.move_to_shape_hint(shape,corner,click), desktop.take_screenshot(open,path), "
+            "desktop.open_file(path), desktop.close_application(application), desktop.set_volume(level|delta), "
+            "desktop.stop_music(application optional), desktop.create_directory(name,path), desktop.copy(), desktop.paste(), "
+            "desktop.cut(), desktop.select_all(). "
+            "Do not invent unknown tools/actions. Do not include markdown or prose outside JSON."
+        )
+
+    @staticmethod
     def _automation_llm_system_context() -> str:
         return (
             "Return only a JSON object for a single automation command. "
             "If the user asks to open, close, exit, or quit an app, return the appropriate open_app or desktop.close_application command. "
             "If the user mentions volume up/down or set volume, return desktop.set_volume. "
+            "If the user asks to stop or pause music, return desktop.stop_music with optional application name. "
             "If the user asks to create a folder or directory, return desktop.create_directory. "
             "If the user asks to move or drag the mouse, or scroll, or perform copy/paste, return the matching desktop action. "
             "If the user refers to an icon or element category (e.g., 'apple icon', 'settings icon', 'close icon', 'picture in picture video', 'pip video', 'mini player', 'date', 'calendar', 'time', 'clock'), prefer desktop.move_to_icon_target with params {\"name\":\"...\",\"corner\":\"top_left|top_right|bottom_left|bottom_right\",\"click\":true/false}. "
@@ -4957,6 +5441,8 @@ class SecretaryService:
             '{"tool":"desktop","action":"open_file","params":{"path":"/path/to/file"}}\n'
             '{"tool":"desktop","action":"close_application","params":{"application":"App Name"}}\n'
             '{"tool":"desktop","action":"set_volume","params":{"level":75}}\n'
+            '{"tool":"desktop","action":"stop_music","params":{"application":"Spotify"}}\n'
+            '{"tool":"desktop","action":"stop_music","params":{}}\n'
             '{"tool":"desktop","action":"create_directory","params":{"name":"FolderName","path":"~/Desktop"}}\n'
             '{"tool":"desktop","action":"copy","params":{}}\n'
             '{"tool":"desktop","action":"paste","params":{}}\n'
@@ -5025,7 +5511,7 @@ class SecretaryService:
         if tool == "desktop":
             if not action:
                 return False, [
-                    "Which desktop action: type_text, click_at, press_hotkey, move_mouse, drag_mouse, right_click, double_click, scroll, take_screenshot, open_file, close_application, set_volume, create_directory, copy, paste, cut, select_all?"
+                    "Which desktop action: type_text, click_at, press_hotkey, move_mouse, drag_mouse, right_click, double_click, scroll, take_screenshot, open_file, close_application, set_volume, stop_music, create_directory, copy, paste, cut, select_all?"
                 ]
             if action == "move_to_icon_target":
                 icon_name = str(params.get("name", "")).strip()
@@ -5124,6 +5610,8 @@ class SecretaryService:
                     except Exception:
                         return False, ["Delta must be an integer (+/-)."]
                 return True, []
+            if action == "stop_music":
+                return True, []
             if action == "create_directory":
                 name = str(params.get("name", "")).strip()
                 if not name:
@@ -5134,7 +5622,7 @@ class SecretaryService:
             return False, [
                 "Unsupported desktop action '"
                 + action
-                + "'. Choose type_text, click_at, press_hotkey, move_mouse, drag_mouse, right_click, double_click, scroll, take_screenshot, open_file, close_application, set_volume, create_directory, copy, paste, cut, select_all."
+                + "'. Choose type_text, click_at, press_hotkey, move_mouse, drag_mouse, right_click, double_click, scroll, take_screenshot, open_file, close_application, set_volume, stop_music, create_directory, copy, paste, cut, select_all."
             ]
 
         return False, [f"Unsupported tool '{tool}'. Choose open_app, browser, or desktop."]
@@ -5187,7 +5675,7 @@ class SecretaryService:
     def _automation_clarifications(command: Optional[Dict[str, Any]]) -> List[str]:
         if command is None:
             return [
-                "What kind of action do you want: open app, close app, open URL, search, click, extract, type, click at, hotkey, screenshot, or open file?",
+                "What kind of action do you want: open app, close app, stop music, open URL, search, click, extract, type, click at, hotkey, screenshot, or open file?",
                 "Provide the exact target (app name, URL, selector, text, coordinates, key combo, or file path).",
             ]
         ok, clarifications = SecretaryService._validate_automation_command(command)

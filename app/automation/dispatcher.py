@@ -65,7 +65,10 @@ class ActionDispatcher:
         meta = evaluate(str(tool or ""), str(action or ""), params)
         threshold = get_threshold()
         description = self._describe_action(tool, action, params)
-        if meta.get("risk", 0.0) >= threshold and meta.get("sensitive_hits"):
+        # Policy gate only when risk is above configured threshold.
+        # Equality should pass so baseline actions at threshold (e.g. type_text=0.6)
+        # are still user-approvable instead of hard-denied.
+        if meta.get("risk", 0.0) > threshold and meta.get("sensitive_hits"):
             self._log(tool, action, params, "DeniedByPolicy")
             return "Denied by policy."
         if not self.governor.ask_permission(description):
@@ -174,6 +177,8 @@ class ActionDispatcher:
             return self.desktop.set_volume(params.get("level"), params.get("delta"))
         elif action == "create_directory":
             return self.desktop.create_directory(params.get("name"), params.get("path"))
+        elif action == "stop_music":
+            return self.desktop.stop_music(params.get("application"))
         elif action == "move_to_color_target":
             return self.desktop.move_to_color_target(params.get("color"), params.get("click", False), params.get("tolerance", 40), params.get("min_area", 300))
         elif action == "move_to_corner_color":
@@ -232,6 +237,11 @@ class ActionDispatcher:
                 return f"Open file: {params.get('path', '')}"
             if action == "create_directory":
                 return f"Create directory '{params.get('name', '')}' at {params.get('path', '')}"
+            if action == "stop_music":
+                app = str(params.get("application", "") or "").strip()
+                if app:
+                    return f"Stop music in {app}"
+                return "Stop active music playback"
             if action == "move_to_color_target":
                 return f"Move to color '{params.get('color', '')}' and {'click' if params.get('click') else 'hover'}"
             if action == "move_to_corner_color":

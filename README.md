@@ -123,6 +123,7 @@ SECRETARY_TTS_COQUI_LANGUAGE=         # Optional language override
 ```bash
 # Desktop Automation
 SECRETARY_VISION_ENABLED=false          # Enable AI vision (default: false for reliability)
+OLLAMA_VISION_MODEL=llava               # Vision model used for AI screen targeting
 SECRETARY_VISION_MAX_DIM=1024           # Max image dimension for vision
 SECRETARY_VISION_JPEG_QUALITY=65        # JPEG compression quality
 SECRETARY_VISION_MIN_CONF=0.25          # Minimum confidence threshold
@@ -193,7 +194,12 @@ PORCUPINE_KEY=your_access_key_here
 
 # Automation (Reliability-focused)
 SECRETARY_VISION_ENABLED=false
+OLLAMA_VISION_MODEL=llava
 SECRETARY_YOLO_ENABLED=true
+
+# For AI-first "open first video/result" clicking:
+# SECRETARY_VISION_ENABLED=true
+# SECRETARY_VISION_MIN_CONF=0.25
 
 # Memory
 ASSISTANT_MEMORY_USER=default
@@ -338,6 +344,7 @@ npm run dist       # Package for distribution
 - **Command Parsing**: Regex and LLM-based intent recognition
 - **Action Routing**: Intelligent tool selection
 - **Parameter Extraction**: Dynamic argument parsing
+- **Workaround Sequencing**: Unsupported requests are decomposed into valid multi-step commands using existing actions
 - **Target Label Cleanup**: On-screen text/icon labels are sanitized before routing
 - **Error Handling**: Graceful failure modes
 
@@ -361,10 +368,24 @@ npm run dist       # Package for distribution
 **Supported Actions:**
 - **Mouse Control**: Move, click, drag, scroll
 - **Keyboard Input**: Text typing, hotkeys, shortcuts
+- **Reliable Symbol Input**: URL/symbol-heavy typing auto-falls back to clipboard paste to avoid keyboard-layout corruption
 - **Application Launch**: App opening and management
+- **Media Control**: Pause/stop active music playback (global or app-specific)
 - **Browser Automation**: Navigation, form filling, scraping
 - **Screen Capture**: Screenshot and analysis
 - **Color Detection**: Pixel-based targeting
+
+### Intelligent Automation Workarounds (Phase 2)
+
+When a direct single-command automation plan fails, Secretary now attempts a fallback sequence planner:
+
+- **Sequence Decomposition**: Converts vague/unsupported prompts into a short list of supported commands.
+- **Strict Validation**: Each generated step is validated against the supported tool/action allowlist before execution.
+- **Step Recovery**: Invalid steps are auto-rewritten through the existing single-command generator when possible.
+- **Safe Execution Model**: Steps execute in order and stop immediately on first failure.
+- **Compound Quick Commands**: Handles multi-action requests like `open spotify and stop music` without waiting for LLM planning.
+- **Intent-Based Browser Planning**: Browser commands are inferred from intent (new window/search/site/first result) instead of requiring exact phrasing.
+- **Browser-App Respect**: Commands like `open safari and search ...` execute inside the requested browser instead of defaulting to Playwright Chromium.
 
 ### Intelligent Cursor Navigation (Phase 1)
 
@@ -377,6 +398,8 @@ Recent reliability improvements for on-screen commands:
 - **Corner Precision**: `top_left/top_right/bottom_left/bottom_right` constraints are applied before ranking.
 - **Retina/HiDPI Alignment**: Candidate points are converted from image space to real cursor space.
 - **Vision Recovery Path**: If OCR/YOLO fail, AI vision fallback can still return a click point.
+- **Layout Heuristic Recovery**: For intents like `first video` or `first result`, ranked viewport click points are used when vision detection misses, and `first video` clicks are validated against URL transition (`youtube.com/watch...`) to avoid false-positive success.
+- **AI Video Targeting**: `first video` actions now perform multi-attempt AI screen targeting before heuristics, with watch-URL verification after click.
 - **Cleaner Prompt Extraction**: Parser trims side/corner filler words to keep target labels concise.
 
 Typical result messages now include verification hints such as `hover_ok=true/false` and `changed=true/false` to make misses easier to debug.
@@ -594,6 +617,16 @@ SECRETARY_YOLO_MAX_BOXES=12
 - If responses report `none passed verification`, candidates were found but no candidate could be safely verified.
 - Prefer commands with explicit hints (for example: corner and color) when multiple similar labels are visible.
 - Use the correct corner phrase for the intended text location (for example, macOS app menu text like `Electron` is typically in the top-left menu bar).
+
+**"First Video" Clicks Not Opening a Video:**
+```bash
+# Enable AI-first video targeting + URL verification flow
+SECRETARY_VISION_ENABLED=true
+OLLAMA_VISION_MODEL=llava
+SECRETARY_VISION_MIN_CONF=0.25
+```
+- Success responses for this path include `watch_url=true`.
+- If it still fails, the action now returns an explicit failure instead of a false success.
 
 ### Performance Issues
 
