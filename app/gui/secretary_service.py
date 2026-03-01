@@ -4594,6 +4594,20 @@ class SecretaryService:
                 label = label[:48].rstrip()
             return label
 
+        def _extract_explicit_text_target(value: str) -> str:
+            raw = str(value or "").strip()
+            if not raw:
+                return ""
+            extracted = re.sub(
+                r"^(?:text\s+(?:that\s+)?(?:says|saying)\s+|text\s+)",
+                "",
+                raw,
+                flags=re.IGNORECASE,
+            ).strip()
+            if extracted == raw:
+                return ""
+            return _clean_target_label(extracted)
+
         # open application imperative
         if effective_lower.startswith("open "):
             value = effective_raw[5:].strip().strip('"').strip("'").rstrip("?.!").strip()
@@ -4769,10 +4783,17 @@ class SecretaryService:
             verb = m_icon_corner.group(1)
             target = m_icon_corner.group(2).strip()
             # sanitize common words around icon names
+            corner = m_icon_corner.group(3).strip().replace(" ", "_")
+            explicit_text_target = _extract_explicit_text_target(target)
+            if explicit_text_target:
+                return {
+                    "tool": "desktop",
+                    "action": "move_to_text_target",
+                    "params": {"text": explicit_text_target, "corner": corner, "click": "click" in verb},
+                }
             target = re.sub(r"^(?:icon|button)\s+", "", target).strip()
             target = re.sub(r"\s+(?:icon|button)$", "", target).strip()
             target = _clean_target_label(target)
-            corner = m_icon_corner.group(3).strip().replace(" ", "_")
             if target:
                 return {
                     "tool": "desktop",
@@ -4788,11 +4809,18 @@ class SecretaryService:
         if m_icon_side:
             verb = m_icon_side.group(1)
             target = m_icon_side.group(2).strip()
+            explicit_text_target = _extract_explicit_text_target(target)
+            side = m_icon_side.group(3).strip().lower()
+            corner = "top_right" if side == "right" else "top_left"
+            if explicit_text_target:
+                return {
+                    "tool": "desktop",
+                    "action": "move_to_text_target",
+                    "params": {"text": explicit_text_target, "corner": corner, "click": "click" in verb},
+                }
             target = re.sub(r"^(?:icon|button)\s+", "", target).strip()
             target = re.sub(r"\s+(?:icon|button)$", "", target).strip()
             target = _clean_target_label(target)
-            side = m_icon_side.group(3).strip().lower()
-            corner = "top_right" if side == "right" else "top_left"
             if target:
                 return {
                     "tool": "desktop",
@@ -4808,10 +4836,17 @@ class SecretaryService:
         if m_icon_top:
             verb = m_icon_top.group(1)
             target = m_icon_top.group(2).strip()
+            explicit_text_target = _extract_explicit_text_target(target)
+            corner = "top_right"
+            if explicit_text_target:
+                return {
+                    "tool": "desktop",
+                    "action": "move_to_text_target",
+                    "params": {"text": explicit_text_target, "corner": corner, "click": "click" in verb},
+                }
             target = re.sub(r"^(?:icon|button)\s+", "", target).strip()
             target = re.sub(r"\s+(?:icon|button)$", "", target).strip()
             target = _clean_target_label(target)
-            corner = "top_right"
             if target:
                 return {
                     "tool": "desktop",

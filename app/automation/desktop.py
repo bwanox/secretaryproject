@@ -571,9 +571,9 @@ class DesktopController:
             return 0.0
         if n == c:
             return 1.0
-        if n in c:
+        if len(n) >= 4 and n in c:
             return 0.92
-        if c in n:
+        if len(c) >= 4 and c in n:
             return 0.75
         n_tokens = {t for t in n.split(" ") if len(t) >= 2}
         c_tokens = {t for t in c.split(" ") if len(t) >= 2}
@@ -602,6 +602,23 @@ class DesktopController:
         return width // 2, height // 2
 
     @staticmethod
+    def _within_corner_region(x: int, y: int, width: int, height: int, corner: Optional[str]) -> bool:
+        ck = str(corner or "").strip().lower().replace(" ", "_")
+        if not ck:
+            return True
+        x_cut = int(width * 0.55)
+        y_cut = int(height * 0.45)
+        if ck == "top_left":
+            return x <= (width - x_cut) and y <= y_cut
+        if ck == "top_right":
+            return x >= x_cut and y <= y_cut
+        if ck == "bottom_left":
+            return x <= (width - x_cut) and y >= (height - y_cut)
+        if ck == "bottom_right":
+            return x >= x_cut and y >= (height - y_cut)
+        return True
+
+    @staticmethod
     def _crop_region(img, x: int, y: int, radius: int = 42):
         w, h = img.size
         x0 = max(0, int(x - radius))
@@ -610,6 +627,39 @@ class DesktopController:
         y1 = min(h, int(y + radius))
         return img.crop((x0, y0, x1, y1))
 
+    def _safe_screen_size(self, fallback_w: int, fallback_h: int) -> Tuple[int, int]:
+        try:
+            sw, sh = pyautogui.size()
+            sw = int(sw)
+            sh = int(sh)
+            if sw > 0 and sh > 0:
+                return sw, sh
+        except Exception:
+            pass
+        return int(fallback_w), int(fallback_h)
+
+    def _image_to_screen_coords(self, x: int, y: int, image_size: Tuple[int, int]) -> Tuple[int, int]:
+        iw, ih = int(image_size[0]), int(image_size[1])
+        sw, sh = self._safe_screen_size(iw, ih)
+        if iw <= 0 or ih <= 0:
+            return int(x), int(y)
+        sx = int(round(float(x) * (float(sw) / float(iw))))
+        sy = int(round(float(y) * (float(sh) / float(ih))))
+        sx = max(0, min(sw - 1, sx))
+        sy = max(0, min(sh - 1, sy))
+        return sx, sy
+
+    def _screen_to_image_coords(self, x: int, y: int, image_size: Tuple[int, int]) -> Tuple[int, int]:
+        iw, ih = int(image_size[0]), int(image_size[1])
+        sw, sh = self._safe_screen_size(iw, ih)
+        if sw <= 0 or sh <= 0:
+            return int(x), int(y)
+        ix = int(round(float(x) * (float(iw) / float(sw))))
+        iy = int(round(float(y) * (float(ih) / float(sh))))
+        ix = max(0, min(iw - 1, ix))
+        iy = max(0, min(ih - 1, iy))
+        return ix, iy
+
     def _hover_text_verification(self, text: str, x: int, y: int, radius: int = 125) -> bool:
         try:
             import pytesseract  # type: ignore
@@ -617,7 +667,8 @@ class DesktopController:
             return False
         try:
             shot = pyautogui.screenshot().convert("RGB")
-            region = self._crop_region(shot, x, y, radius=radius)
+            ix, iy = self._screen_to_image_coords(x, y, shot.size)
+            region = self._crop_region(shot, ix, iy, radius=radius)
             extracted = str(pytesseract.image_to_string(region, config="--psm 6") or "")
             return self._text_match_score(text, extracted) >= 0.45
         except Exception:
@@ -627,7 +678,8 @@ class DesktopController:
         try:
             from PIL import ImageChops, ImageStat  # type: ignore
             after = pyautogui.screenshot().convert("RGB")
-            after_region = self._crop_region(after, x, y, radius=42)
+            ix, iy = self._screen_to_image_coords(x, y, after.size)
+            after_region = self._crop_region(after, ix, iy, radius=42)
             diff = ImageChops.difference(before_region, after_region)
             mean = ImageStat.Stat(diff).mean
             delta = float(sum(mean)) / float(max(1, len(mean)))
@@ -664,34 +716,29 @@ class DesktopController:
             pyautogui.moveTo(cx, cy, duration=0.22)
             hover_ok = self._hover_text_verification(text, cx, cy)
             if click:
-                # Avoid blind clicks on weak/unverified candidates.
-                if not hover_ok and conf < 0.6:
+                # Avoid blind clicks on unverified candidates.
+                if not hover_ok:
                     continue
-                before = self._crop_region(pyautogui.screenshot().convert("RGB"), cx, cy, radius=42)
+                before_shot = pyautogui.screenshot().convert("RGB")
+                ix, iy = self._screen_to_image_coords(cx, cy, before_shot.size)
+                before = self._crop_region(before_shot, ix, iy, radius=42)
                 pyautogui.click()
                 changed = self._did_click_change_region(before, cx, cy)
-                if hover_ok or changed or conf >= 0.75:
+                if hover_ok or changed:
                     return (
                         f"Clicked text '{text}' at ({cx},{cy}) using {method} "
                         f"(confidence {conf:.1%}, hover_ok={str(hover_ok).lower()}, changed={str(changed).lower()})."
                     )
             else:
-                if hover_ok or conf >= 0.75:
+                if hover_ok:
                     return (
                         f"Moved to text '{text}' at ({cx},{cy}) using {method} "
                         f"(confidence {conf:.1%}, hover_ok={str(hover_ok).lower()})."
                     )
         bx, by, bconf, bmethod = best
-        pyautogui.moveTo(bx, by, duration=0.22)
-        if click:
-            pyautogui.click()
-            return (
-                f"Clicked text '{text}' at ({bx},{by}) using fallback {bmethod} "
-                f"(confidence {bconf:.1%}, verification uncertain)."
-            )
         return (
-            f"Moved to text '{text}' at ({bx},{by}) using fallback {bmethod} "
-            f"(confidence {bconf:.1%}, verification uncertain)."
+            f"Error: found candidates for text '{text}' but none passed verification "
+            f"(best at ({bx},{by}) via {bmethod}, confidence {bconf:.1%})."
         )
 
     def _yolo_text_candidates(
@@ -729,7 +776,8 @@ class DesktopController:
 
         color_key = str(color or "").strip().lower()
         shot_w, shot_h = img.size
-        anchor = self._corner_anchor(corner, shot_w, shot_h)
+        screen_w, screen_h = self._safe_screen_size(shot_w, shot_h)
+        anchor = self._corner_anchor(corner, screen_w, screen_h)
         scored: List[Tuple[float, int, int]] = []
         for box in boxes[: max(1, self.SECRETARY_YOLO_MAX_BOXES)]:
             try:
@@ -748,11 +796,14 @@ class DesktopController:
                     h = int(data["height"][i])
                     cx = x1 + lx + (w // 2)
                     cy = y1 + ty + (h // 2)
+                    sx, sy = self._image_to_screen_coords(cx, cy, img.size)
+                    if corner and not self._within_corner_region(sx, sy, screen_w, screen_h, corner):
+                        continue
                     conf = max(0.0, float(data.get("conf", ["0"])[i] or 0.0))
                     score = conf + (match_score * 45.0)
                     if 10 <= h <= 100 and 20 <= w <= 400:
                         score += 10.0
-                    dist = ((cx - anchor[0]) ** 2 + (cy - anchor[1]) ** 2) ** 0.5
+                    dist = ((sx - anchor[0]) ** 2 + (sy - anchor[1]) ** 2) ** 0.5
                     score += max(0.0, 80.0 - dist / 12.0)
                     if color_key:
                         try:
@@ -770,7 +821,7 @@ class DesktopController:
                                 score += 20.0
                         except Exception:
                             pass
-                    scored.append((score, cx, cy))
+                    scored.append((score, sx, sy))
             except Exception:
                 continue
         if not scored:
@@ -1126,7 +1177,8 @@ class DesktopController:
         try:
             shot = pyautogui.screenshot().convert("RGB")
             shot_w, shot_h = shot.size
-            anchor = self._corner_anchor(corner, shot_w, shot_h)
+            screen_w, screen_h = self._safe_screen_size(shot_w, shot_h)
+            anchor = self._corner_anchor(corner, screen_w, screen_h)
             color_key = str(color or "").strip().lower()
             data = pytesseract.image_to_data(shot, output_type=pytesseract.Output.DICT, config="--psm 6")
             n = len(data.get("level", []))
@@ -1142,11 +1194,14 @@ class DesktopController:
                 h = int(data["height"][i])
                 cx = x + (w // 2)
                 cy = y + (h // 2)
+                sx, sy = self._image_to_screen_coords(cx, cy, shot.size)
+                if corner and not self._within_corner_region(sx, sy, screen_w, screen_h, corner):
+                    continue
                 conf = max(0.0, float(data.get("conf", ["0"])[i] or 0.0))
                 score = conf + (match * 45.0)
                 if 10 <= h <= 100 and 20 <= w <= 450:
                     score += 8.0
-                dist = ((cx - anchor[0]) ** 2 + (cy - anchor[1]) ** 2) ** 0.5
+                dist = ((sx - anchor[0]) ** 2 + (sy - anchor[1]) ** 2) ** 0.5
                 score += max(0.0, 70.0 - dist / 14.0)
                 if color_key:
                     try:
@@ -1163,7 +1218,7 @@ class DesktopController:
                             score += 16.0
                     except Exception:
                         pass
-                scored.append((score, cx, cy))
+                scored.append((score, sx, sy))
             if not scored:
                 return []
             scored.sort(key=lambda item: item[0], reverse=True)
@@ -1200,7 +1255,9 @@ class DesktopController:
             candidates.extend(self._ocr_text_candidates(text, corner=corner, color=color, max_candidates=3))
             cx, cy, confidence, method = self._intelligent_text_detection(text, corner, color)
             if cx is not None and cy is not None and float(confidence or 0) > 0:
-                candidates.append((int(cx), int(cy), float(confidence), str(method or "ocr")))
+                screen_w, screen_h = pyautogui.size()
+                if self._within_corner_region(int(cx), int(cy), int(screen_w), int(screen_h), corner):
+                    candidates.append((int(cx), int(cy), float(confidence), str(method or "ocr")))
 
             ranked_result = self._rank_and_run_text_candidates(text, candidates, click=click)
             if ranked_result:
