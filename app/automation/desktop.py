@@ -10,7 +10,8 @@ import io
 import json
 import urllib.request
 import time
-from typing import List, Optional
+import re
+from typing import List, Optional, Tuple
 
 try:
     import pyautogui
@@ -558,25 +559,166 @@ class DesktopController:
                 return None
         return model
 
-    def _yolo_text_lookup(self, text: str, corner: Optional[str] = None, color: Optional[str] = None):
+    @staticmethod
+    def _normalize_text(text: str) -> str:
+        cleaned = re.sub(r"[^a-z0-9# ]+", " ", str(text or "").lower())
+        return re.sub(r"\s+", " ", cleaned).strip()
+
+    def _text_match_score(self, needle: str, candidate: str) -> float:
+        n = self._normalize_text(needle)
+        c = self._normalize_text(candidate)
+        if not n or not c:
+            return 0.0
+        if n == c:
+            return 1.0
+        if n in c:
+            return 0.92
+        if c in n:
+            return 0.75
+        n_tokens = {t for t in n.split(" ") if len(t) >= 2}
+        c_tokens = {t for t in c.split(" ") if len(t) >= 2}
+        if not n_tokens or not c_tokens:
+            return 0.0
+        overlap = float(len(n_tokens & c_tokens)) / float(max(1, len(n_tokens)))
+        if overlap >= 0.75:
+            return 0.8
+        if overlap >= 0.5:
+            return 0.62
+        if overlap >= 0.34:
+            return 0.46
+        return 0.0
+
+    @staticmethod
+    def _corner_anchor(corner: Optional[str], width: int, height: int) -> Tuple[int, int]:
+        ck = str(corner or "").strip().lower().replace(" ", "_")
+        if ck == "top_left":
+            return 0, 0
+        if ck == "top_right":
+            return width, 0
+        if ck == "bottom_left":
+            return 0, height
+        if ck == "bottom_right":
+            return width, height
+        return width // 2, height // 2
+
+    @staticmethod
+    def _crop_region(img, x: int, y: int, radius: int = 42):
+        w, h = img.size
+        x0 = max(0, int(x - radius))
+        y0 = max(0, int(y - radius))
+        x1 = min(w, int(x + radius))
+        y1 = min(h, int(y + radius))
+        return img.crop((x0, y0, x1, y1))
+
+    def _hover_text_verification(self, text: str, x: int, y: int, radius: int = 125) -> bool:
         try:
             import pytesseract  # type: ignore
         except Exception:
-            return None, None, 0.0, "ocr_unavailable"
+            return False
+        try:
+            shot = pyautogui.screenshot().convert("RGB")
+            region = self._crop_region(shot, x, y, radius=radius)
+            extracted = str(pytesseract.image_to_string(region, config="--psm 6") or "")
+            return self._text_match_score(text, extracted) >= 0.45
+        except Exception:
+            return False
+
+    def _did_click_change_region(self, before_region, x: int, y: int) -> bool:
+        try:
+            from PIL import ImageChops, ImageStat  # type: ignore
+            after = pyautogui.screenshot().convert("RGB")
+            after_region = self._crop_region(after, x, y, radius=42)
+            diff = ImageChops.difference(before_region, after_region)
+            mean = ImageStat.Stat(diff).mean
+            delta = float(sum(mean)) / float(max(1, len(mean)))
+            return delta >= 6.0
+        except Exception:
+            return False
+
+    def _rank_and_run_text_candidates(
+        self,
+        text: str,
+        candidates: List[Tuple[int, int, float, str]],
+        click: bool = False,
+    ) -> Optional[str]:
+        if not candidates:
+            return None
+        # Keep distinct points only.
+        unique: List[Tuple[int, int, float, str]] = []
+        for cx, cy, conf, method in sorted(candidates, key=lambda item: item[2], reverse=True):
+            duplicate = False
+            for ux, uy, _, _ in unique:
+                if (ux - cx) ** 2 + (uy - cy) ** 2 <= 18 ** 2:
+                    duplicate = True
+                    break
+            if duplicate:
+                continue
+            unique.append((int(cx), int(cy), float(conf), str(method)))
+            if len(unique) >= 3:
+                break
+        if not unique:
+            return None
+
+        best = unique[0]
+        for cx, cy, conf, method in unique:
+            pyautogui.moveTo(cx, cy, duration=0.22)
+            hover_ok = self._hover_text_verification(text, cx, cy)
+            if click:
+                # Avoid blind clicks on weak/unverified candidates.
+                if not hover_ok and conf < 0.6:
+                    continue
+                before = self._crop_region(pyautogui.screenshot().convert("RGB"), cx, cy, radius=42)
+                pyautogui.click()
+                changed = self._did_click_change_region(before, cx, cy)
+                if hover_ok or changed or conf >= 0.75:
+                    return (
+                        f"Clicked text '{text}' at ({cx},{cy}) using {method} "
+                        f"(confidence {conf:.1%}, hover_ok={str(hover_ok).lower()}, changed={str(changed).lower()})."
+                    )
+            else:
+                if hover_ok or conf >= 0.75:
+                    return (
+                        f"Moved to text '{text}' at ({cx},{cy}) using {method} "
+                        f"(confidence {conf:.1%}, hover_ok={str(hover_ok).lower()})."
+                    )
+        bx, by, bconf, bmethod = best
+        pyautogui.moveTo(bx, by, duration=0.22)
+        if click:
+            pyautogui.click()
+            return (
+                f"Clicked text '{text}' at ({bx},{by}) using fallback {bmethod} "
+                f"(confidence {bconf:.1%}, verification uncertain)."
+            )
+        return (
+            f"Moved to text '{text}' at ({bx},{by}) using fallback {bmethod} "
+            f"(confidence {bconf:.1%}, verification uncertain)."
+        )
+
+    def _yolo_text_candidates(
+        self,
+        text: str,
+        corner: Optional[str] = None,
+        color: Optional[str] = None,
+        max_candidates: int = 3,
+    ) -> Tuple[List[Tuple[int, int, float, str]], str]:
+        try:
+            import pytesseract  # type: ignore
+        except Exception:
+            return [], "ocr_unavailable"
         if not self.SECRETARY_YOLO_ENABLED:
-            return None, None, 0.0, "disabled"
+            return [], "disabled"
         model = self._get_yolo_model()
         if model is None:
-            return None, None, 0.0, "yolo_unavailable"
+            return [], "yolo_unavailable"
         img = self._capture_screen_image()
         if img is None:
-            return None, None, 0.0, "no_screenshot"
+            return [], "no_screenshot"
         try:
             results = model.predict(img, device=(self.SECRETARY_YOLO_DEVICE or None), conf=self.SECRETARY_YOLO_CONF, verbose=False)
         except Exception as exc:
-            return None, None, 0.0, f"yolo_error: {exc}"
+            return [], f"yolo_error: {exc}"
         if not results or not getattr(results[0], "boxes", None):
-            return None, None, 0.0, "no_boxes"
+            return [], "no_boxes"
         boxes = results[0].boxes.xyxy
         if hasattr(boxes, "cpu"):
             boxes = boxes.cpu().numpy()
@@ -584,112 +726,69 @@ class DesktopController:
             boxes = boxes.numpy()
         else:
             boxes = []
-        needle = (text or "").strip().lower()
-        candidates = []
-        for i, b in enumerate(boxes[: max(1, self.SECRETARY_YOLO_MAX_BOXES)]):
+
+        color_key = str(color or "").strip().lower()
+        shot_w, shot_h = img.size
+        anchor = self._corner_anchor(corner, shot_w, shot_h)
+        scored: List[Tuple[float, int, int]] = []
+        for box in boxes[: max(1, self.SECRETARY_YOLO_MAX_BOXES)]:
             try:
-                x1, y1, x2, y2 = [int(v) for v in b[:4]]
+                x1, y1, x2, y2 = [int(v) for v in box[:4]]
                 crop = img.crop((x1, y1, x2, y2))
                 data = pytesseract.image_to_data(crop, output_type=pytesseract.Output.DICT)
                 n = len(data.get("level", []))
-                for j in range(n):
-                    s = str(data["text"][j] or "").strip()
-                    if not s:
+                for i in range(n):
+                    token = str(data["text"][i] or "").strip()
+                    match_score = self._text_match_score(text, token)
+                    if match_score <= 0.0:
                         continue
-                    if needle in s.lower() or s.lower() in needle:
-                        lx = int(data["left"][j])
-                        ty = int(data["top"][j])
-                        w = int(data["width"][j])
-                        h = int(data["height"][j])
-                        cx = x1 + lx + (w // 2)
-                        cy = y1 + ty + (h // 2)
-                        conf = float(data.get("conf", ["0"])[j] or 0.0)
-                        candidates.append((cx, cy, w, h, conf, x1, y1, x2, y2))
+                    lx = int(data["left"][i])
+                    ty = int(data["top"][i])
+                    w = int(data["width"][i])
+                    h = int(data["height"][i])
+                    cx = x1 + lx + (w // 2)
+                    cy = y1 + ty + (h // 2)
+                    conf = max(0.0, float(data.get("conf", ["0"])[i] or 0.0))
+                    score = conf + (match_score * 45.0)
+                    if 10 <= h <= 100 and 20 <= w <= 400:
+                        score += 10.0
+                    dist = ((cx - anchor[0]) ** 2 + (cy - anchor[1]) ** 2) ** 0.5
+                    score += max(0.0, 80.0 - dist / 12.0)
+                    if color_key:
+                        try:
+                            import numpy as np  # type: ignore
+                            patch = self._crop_region(img, cx, cy, radius=max(20, min(70, max(w, h))))
+                            arr = np.array(patch)
+                            r = float(arr[:, :, 0].mean())
+                            g = float(arr[:, :, 1].mean())
+                            b = float(arr[:, :, 2].mean())
+                            if color_key in ("green",) and g > r + 20 and g > b + 20:
+                                score += 20.0
+                            elif color_key in ("red",) and r > g + 20 and r > b + 20:
+                                score += 20.0
+                            elif color_key in ("blue",) and b > r + 20 and b > g + 20:
+                                score += 20.0
+                        except Exception:
+                            pass
+                    scored.append((score, cx, cy))
             except Exception:
                 continue
+        if not scored:
+            return [], "text_not_found"
+        scored.sort(key=lambda item: item[0], reverse=True)
+        out: List[Tuple[int, int, float, str]] = []
+        for score, cx, cy in scored:
+            out.append((int(cx), int(cy), min(1.0, max(0.0, score / 100.0)), "yolo_ocr"))
+            if len(out) >= max(1, int(max_candidates)):
+                break
+        return out, "yolo_ocr"
+
+    def _yolo_text_lookup(self, text: str, corner: Optional[str] = None, color: Optional[str] = None):
+        candidates, status = self._yolo_text_candidates(text, corner=corner, color=color, max_candidates=1)
         if not candidates:
-            return None, None, 0.0, "text_not_found"
-        try:
-            import numpy as np  # type: ignore
-        except Exception:
-            np = None  # type: ignore
-        color_key = str(color or "").strip().lower()
-        shot_w, shot_h = img.size
-        scored = []
-        for (cx, cy, w, h, conf, bx1, by1, bx2, by2) in candidates:
-            score = conf
-            if 10 <= h <= 100 and 20 <= w <= 400:
-                score += 10
-            if corner:
-                ck = corner.strip().lower().replace(" ", "_")
-                if ck == "top_left":
-                    anchor = (0, 0)
-                elif ck == "top_right":
-                    anchor = (shot_w, 0)
-                elif ck == "bottom_left":
-                    anchor = (0, shot_h)
-                else:
-                    anchor = (shot_w, shot_h)
-                dist = ((cx - anchor[0]) ** 2 + (cy - anchor[1]) ** 2) ** 0.5
-                score += max(0.0, 100.0 - dist / 10.0)
-            if color_key and np is not None:
-                try:
-                    px = max(bx1, cx - w // 2)
-                    py = max(by1, cy - h // 2)
-                    qx = min(bx2, cx + w // 2)
-                    qy = min(by2, cy + h // 2)
-                    patch = img.crop((px, py, qx, qy))
-                    arr = np.array(patch)
-                    r = float(arr[:, :, 0].mean())
-                    g = float(arr[:, :, 1].mean())
-                    b = float(arr[:, :, 2].mean())
-                    if color_key.startswith("#") and len(color_key) == 7:
-                        tr = int(color_key[1:3], 16)
-                        tg = int(color_key[3:5], 16)
-                        tb = int(color_key[5:7], 16)
-                        dist = ((r - tr) ** 2 + (g - tg) ** 2 + (b - tb) ** 2) ** 0.5
-                        score += max(-40.0, 60.0 - dist / 2.0)
-                    elif color_key in ("green",):
-                        if g > r + 20 and g > b + 20:
-                            score += 35
-                        else:
-                            score -= 25
-                    elif color_key in ("red",):
-                        if r > g + 20 and r > b + 20:
-                            score += 35
-                        else:
-                            score -= 25
-                    elif color_key in ("blue",):
-                        if b > r + 20 and b > g + 20:
-                            score += 35
-                        else:
-                            score -= 25
-                    elif color_key in ("yellow",):
-                        if r > 140 and g > 140 and b < 140:
-                            score += 25
-                        else:
-                            score -= 20
-                    elif color_key in ("white",):
-                        if r > 200 and g > 200 and b > 200:
-                            score += 20
-                        else:
-                            score -= 15
-                    elif color_key in ("black",):
-                        if r < 60 and g < 60 and b < 60:
-                            score += 20
-                        else:
-                            score -= 15
-                    elif color_key in ("gray", "grey"):
-                        if abs(r - g) < 15 and abs(g - b) < 15 and 60 <= r <= 200:
-                            score += 15
-                        else:
-                            score -= 10
-                except Exception:
-                    pass
-            scored.append((score, cx, cy))
-        scored.sort(key=lambda t: t[0], reverse=True)
-        best = scored[0]
-        return best[1], best[2], min(1.0, max(0.0, best[0] / 100.0)), "yolo_ocr"
+            return None, None, 0.0, status
+        x, y, conf, method = candidates[0]
+        return x, y, conf, method
     @staticmethod
     def _truthy_env(name: str) -> bool:
         value = os.getenv(name, "")
@@ -770,15 +869,12 @@ class DesktopController:
         message = decoded.get("message") or {}
         return str(message.get("content") or "").strip()
 
-    def _ai_locate_complex_element(self, element_description: str, corner: Optional[str] = None) -> tuple:
-        """Use AI to locate complex UI elements like buttons, icons, menus, etc."""
+    def _ai_locate_point(self, instruction: str, corner: Optional[str] = None) -> tuple:
         if not self.SECRETARY_VISION_ENABLED and not os.getenv("OLLAMA_VISION_MODEL", "").strip():
             return None, None, 0.0, "disabled"
-        
         unavailable = self._ensure_screenshot_ready()
         if unavailable:
             return None, None, 0.0, "no_screenshot"
-        
         try:
             shot = pyautogui.screenshot().convert("RGB")
             orig_w, orig_h = shot.size
@@ -790,100 +886,18 @@ class DesktopController:
                 nh = max(1, int(h * scale))
                 shot = shot.resize((nw, nh))
                 w, h = shot.size
-            
             buf = io.BytesIO()
             quality = self.SECRETARY_VISION_JPEG_QUALITY
             shot.save(buf, format="JPEG", quality=max(20, min(95, quality)), optimize=True)
             image_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-            
-            corner_hint = ""
-            if corner:
-                corner_hint = f" Focus on the {corner.strip().lower().replace('_', ' ')} corner of the screen."
-            
-            # More sophisticated prompt for complex element recognition
-            prompt = (
-                f"Screenshot size: {w}x{h} pixels. You are an expert UI/UX analyst. "
-                f"Find the UI element described as: {element_description}.{corner_hint} "
-                "Analyze the interface carefully and identify the most likely target. "
-                "Consider: visual hierarchy, common design patterns, element relationships, "
-                "semantic meaning, and user interface conventions. "
-                "For buttons: aim for the clickable center area. "
-                "For icons: aim for the center of the icon. "
-                "For menus/headers: aim for the interactive area. "
-                "Return JSON: {\"x\":123,\"y\":456,\"confidence\":0.7,\"element_type\":\"button/icon/menu\",\"reason\":\"brief explanation of why this matches\"}."
-            )
-            
-            content = self._ollama_chat_with_image(prompt=prompt, image_b64=image_b64)
-            obj = self._extract_json_object(content)
-            if not obj:
-                return None, None, 0.0, "ollama_vision_no_json"
-            
-            x = self._safe_int(obj.get("x"), 0, w - 1)
-            y = self._safe_int(obj.get("y"), 0, h - 1)
-            conf = self._safe_float(obj.get("confidence", 0.0), 0.0, 1.0) or 0.0
-            element_type = str(obj.get("element_type", "unknown")).strip()
-            reason = str(obj.get("reason", "")).strip()
-            
-            if x is None or y is None:
-                return None, None, 0.0, "ollama_vision_invalid"
-            
-            # Log detailed analysis for debugging
-            if reason and conf > 0.3:
-                print(f"AI Complex Element Detection: Found {element_type} at ({x},{y}) with {conf:.1%} confidence: {reason}")
-            
-            # Map coordinates back to original resolution
-            if w != orig_w or h != orig_h:
-                mapped_x = int(round(x * (orig_w / float(w))))
-                mapped_y = int(round(y * (orig_h / float(h))))
-                mapped_x = max(0, min(orig_w - 1, mapped_x))
-                mapped_y = max(0, min(orig_h - 1, mapped_y))
-                return mapped_x, mapped_y, conf, f"ai_complex_{element_type}"
-            
-            return x, y, conf, f"ai_complex_{element_type}"
-            
-        except Exception as exc:
-            error_msg = str(exc).lower()
-            if "connection" in error_msg or "network" in error_msg:
-                return None, None, 0.0, "ollama_vision_connection_error"
-            elif "timeout" in error_msg:
-                return None, None, 0.0, "ollama_vision_timeout"
-            elif "model" in error_msg or "not found" in error_msg:
-                return None, None, 0.0, "ollama_vision_model_error"
-            else:
-                return None, None, 0.0, f"ollama_vision_error: {exc}"
-        if not self._truthy_env("SECRETARY_VISION_ENABLED") and not os.getenv("OLLAMA_VISION_MODEL", "").strip():
-            return None, None, 0.0, "disabled"
-        unavailable = self._ensure_screenshot_ready()
-        if unavailable:
-            return None, None, 0.0, "no_screenshot"
-        try:
-            shot = pyautogui.screenshot().convert("RGB")
-            orig_w, orig_h = shot.size
-            w, h = orig_w, orig_h
-            max_dim = int(os.getenv("SECRETARY_VISION_MAX_DIM", "1024") or "1024")
-            if max_dim > 0 and (w > max_dim or h > max_dim):
-                scale = float(max_dim) / float(max(w, h))
-                nw = max(1, int(w * scale))
-                nh = max(1, int(h * scale))
-                shot = shot.resize((nw, nh))
-                w, h = shot.size
-            buf = io.BytesIO()
-            quality = int(os.getenv("SECRETARY_VISION_JPEG_QUALITY", "65") or "65")
-            shot.save(buf, format="JPEG", quality=max(20, min(95, quality)), optimize=True)
-            image_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-
             corner_hint = ""
             if corner:
                 corner_hint = f" Prefer targets in the {corner.strip().lower().replace('_', ' ')} corner."
-            
-            # Enhanced prompt for better page recognition
             prompt = (
                 f"Screenshot size: {w}x{h} pixels. You are an AI assistant that identifies UI elements. "
                 f"Find the best click point for: {instruction}.{corner_hint} "
                 "Analyze the screenshot carefully and identify the most likely target. "
-                "Consider visual hierarchy, common UI patterns, and element relationships. "
-                "For buttons, aim for the center. For text targets, aim for the text itself. "
-                "For icons, aim for the center of the icon. "
+                "For buttons, icons, and text, aim for the clickable center. "
                 "Return only JSON like {\"x\":123,\"y\":456,\"confidence\":0.7,\"element_type\":\"button\",\"reason\":\"brief explanation\"}."
             )
             content = self._ollama_chat_with_image(prompt=prompt, image_b64=image_b64)
@@ -893,15 +907,8 @@ class DesktopController:
             x = self._safe_int(obj.get("x"), 0, w - 1)
             y = self._safe_int(obj.get("y"), 0, h - 1)
             conf = self._safe_float(obj.get("confidence", 0.0), 0.0, 1.0) or 0.0
-            element_type = str(obj.get("element_type", "unknown")).strip()
-            reason = str(obj.get("reason", "")).strip()
-            
             if x is None or y is None:
                 return None, None, 0.0, "ollama_vision_invalid"
-            
-            # Log the AI's reasoning for debugging
-            if reason and conf > 0.5:
-                print(f"AI Vision: Found {element_type} at ({x},{y}) with {conf:.1%} confidence: {reason}")
             if w != orig_w or h != orig_h:
                 mapped_x = int(round(x * (orig_w / float(w))))
                 mapped_y = int(round(y * (orig_h / float(h))))
@@ -913,12 +920,22 @@ class DesktopController:
             error_msg = str(exc).lower()
             if "connection" in error_msg or "network" in error_msg:
                 return None, None, 0.0, "ollama_vision_connection_error"
-            elif "timeout" in error_msg:
+            if "timeout" in error_msg:
                 return None, None, 0.0, "ollama_vision_timeout"
-            elif "model" in error_msg or "not found" in error_msg:
+            if "model" in error_msg or "not found" in error_msg:
                 return None, None, 0.0, "ollama_vision_model_error"
-            else:
-                return None, None, 0.0, f"ollama_vision_error: {exc}"
+            return None, None, 0.0, f"ollama_vision_error: {exc}"
+
+    def _ai_locate_complex_element(self, element_description: str, corner: Optional[str] = None) -> tuple:
+        """Use AI to locate complex UI elements like buttons, icons, menus, etc."""
+        instruction = (
+            f"the UI element described as {element_description}. "
+            "Use UI hierarchy and interaction conventions to infer the best target."
+        )
+        x, y, conf, method = self._ai_locate_point(instruction, corner=corner)
+        if x is None or y is None:
+            return x, y, conf, method
+        return x, y, conf, "ai_complex"
 
     def _intelligent_text_detection(self, text: str, corner: Optional[str] = None, color: Optional[str] = None) -> tuple:
         """
@@ -1094,6 +1111,71 @@ class DesktopController:
         except Exception as e:
             return None, None, 0, f"ocr_error: {e}"
 
+    def _ocr_text_candidates(
+        self,
+        text: str,
+        corner: Optional[str] = None,
+        color: Optional[str] = None,
+        max_candidates: int = 3,
+    ) -> List[Tuple[int, int, float, str]]:
+        try:
+            import pytesseract  # type: ignore
+            import numpy as np  # type: ignore
+        except Exception:
+            return []
+        try:
+            shot = pyautogui.screenshot().convert("RGB")
+            shot_w, shot_h = shot.size
+            anchor = self._corner_anchor(corner, shot_w, shot_h)
+            color_key = str(color or "").strip().lower()
+            data = pytesseract.image_to_data(shot, output_type=pytesseract.Output.DICT, config="--psm 6")
+            n = len(data.get("level", []))
+            scored: List[Tuple[float, int, int]] = []
+            for i in range(n):
+                token = str(data["text"][i] or "").strip()
+                match = self._text_match_score(text, token)
+                if match <= 0.0:
+                    continue
+                x = int(data["left"][i])
+                y = int(data["top"][i])
+                w = int(data["width"][i])
+                h = int(data["height"][i])
+                cx = x + (w // 2)
+                cy = y + (h // 2)
+                conf = max(0.0, float(data.get("conf", ["0"])[i] or 0.0))
+                score = conf + (match * 45.0)
+                if 10 <= h <= 100 and 20 <= w <= 450:
+                    score += 8.0
+                dist = ((cx - anchor[0]) ** 2 + (cy - anchor[1]) ** 2) ** 0.5
+                score += max(0.0, 70.0 - dist / 14.0)
+                if color_key:
+                    try:
+                        patch = self._crop_region(shot, cx, cy, radius=max(18, min(64, max(w, h))))
+                        arr = np.array(patch)
+                        r = float(arr[:, :, 0].mean())
+                        g = float(arr[:, :, 1].mean())
+                        b = float(arr[:, :, 2].mean())
+                        if color_key in ("green",) and g > r + 20 and g > b + 20:
+                            score += 16.0
+                        elif color_key in ("red",) and r > g + 20 and r > b + 20:
+                            score += 16.0
+                        elif color_key in ("blue",) and b > r + 20 and b > g + 20:
+                            score += 16.0
+                    except Exception:
+                        pass
+                scored.append((score, cx, cy))
+            if not scored:
+                return []
+            scored.sort(key=lambda item: item[0], reverse=True)
+            out: List[Tuple[int, int, float, str]] = []
+            for score, cx, cy in scored:
+                out.append((int(cx), int(cy), min(1.0, max(0.0, score / 100.0)), "ocr"))
+                if len(out) >= max(1, int(max_candidates)):
+                    break
+            return out
+        except Exception:
+            return []
+
     def move_to_text_target(self, text: str, click: bool = False, corner: Optional[str] = None, color: Optional[str] = None) -> str:
         unavailable = self._ensure_pyautogui()
         if unavailable:
@@ -1102,28 +1184,28 @@ class DesktopController:
         if tess_error:
             return tess_error + " (Tesseract OCR binary may be required on your system.)"
         try:
-            yx, yy, yconf, ymethod = self._yolo_text_lookup(text, corner, color)
-            if yx is not None and yy is not None and float(yconf or 0) >= 0.5:
-                pyautogui.moveTo(yx, yy, duration=0.25)
-                if click:
-                    pyautogui.click()
-                return f"{'Clicked' if click else 'Moved'} to text '{text}' at ({yx},{yy}) using YOLO+OCR."
+            candidates: List[Tuple[int, int, float, str]] = []
+            yolo_candidates, _ = self._yolo_text_candidates(text, corner=corner, color=color, max_candidates=3)
+            candidates.extend(yolo_candidates)
+
             rf = max(0, int(self.SECRETARY_YOLO_RETRY_FRAMES))
             iv = max(0.05, float(self.SECRETARY_YOLO_RETRY_INTERVAL))
             for _ in range(rf):
                 time.sleep(iv)
-                yx, yy, yconf, ymethod = self._yolo_text_lookup(text, corner, color)
-                if yx is not None and yy is not None and float(yconf or 0) >= 0.5:
-                    pyautogui.moveTo(yx, yy, duration=0.25)
-                    if click:
-                        pyautogui.click()
-                    return f"{'Clicked' if click else 'Moved'} to text '{text}' at ({yx},{yy}) using YOLO+OCR."
+                extra_candidates, _ = self._yolo_text_candidates(text, corner=corner, color=color, max_candidates=2)
+                candidates.extend(extra_candidates)
+                if candidates:
+                    break
+
+            candidates.extend(self._ocr_text_candidates(text, corner=corner, color=color, max_candidates=3))
             cx, cy, confidence, method = self._intelligent_text_detection(text, corner, color)
-            if cx is not None and confidence > 0:
-                pyautogui.moveTo(cx, cy, duration=0.25)
-                if click:
-                    pyautogui.click()
-                return f"{'Clicked' if click else 'Moved'} to text '{text}' at ({cx},{cy}) with {confidence:.1%} confidence."
+            if cx is not None and cy is not None and float(confidence or 0) > 0:
+                candidates.append((int(cx), int(cy), float(confidence), str(method or "ocr")))
+
+            ranked_result = self._rank_and_run_text_candidates(text, candidates, click=click)
+            if ranked_result:
+                return ranked_result
+
             fallback = self._fallback_text_target(text, click, corner)
             if isinstance(fallback, str) and fallback.startswith("Error") and self.SECRETARY_VISION_ENABLED:
                 vx, vy, vconf, _ = self._ai_locate_point(f"text '{text}'", corner=corner)

@@ -4566,6 +4566,34 @@ class SecretaryService:
         if not effective_raw:
             return None
 
+        def _clean_target_label(value: str) -> str:
+            label = str(value or "").strip().strip('"').strip("'").strip()
+            if not label:
+                return ""
+            label = re.sub(
+                r"\s+(?:in|on)\s+(?:the\s+)?"
+                r"(?:top\s+left|top\s+right|bottom\s+left|bottom\s+right|left|right)\s+"
+                r"(?:corner|side)(?:\s+of\s+(?:the\s+)?screen)?\b.*$",
+                "",
+                label,
+                flags=re.IGNORECASE,
+            ).strip()
+            label = re.sub(
+                r"\b(?:please|pls|plz|now|thanks|thank\s+you)\b",
+                "",
+                label,
+                flags=re.IGNORECASE,
+            )
+            label = re.sub(r"\s+", " ", label).strip(" .,!?;:")
+            if not re.search(r"[a-z0-9#]", label, flags=re.IGNORECASE):
+                return ""
+            words = label.split(" ")
+            if len(words) > 8:
+                label = " ".join(words[:8])
+            if len(label) > 48:
+                label = label[:48].rstrip()
+            return label
+
         # open application imperative
         if effective_lower.startswith("open "):
             value = effective_raw[5:].strip().strip('"').strip("'").rstrip("?.!").strip()
@@ -4634,7 +4662,7 @@ class SecretaryService:
         )
         if m_text_color:
             verb = m_text_color.group(1)
-            label = (m_text_color.group(2) or "").strip().strip('"').strip("'").strip()
+            label = _clean_target_label(m_text_color.group(2) or "")
             col = (m_text_color.group(3) or "").strip()
             if label:
                 return {
@@ -4743,6 +4771,7 @@ class SecretaryService:
             # sanitize common words around icon names
             target = re.sub(r"^(?:icon|button)\s+", "", target).strip()
             target = re.sub(r"\s+(?:icon|button)$", "", target).strip()
+            target = _clean_target_label(target)
             corner = m_icon_corner.group(3).strip().replace(" ", "_")
             if target:
                 return {
@@ -4761,6 +4790,7 @@ class SecretaryService:
             target = m_icon_side.group(2).strip()
             target = re.sub(r"^(?:icon|button)\s+", "", target).strip()
             target = re.sub(r"\s+(?:icon|button)$", "", target).strip()
+            target = _clean_target_label(target)
             side = m_icon_side.group(3).strip().lower()
             corner = "top_right" if side == "right" else "top_left"
             if target:
@@ -4780,6 +4810,7 @@ class SecretaryService:
             target = m_icon_top.group(2).strip()
             target = re.sub(r"^(?:icon|button)\s+", "", target).strip()
             target = re.sub(r"\s+(?:icon|button)$", "", target).strip()
+            target = _clean_target_label(target)
             corner = "top_right"
             if target:
                 return {
@@ -4789,17 +4820,20 @@ class SecretaryService:
                 }
         
         mtext_direct = re.search(
-            r"(move\s+(?:cursor|mouse)\s+to|click)\s+(?:the\s+)?(?:text\s+(?:that\s+)?(?:says|saying)\s+)?([a-z0-9# ]+)",
+            r"(move\s+(?:cursor|mouse)\s+to|click)\s+(?:the\s+)?"
+            r"(?:text\s+(?:that\s+)?(?:says|saying)\s+)?"
+            r"([a-z0-9#][a-z0-9# ':-]{0,120})",
             effective_lower,
         )
         if mtext_direct:
             verb = mtext_direct.group(1)
-            label = mtext_direct.group(2).strip()
+            label = _clean_target_label(mtext_direct.group(2))
             mcorner2 = re.search(r"(top\s+left|top\s+right|bottom\s+left|bottom\s+right)\s+corner", effective_lower)
-            params = {"text": label, "click": "click" in verb}
-            if mcorner2:
-                params["corner"] = mcorner2.group(1).replace(" ", "_")
-            return {"tool": "desktop", "action": "move_to_text_target", "params": params}
+            if label:
+                params = {"text": label, "click": "click" in verb}
+                if mcorner2:
+                    params["corner"] = mcorner2.group(1).replace(" ", "_")
+                return {"tool": "desktop", "action": "move_to_text_target", "params": params}
         
         # text-based target - quoted/says format (original)
         mtext = re.search(
@@ -4808,12 +4842,13 @@ class SecretaryService:
         )
         if mtext:
             verb = mtext.group(1)
-            label = (mtext.group(2) or mtext.group(3) or "").strip()
+            label = _clean_target_label((mtext.group(2) or mtext.group(3) or "").strip())
             mcorner2 = re.search(r"(top\s+left|top\s+right|bottom\s+left|bottom\s+right)\s+corner", effective_lower)
-            params = {"text": label, "click": "click" in verb}
-            if mcorner2:
-                params["corner"] = mcorner2.group(1).replace(" ", "_")
-            return {"tool": "desktop", "action": "move_to_text_target", "params": params}
+            if label:
+                params = {"text": label, "click": "click" in verb}
+                if mcorner2:
+                    params["corner"] = mcorner2.group(1).replace(" ", "_")
+                return {"tool": "desktop", "action": "move_to_text_target", "params": params}
         if re.search(r"(looks like|shape like).*close button", effective_lower) or "icon that looks like close button" in effective_lower:
             mcorner3 = re.search(r"(top\s+left|top\s+right|bottom\s+left|bottom\s+right|left|right)\s+corner", effective_lower)
             corner = None
