@@ -51,6 +51,12 @@ from app.gui.routing.decision_engine import decide_route
 from app.episodic.manager import create_episode, summarize_entries, list_episodes
 from app.privacy.identity_store import IdentityStore
 from app.privacy.placeholder import map_placeholders
+from app.persona.modes import (
+    PERSONA_MODE_DEFAULT,
+    get_persona_mode,
+    list_persona_modes as list_persona_mode_rows,
+    normalize_persona_mode,
+)
 
 EventEmitter = Callable[[str, Dict[str, Any]], None]
 
@@ -96,6 +102,7 @@ class SecretaryService:
     VOICE_ACCESS_KEY_SETTING_KEY = "voice_picovoice_key"
     ROUTING_DEBUG_SETTING_KEY = "assistant_routing_debug"
     AUTOMATION_TEMPLATES_SETTING_KEY = "automation_templates"
+    PERSONA_MODE_SETTING_KEY = "assistant_persona_mode"
     TTS_BACKEND_VALUES: Tuple[str, ...] = ("auto", "coqui", "system", "none")
     TTS_BACKEND_DEFAULT = "auto"
     TTS_COQUI_MODEL_DEFAULT = "tts_models/en/vctk/vits"
@@ -214,6 +221,9 @@ class SecretaryService:
 
         self._assistant_running = False
         self._assistant_use_persona = True
+        self._assistant_persona_mode = normalize_persona_mode(
+            os.getenv("ASSISTANT_PERSONA_MODE", PERSONA_MODE_DEFAULT)
+        )
         self._last_assistant_response = ""
         self._assistant_cancel_event = threading.Event()
         self._assistant_history: List[Dict[str, Any]] = []
@@ -337,6 +347,7 @@ class SecretaryService:
             self._load_saved_voice_access_key()
             self._load_assistant_routing_debug()
             self._load_assistant_memory_unrestricted()
+            self._load_assistant_persona_mode()
         except Exception as exc:
             self._assistant_settings_enabled = False
             self._saved_voice_access_key = ""
@@ -1219,6 +1230,56 @@ class SecretaryService:
             return
         self._assistant_memory_unrestricted = parsed
 
+    def _load_assistant_persona_mode(self) -> None:
+        value = self._get_assistant_setting(self.PERSONA_MODE_SETTING_KEY)
+        if value is None:
+            return
+        self._assistant_persona_mode = normalize_persona_mode(value)
+
+    @staticmethod
+    def _clamp_unit(value: Any) -> float:
+        try:
+            cast = float(value)
+        except Exception:
+            cast = 0.5
+        return max(0.0, min(1.0, cast))
+
+    @staticmethod
+    def _available_persona_modes() -> List[Dict[str, str]]:
+        return list_persona_mode_rows()
+
+    def _compose_mode_aware_persona_instruction(
+        self,
+        manager: PersonaManager,
+        mode_id: str,
+    ) -> str:
+        mode_spec = get_persona_mode(mode_id)
+        nudges = mode_spec.get("trait_nudges", {})
+        if not isinstance(nudges, dict) or not nudges:
+            return manager.get_system_instruction()
+        values: Dict[str, float] = {}
+        for traits in self.TRAIT_GROUPS.values():
+            for trait in traits:
+                base = self._clamp_unit(getattr(manager.profile, trait))
+                try:
+                    delta = float(nudges.get(trait, 0.0) or 0.0)
+                except Exception:
+                    delta = 0.0
+                values[trait] = self._clamp_unit(base + delta)
+        return manager.compose_instruction_from_values(values)
+
+    @staticmethod
+    def _compose_persona_mode_overlay(mode_id: str) -> str:
+        mode_spec = get_persona_mode(mode_id)
+        normalized_mode = str(mode_spec.get("id", PERSONA_MODE_DEFAULT)).strip().lower() or PERSONA_MODE_DEFAULT
+        if normalized_mode == PERSONA_MODE_DEFAULT:
+            return ""
+        label = str(mode_spec.get("label", normalized_mode.title())).strip() or normalized_mode.title()
+        instruction = str(mode_spec.get("overlay_instruction", "")).strip()
+        if not instruction:
+            return ""
+        return f"Active conversation mode: {label}.\n{instruction}"
+
     @staticmethod
     def _parse_bool_value(value: Any) -> Optional[bool]:
         if value is None:
@@ -1550,6 +1611,8 @@ class SecretaryService:
                 "routing_debug": self._assistant_routing_debug,
                 "running": assistant_running,
                 "use_persona": self._assistant_use_persona,
+                "persona_mode": self._assistant_persona_mode,
+                "persona_modes": self._available_persona_modes(),
                 "last_response": self._last_assistant_response,
                 "history_messages": history_messages,
                 "recent_history": ui_history,
@@ -1574,6 +1637,7 @@ class SecretaryService:
         use_persona: Optional[bool] = None,
         routing_debug: Optional[bool] = None,
         memory_unrestricted: Optional[bool] = None,
+        persona_mode: Optional[str] = None,
     ) -> Dict[str, Any]:
         if use_persona is not None:
             self._assistant_use_persona = bool(use_persona)
@@ -1591,10 +1655,19 @@ class SecretaryService:
                     self.MEMORY_UNRESTRICTED_SETTING_KEY,
                     "true" if self._assistant_memory_unrestricted else "false",
                 )
+        if persona_mode is not None:
+            self._assistant_persona_mode = normalize_persona_mode(persona_mode)
+            if self._assistant_settings_enabled:
+                self._set_assistant_setting(
+                    self.PERSONA_MODE_SETTING_KEY,
+                    self._assistant_persona_mode,
+                )
         return {
             "use_persona": self._assistant_use_persona,
             "routing_debug": self._assistant_routing_debug,
             "memory_unrestricted": self._assistant_memory_unrestricted,
+            "persona_mode": self._assistant_persona_mode,
+            "persona_modes": self._available_persona_modes(),
         }
 
     def get_recent_assistant_history(self, limit: int = 60) -> List[Dict[str, Any]]:
@@ -3462,6 +3535,7 @@ class SecretaryService:
         self,
         prompt: str,
         use_persona: bool,
+        persona_mode: str,
         source: str,
         request_id: Optional[str],
         publish_user_event: bool,
@@ -3469,14 +3543,21 @@ class SecretaryService:
         started = datetime.now()
         cleaned_prompt, file_refs = self._extract_file_references(prompt)
         prompt_for_llm = cleaned_prompt or (prompt or "")
+        resolved_persona_mode = normalize_persona_mode(persona_mode)
         base_system_context: Optional[str] = None
         if use_persona:
             manager = self._get_persona_manager()
-            base_system_context = manager.get_system_instruction()
+            base_system_context = self._compose_mode_aware_persona_instruction(
+                manager=manager,
+                mode_id=resolved_persona_mode,
+            )
 
         context_parts: List[str] = []
         if base_system_context:
             context_parts.append(base_system_context)
+        mode_overlay = self._compose_persona_mode_overlay(resolved_persona_mode)
+        if mode_overlay:
+            context_parts.append(mode_overlay)
 
         onboarding_context = self._build_onboarding_profile_context()
         if onboarding_context:
@@ -3522,6 +3603,7 @@ class SecretaryService:
                 "chars": len(response_text),
                 "source": "quick_automation",
                 "use_persona": use_persona,
+                "persona_mode": resolved_persona_mode,
                 "interrupted": False,
                 "prompt_used": prompt_for_llm,
             }
@@ -3545,6 +3627,7 @@ class SecretaryService:
                 "chars": len(response_text),
                 "source": "quick_automation",
                 "use_persona": use_persona,
+                "persona_mode": resolved_persona_mode,
                 "interrupted": False,
                 "prompt_used": prompt_for_llm,
             }
@@ -3585,6 +3668,7 @@ class SecretaryService:
                 "chars": len(response_text),
                 "source": source,
                 "use_persona": use_persona,
+                "persona_mode": resolved_persona_mode,
                 "interrupted": False,
                 "prompt_used": prompt_for_llm,
             }
@@ -3747,6 +3831,7 @@ class SecretaryService:
             "chars": len(response_text),
             "source": source,
             "use_persona": use_persona,
+            "persona_mode": resolved_persona_mode,
             "interrupted": interrupted,
             "prompt_used": prompt_for_llm,
         }
@@ -3798,6 +3883,7 @@ class SecretaryService:
         self,
         prompt: str,
         use_persona: Optional[bool] = None,
+        persona_mode: Optional[str] = None,
         source: str = "gui",
         request_id: Optional[str] = None,
         publish_user_event: bool = True,
@@ -3807,6 +3893,9 @@ class SecretaryService:
             raise ValueError("Prompt is required.")
 
         resolved_use_persona = self._assistant_use_persona if use_persona is None else bool(use_persona)
+        resolved_persona_mode = (
+            self._assistant_persona_mode if persona_mode is None else normalize_persona_mode(persona_mode)
+        )
         request_source = source if source in ("gui", "voice") else "gui"
 
         with self._assistant_lock:
@@ -3828,6 +3917,7 @@ class SecretaryService:
             result = self._run_assistant_request(
                 prompt=clean_prompt,
                 use_persona=resolved_use_persona,
+                persona_mode=resolved_persona_mode,
                 source=request_source,
                 request_id=request_id,
                 publish_user_event=publish_user_event,
@@ -4210,7 +4300,7 @@ class SecretaryService:
             "desktop.right_click, desktop.double_click, desktop.scroll, desktop.move_to_color_target, "
             "desktop.move_to_corner_color, desktop.move_to_text_target, desktop.move_to_icon_target, "
             "desktop.move_to_shape_hint, desktop.take_screenshot, desktop.open_file, desktop.close_application, "
-            "desktop.set_volume, desktop.stop_music, desktop.create_directory, desktop.copy, desktop.paste, "
+            "desktop.set_volume, desktop.stop_music, desktop.play_music, desktop.create_directory, desktop.take_picture, desktop.copy, desktop.paste, "
             "desktop.cut, desktop.select_all). "
             f"Tool: {tool or 'desktop'} Action: {action} Params: {json.dumps(params)}"
         )
@@ -4878,6 +4968,103 @@ class SecretaryService:
         system_context = self._automation_llm_system_context()
         return client.generate_text(prompt=prompt, system_context=system_context)
 
+    def _llm_parse_music_command(self, prompt: str) -> Optional[Dict[str, Any]]:
+        """
+        Use local LLM to intelligently parse complex music commands.
+        Returns a structured command dict or None if not a music command.
+        """
+        lowered = (prompt or "").lower()
+        
+        # Quick check: is this likely a music-related command?
+        music_keywords = (
+            "play", "start", "resume", "pause", "stop", "music", "playlist",
+            "song", "album", "track", "spotify", "apple music", "pandora",
+            "soundcloud", "mix", "station", "radio"
+        )
+        if not any(kw in lowered for kw in music_keywords):
+            return None
+        
+        # Use local LLM to parse the command
+        if not hasattr(self, "local_llm") or self.local_llm is None:
+            return None
+        
+        parse_prompt = f'''Parse this music command and extract the action and parameters.
+
+Command: "{prompt}"
+
+Return ONLY a JSON object with these fields (omit fields that aren't specified):
+- "action": "play" | "pause" | "stop" | "skip" | "previous"
+- "application": the music app name (e.g., "Spotify", "Music", "Apple Music")
+- "playlist": playlist name if mentioned
+- "song": song name if mentioned
+- "artist": artist name if mentioned
+- "album": album name if mentioned
+- "query": general search query if the content type is unclear
+
+Examples:
+- "open spotify and play mind over matter playlist" -> {{"action": "play", "application": "Spotify", "playlist": "mind over matter"}}
+- "play lofi beats on spotify" -> {{"action": "play", "application": "Spotify", "query": "lofi beats"}}
+- "start my workout playlist" -> {{"action": "play", "playlist": "workout"}}
+
+Return ONLY the JSON, no explanation.'''
+
+        try:
+            chunks = []
+            for chunk in self.local_llm.generate_response(
+                parse_prompt,
+                system_context="You are a JSON parser. Return only valid JSON, no markdown or explanation.",
+                history=None,
+                cancel_event=None,
+            ):
+                chunks.append(chunk)
+                if len("".join(chunks)) > 500:
+                    break
+            
+            response = "".join(chunks).strip()
+            
+            # Extract JSON from response (handle markdown code blocks)
+            if "```" in response:
+                match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", response, re.DOTALL)
+                if match:
+                    response = match.group(1)
+            
+            # Try to parse as JSON
+            parsed = json.loads(response)
+            
+            if not isinstance(parsed, dict):
+                return None
+            
+            action = parsed.get("action", "play")
+            
+            # Build the automation command
+            params = {}
+            if parsed.get("application"):
+                params["application"] = self._normalize_app_name(parsed["application"])
+            if parsed.get("playlist"):
+                params["playlist"] = parsed["playlist"]
+            if parsed.get("song"):
+                params["query"] = parsed["song"]
+            if parsed.get("artist"):
+                params["query"] = parsed.get("query", "") + " " + parsed["artist"]
+            if parsed.get("album"):
+                params["query"] = parsed.get("query", "") + " " + parsed["album"]
+            if parsed.get("query") and "query" not in params:
+                params["query"] = parsed["query"]
+            
+            # Clean up query
+            if params.get("query"):
+                params["query"] = params["query"].strip()
+            
+            if action == "play":
+                return {"tool": "desktop", "action": "play_music", "params": params}
+            elif action in ("pause", "stop"):
+                return {"tool": "desktop", "action": "stop_music", "params": params}
+            
+            return None
+            
+        except Exception:
+            return None
+
     @staticmethod
     def _normalize_app_name(name: str) -> str:
         m = {
@@ -4891,6 +5078,8 @@ class SecretaryService:
             "finder": "Finder",
             "system settings": "System Settings",
             "activity monitor": "Activity Monitor",
+            "photo booth": "Photo Booth",
+            "photobooth": "Photo Booth",
         }
         lowered = (name or "").strip().lower()
         return m.get(lowered, name.strip())
@@ -4906,6 +5095,7 @@ class SecretaryService:
             "finder",
             "system settings",
             "activity monitor",
+            "photo booth",
         }
         return (name or "").strip().lower() in known
 
@@ -5062,6 +5252,65 @@ class SecretaryService:
                 {"tool": "desktop", "action": "stop_music", "params": {"application": normalized}},
             ]
 
+        # "open photo booth and take a picture" / "open photo booth and take a photo"
+        m_open_and_picture = re.search(
+            r"^\s*open\s+(.+?)\s+(?:and|then|,)\s+(?:take|capture|snap)\s+(?:a\s+)?(?:picture|photo|selfie|image|pic)\b",
+            effective_raw,
+            flags=re.IGNORECASE,
+        )
+        if m_open_and_picture:
+            app_name = str(m_open_and_picture.group(1) or "").strip().strip('"').strip("'").strip()
+            if app_name:
+                app_name = _clean_phrase_tail(app_name)
+                normalized = self._normalize_app_name(app_name)
+                if normalized:
+                    return [
+                        {"tool": "open_app", "arguments": {"application": normalized}},
+                        {"tool": "desktop", "action": "take_picture", "params": {"application": normalized}},
+                    ]
+
+        # "open spotify and start mind over matter playlist" / "open spotify and play X"
+        # Enhanced pattern that captures playlist/song/album names
+        m_open_and_play_content = re.search(
+            r"^\s*open\s+(.+?)\s+(?:and|then|,)\s+(?:start|play|resume|put\s+on)\s+"
+            r"(?:the\s+)?(?:(?:my\s+)?(.+?)\s+(?:playlist|album|song|track|mix|station|radio)|music)\s*$",
+            effective_raw,
+            flags=re.IGNORECASE,
+        )
+        if m_open_and_play_content:
+            app_name = str(m_open_and_play_content.group(1) or "").strip().strip('"').strip("'").strip()
+            content_name = str(m_open_and_play_content.group(2) or "").strip().strip('"').strip("'").strip()
+            if app_name:
+                app_name = _clean_phrase_tail(app_name)
+                normalized = self._normalize_app_name(app_name)
+                if normalized:
+                    params = {"application": normalized}
+                    if content_name:
+                        params["playlist"] = content_name
+                    return [
+                        {"tool": "open_app", "arguments": {"application": normalized}},
+                        {"tool": "desktop", "action": "play_music", "params": params},
+                    ]
+
+        # "open spotify and start music" / "open spotify and play music" (simple case)
+        m_open_and_play = re.search(
+            r"^\s*open\s+(.+?)\s+(?:and|then|,)\s+(?:start|play|resume)\s+(?:the\s+)?music\b",
+            effective_raw,
+            flags=re.IGNORECASE,
+        )
+        if m_open_and_play:
+            app_name = str(m_open_and_play.group(1) or "").strip().strip('"').strip("'").strip()
+            if not app_name:
+                return None
+            app_name = _clean_phrase_tail(app_name)
+            normalized = self._normalize_app_name(app_name)
+            if not normalized:
+                return None
+            return [
+                {"tool": "open_app", "arguments": {"application": normalized}},
+                {"tool": "desktop", "action": "play_music", "params": {"application": normalized}},
+            ]
+
         m_open_window_search = re.search(
             r"^\s*open\s+(.+?)\s+(?:and|then|,)\s+(?:open\s+)?(?:a\s+)?new\s+window\s+"
             r"(?:and|then|,)\s*(?:search\s+for|search|look\s+up)\s+(.+?)\s*$",
@@ -5213,6 +5462,58 @@ class SecretaryService:
                 app = self._normalize_app_name(app)
                 return {"tool": "desktop", "action": "stop_music", "params": {"application": app}}
             return {"tool": "desktop", "action": "stop_music", "params": {}}
+        
+        # "play X playlist", "start X album", "play X on spotify"
+        # Enhanced pattern for playing specific content
+        m_play_content = re.search(
+            r"(?:^|\b)(?:play|start|put\s+on)\s+(?:the\s+)?(?:my\s+)?(.+?)\s+"
+            r"(?:playlist|album|song|track|mix|station|radio)"
+            r"(?:\s+(?:in|on|from)\s+(.+?))?$",
+            effective_raw,
+            flags=re.IGNORECASE,
+        )
+        if m_play_content:
+            content_name = str(m_play_content.group(1) or "").strip().strip('"').strip("'").strip()
+            app = str(m_play_content.group(2) or "").strip().strip('"').strip("'").strip()
+            if content_name:
+                # local tail-cleaning (avoid nested helper scoping issues in type checkers)
+                for tail in (" now", " please", " pls", " plz", " thanks", " thank you"):
+                    if content_name.lower().endswith(tail):
+                        content_name = content_name[: -len(tail)].rstrip()
+                params = {"playlist": content_name}
+                if app:
+                    params["application"] = self._normalize_app_name(app)
+                return {"tool": "desktop", "action": "play_music", "params": params}
+        
+        # "play music", "start music", "resume music"
+        m_play_music = re.search(
+            r"(?:^|\b)(?:play|start|resume)\s+(?:the\s+)?music(?:\s+(?:in|on)\s+(.+))?$",
+            effective_raw,
+            flags=re.IGNORECASE,
+        )
+        if m_play_music:
+            app = str(m_play_music.group(1) or "").strip().strip('"').strip("'").strip()
+            if app:
+                app = self._normalize_app_name(app)
+                return {"tool": "desktop", "action": "play_music", "params": {"application": app}}
+            return {"tool": "desktop", "action": "play_music", "params": {}}
+
+        # "take a picture", "take a photo", "capture a photo", "snap a selfie"
+        m_take_picture = re.search(
+            r"(?:^|\b)(?:take|capture|snap)\s+(?:a\s+)?(?:picture|photo|selfie|image|pic)"
+            r"(?:\s+(?:with|using|in|on|from)\s+(.+?))?$",
+            effective_raw,
+            flags=re.IGNORECASE,
+        )
+        if m_take_picture:
+            app = str(m_take_picture.group(1) or "").strip().strip('"').strip("'").strip()
+            if app:
+                for tail in (" now", " please", " pls", " plz", " thanks", " thank you"):
+                    if app.lower().endswith(tail):
+                        app = app[: -len(tail)].rstrip()
+                app = self._normalize_app_name(app)
+            return {"tool": "desktop", "action": "take_picture", "params": {"application": app} if app else {}}
+
         # volume
         m = re.search(r"(set|change)\s+volume\s+(to\s+)?(\d{1,3})\s*%?", effective_lower)
         if m:
@@ -5498,6 +5799,13 @@ class SecretaryService:
                 "action": "create_directory", 
                 "params": {"name": dir_name, "path": path}
             }
+        
+        # LLM-based intelligent fallback for complex music commands
+        # This catches commands that regex patterns can't handle
+        llm_music_result = self._llm_parse_music_command(raw)
+        if llm_music_result:
+            return llm_music_result
+        
         return None
 
     @staticmethod
@@ -5515,7 +5823,7 @@ class SecretaryService:
             "desktop.move_to_text_target(text,click,corner,color), desktop.move_to_icon_target(name,corner,click), "
             "desktop.move_to_shape_hint(shape,corner,click), desktop.take_screenshot(open,path), "
             "desktop.open_file(path), desktop.close_application(application), desktop.set_volume(level|delta), "
-            "desktop.stop_music(application optional), desktop.create_directory(name,path), desktop.copy(), desktop.paste(), "
+            "desktop.stop_music(application optional), desktop.play_music(application optional, playlist optional, query optional), desktop.create_directory(name,path), desktop.copy(), desktop.paste(), "
             "desktop.cut(), desktop.select_all(). "
             "Do not invent unknown tools/actions. Do not include markdown or prose outside JSON."
         )
@@ -5527,6 +5835,9 @@ class SecretaryService:
             "If the user asks to open, close, exit, or quit an app, return the appropriate open_app or desktop.close_application command. "
             "If the user mentions volume up/down or set volume, return desktop.set_volume. "
             "If the user asks to stop or pause music, return desktop.stop_music with optional application name. "
+            "If the user asks to play, start, or resume music, return desktop.play_music with optional application name. "
+            "If the user mentions a specific playlist, album, song, or artist, include it in the 'playlist' or 'query' parameter. "
+            "Example: play mind over matter playlist on spotify -> {\"tool\":\"desktop\",\"action\":\"play_music\",\"params\":{\"application\":\"Spotify\",\"playlist\":\"mind over matter\"}}. "
             "If the user asks to create a folder or directory, return desktop.create_directory. "
             "If the user asks to move or drag the mouse, or scroll, or perform copy/paste, return the matching desktop action. "
             "If the user refers to an icon or element category (e.g., 'apple icon', 'settings icon', 'close icon', 'picture in picture video', 'pip video', 'mini player', 'date', 'calendar', 'time', 'clock'), prefer desktop.move_to_icon_target with params {\"name\":\"...\",\"corner\":\"top_left|top_right|bottom_left|bottom_right\",\"click\":true/false}. "
@@ -5561,6 +5872,10 @@ class SecretaryService:
             '{"tool":"desktop","action":"set_volume","params":{"level":75}}\n'
             '{"tool":"desktop","action":"stop_music","params":{"application":"Spotify"}}\n'
             '{"tool":"desktop","action":"stop_music","params":{}}\n'
+            '{"tool":"desktop","action":"play_music","params":{"application":"Spotify"}}\n'
+            '{"tool":"desktop","action":"play_music","params":{}}\n'
+            '{"tool":"desktop","action":"play_music","params":{"application":"Spotify","playlist":"mind over matter"}}\n'
+            '{"tool":"desktop","action":"play_music","params":{"query":"lofi beats"}}\n'
             '{"tool":"desktop","action":"create_directory","params":{"name":"FolderName","path":"~/Desktop"}}\n'
             '{"tool":"desktop","action":"copy","params":{}}\n'
             '{"tool":"desktop","action":"paste","params":{}}\n'
@@ -5629,7 +5944,7 @@ class SecretaryService:
         if tool == "desktop":
             if not action:
                 return False, [
-                    "Which desktop action: type_text, click_at, press_hotkey, move_mouse, drag_mouse, right_click, double_click, scroll, take_screenshot, open_file, close_application, set_volume, stop_music, create_directory, copy, paste, cut, select_all?"
+                    "Which desktop action: type_text, click_at, press_hotkey, move_mouse, drag_mouse, right_click, double_click, scroll, take_screenshot, open_file, close_application, set_volume, stop_music, play_music, create_directory, copy, paste, cut, select_all?"
                 ]
             if action == "move_to_icon_target":
                 icon_name = str(params.get("name", "")).strip()
@@ -5730,6 +6045,8 @@ class SecretaryService:
                 return True, []
             if action == "stop_music":
                 return True, []
+            if action == "play_music":
+                return True, []
             if action == "create_directory":
                 name = str(params.get("name", "")).strip()
                 if not name:
@@ -5740,7 +6057,7 @@ class SecretaryService:
             return False, [
                 "Unsupported desktop action '"
                 + action
-                + "'. Choose type_text, click_at, press_hotkey, move_mouse, drag_mouse, right_click, double_click, scroll, take_screenshot, open_file, close_application, set_volume, stop_music, create_directory, copy, paste, cut, select_all."
+                + "'. Choose type_text, click_at, press_hotkey, move_mouse, drag_mouse, right_click, double_click, scroll, take_screenshot, open_file, close_application, set_volume, stop_music, play_music, create_directory, copy, paste, cut, select_all."
             ]
 
         return False, [f"Unsupported tool '{tool}'. Choose open_app, browser, or desktop."]

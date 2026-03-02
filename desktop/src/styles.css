@@ -332,6 +332,33 @@ input, textarea {
   color: var(--amber);
 }
 
+.assistant-mode-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 11px;
+  color: var(--dim);
+}
+
+.assistant-mode-label {
+  color: var(--amber);
+  letter-spacing: 0.08em;
+}
+
+.assistant-mode-select {
+  border: 1px solid var(--seam);
+  background-color: var(--coal);
+  color: var(--bright);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 3px 6px;
+}
+
+.assistant-mode-description {
+  color: var(--dim);
+  font-size: 10px;
+}
+
 /* Settings Drawer */
 .settings-drawer {
   position: absolute;

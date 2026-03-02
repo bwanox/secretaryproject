@@ -123,6 +123,7 @@ class SecretaryBridge:
         return self.service.set_assistant_options(
             use_persona=params.get("use_persona"),
             routing_debug=params.get("routing_debug"),
+            persona_mode=params.get("persona_mode"),
         )
 
     def _handle_assistant_interrupt(self, _params: Dict[str, Any]) -> Dict[str, Any]:
@@ -227,6 +228,7 @@ class SecretaryBridge:
     def _handle_ask_secretary(self, params: Dict[str, Any]) -> Dict[str, Any]:
         prompt = str(params.get("prompt", ""))
         use_persona = params.get("use_persona")
+        persona_mode = params.get("persona_mode")
         source = str(params.get("source", "gui"))
         request_id = params.get("request_id")
         if request_id is not None:
@@ -234,6 +236,7 @@ class SecretaryBridge:
         return self.service.ask_secretary(
             prompt=prompt,
             use_persona=use_persona,
+            persona_mode=persona_mode,
             source=source,
             request_id=request_id,
             publish_user_event=bool(params.get("publish_user_event", True)),

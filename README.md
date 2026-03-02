@@ -137,6 +137,9 @@ SECRETARY_YOLO_MAX_BOXES=20             # Maximum detection boxes
 
 # Color Detection
 SECRETARY_CORNER_COLOR_MIN_SCORE=55     # Minimum color match score
+
+# Smart Fallback System
+SMART_FALLBACK_ENABLED=true             # Enable intelligent fallback for failed actions
 ```
 
 #### Memory & Context Settings
@@ -146,6 +149,15 @@ ASSISTANT_MEMORY_USER=default
 ASSISTANT_MEMORY_SUMMARY_INTERVAL=8
 ASSISTANT_MEMORY_SUMMARY_MAX_CHARS=900
 ASSISTANT_SEMANTIC_MEMORY_ENABLED=true
+
+# 3-Lane Memory System
+OLLAMA_EMBED_MODEL=nomic-embed-text     # Embedding model (nomic-embed-text, mxbai-embed-large, all-minilm)
+OLLAMA_EMBED_SIZE=768                   # Embedding dimension (must match model)
+MEMORY_RAW_RETENTION_HOURS=168          # Raw lane retention (default: 7 days)
+MEMORY_BUDGET_IDENTITY=2                # Max identity/profile memories to retrieve
+MEMORY_BUDGET_FACTS=3                   # Max task-relevant facts to retrieve
+MEMORY_BUDGET_CONVERSATION=1            # Max recent conversation snippets
+MEMORY_BUDGET_MAX_CHARS=2000            # Max total characters for memory context
 
 # Context Window
 ASSISTANT_CONTEXT_WINDOW=32             # Chat history window
@@ -230,7 +242,13 @@ secretaryproject/
 │   │   ├── engine.py            # Persona management
 │   │   ├── models.py            # Personality models
 │   │   └── behavior_loop.py     # Behavior generation
-│   ├── episodic/                # Memory system
+│   ├── memory/                  # 3-Lane Memory System
+│   │   ├── models.py            # Memory data models
+│   │   ├── embeddings.py        # Ollama embedding provider
+│   │   ├── lanes.py             # Raw/Fact/Summary lane managers
+│   │   ├── retrieval.py         # Budgeted memory retrieval
+│   │   └── summarizer.py        # Session/daily summarization
+│   ├── episodic/                # Episode tracking
 │   │   ├── manager.py           # Episode management
 │   ├── privacy/                 # Privacy and security
 │   │   ├── identity_store.py    # Identity management
@@ -239,7 +257,7 @@ secretaryproject/
 │   ├── core/                    # Core utilities
 │   │   └── event_bus.py         # Event system
 │   ├── llm_client.py            # LLM client abstraction
-│   ├── memory_manager.py        # Memory management
+│   ├── memory_manager.py        # Legacy memory management
 │   └── vector_store.py          # Vector store interface
 ├── desktop/                     # Electron + React GUI
 │   ├── electron/               # Electron main process
@@ -301,15 +319,164 @@ npm run dist       # Package for distribution
 - **Fallback**: Google Gemini for cloud processing
 - **Context Management**: Configurable window sizes and memory integration
 
+**3-Lane Memory Architecture:**
+
+The memory system uses a three-lane architecture for efficient context management:
+
+```
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                           MEMORY SYSTEM FLOW                                │
+├─────────────────────────────────────────────────────────────────────────────┤
+│                                                                             │
+│  User Input ──┬──────────────────────────────────────────────────────────┐  │
+│               │                                                          │  │
+│               ▼                                                          │  │
+│  ┌─────────────────────┐                                                 │  │
+│  │     RAW LANE        │  Immutable chat events                          │  │
+│  │  (7-day retention)  │  • Session-grouped                              │  │
+│  │                     │  • Source tracking                              │  │
+│  └──────────┬──────────┘                                                 │  │
+│             │                                                            │  │
+│             │ Summarization Triggers:                                    │  │
+│             │ • Session end / Inactivity (30 min)                        │  │
+│             │ • Daily digest (3 AM)                                      │  │
+│             ▼                                                            │  │
+│  ┌─────────────────────┐    ┌─────────────────────┐                      │  │
+│  │    FACT LANE        │    │   SUMMARY LANE      │                      │  │
+│  │   (Persistent)      │    │   (Persistent)      │                      │  │
+│  │                     │    │                     │                      │  │
+│  │ • confidence: 0-1   │    │ • Session summaries │                      │  │
+│  │ • last_seen         │    │ • Daily digests     │                      │  │
+│  │ • source_refs[]     │    │ • Profile summary   │                      │  │
+│  │ • expires_at        │    │                     │                      │  │
+│  │ • categories[]      │    │                     │                      │  │
+│  └──────────┬──────────┘    └──────────┬──────────┘                      │  │
+│             │                          │                                 │  │
+│             └────────────┬─────────────┘                                 │  │
+│                          │                                               │  │
+│                          ▼                                               │  │
+│             ┌─────────────────────────────┐                              │  │
+│             │    BUDGETED RETRIEVER       │                              │  │
+│             │                             │                              │  │
+│             │  Budget Allocation:         │                              │  │
+│             │  • 1-2 identity/profile     │                              │  │
+│             │  • 2-3 task-relevant facts  │                              │  │
+│             │  • 1 recent conversation    │                              │  │
+│             │  • Max 2000 chars total     │                              │  │
+│             └──────────────┬──────────────┘                              │  │
+│                            │                                             │  │
+│                            ▼                                             │  │
+│             ┌─────────────────────────────┐                              │  │
+│             │      LLM CONTEXT            │◄─────────────────────────────┘  │
+│             │   (System Prompt)           │                                 │
+│             └─────────────────────────────┘                                 │
+│                                                                             │
+└─────────────────────────────────────────────────────────────────────────────┘
+```
+
+| Lane | Purpose | Retention | Key Features |
+|------|---------|-----------|--------------|
+| **Raw** | Chat events | Short (7 days default) | Immutable, session-grouped, source tracking |
+| **Fact** | Canonical facts | Persistent | Confidence scores, expiry dates, source refs |
+| **Summary** | Condensed context | Persistent | Session/daily/profile summaries |
+
+**Lane Details:**
+
+- **Raw Lane**: Stores immutable chat events with short retention. Automatically cleaned up after summarization.
+- **Fact Lane**: Stores canonical facts with:
+  - `confidence`: 0.0-1.0 reliability score (boosted on reconfirmation)
+  - `last_seen`: Timestamp of last reference
+  - `source_refs`: List of raw memory IDs that contributed
+  - `expires_at`: Optional expiration for time-sensitive facts
+  - `categories`: Semantic categories (identity, preferences, goals, work, etc.)
+- **Summary Lane**: Stores three types of summaries:
+  - Session summaries (triggered on session end or inactivity)
+  - Daily digests (scheduled daily consolidation)
+  - Profile summaries (rolling user profile from identity facts)
+
+**Summarization Triggers:**
+- Session end (explicit or inactivity-based)
+- Topic shift / inactivity window (configurable, default 30 min)
+- Daily scheduled digest (configurable hour, default 3 AM)
+
+**Budgeted Retrieval Policy:**
+
+Memory retrieval follows a strict budget to keep context concise:
+
+```
+1-2 identity/profile memories (who is the user)
+2-3 task/context-relevant facts (relevant to current query)
+1   recent conversational snippet (continuity)
+```
+
+Configure via environment variables:
+```bash
+MEMORY_BUDGET_IDENTITY=2
+MEMORY_BUDGET_FACTS=3
+MEMORY_BUDGET_CONVERSATION=1
+MEMORY_BUDGET_MAX_CHARS=2000
+```
+
+**Ollama Embeddings:**
+
+The memory system uses real vector embeddings via Ollama (with hash-based fallback):
+
+```bash
+# Configure embedding model
+OLLAMA_EMBED_MODEL=nomic-embed-text  # Default, 768 dimensions
+# Alternatives: mxbai-embed-large (1024d), all-minilm (384d)
+```
+
+**Usage Example:**
+```python
+from app.memory import MemorySystem
+
+# Initialize
+memory = MemorySystem(user_key="user123")
+
+# Record chat messages (automatically session-grouped)
+memory.record_message(role="user", content="My name is Alice")
+memory.record_message(role="assistant", content="Nice to meet you, Alice!")
+
+# Add explicit facts
+memory.add_fact(
+    content="User prefers dark mode",
+    categories=["preferences"],
+    importance=5,
+)
+
+# Retrieve context for LLM prompt
+context = memory.get_context_for_prompt(
+    query="What theme should I use?",
+    system_instructions="You are a helpful assistant.",
+)
+# Returns: { system_context, history, memory_context }
+
+# End session (triggers summarization)
+memory.end_session()
+```
+
 **Episodic Memory:**
 - **Vector Storage**: Qdrant for semantic search
 - **Memory Types**: Chat conversations, facts, summaries
 - **Privacy Controls**: Unrestricted mode for sensitive data
 - **Semantic Search**: Context-aware memory retrieval
 
+**Memory Module Structure:**
+```
+app/memory/
+├── __init__.py      # Exports MemorySystem high-level interface
+├── models.py        # Data models: RawMemory, FactMemory, SummaryMemory, RetrievalBudget
+├── embeddings.py    # Ollama embedding provider with hash-based fallback
+├── lanes.py         # Lane managers: RawLane, FactLane, SummaryLane
+├── retrieval.py     # BudgetedRetriever and ContextBuilder
+└── summarizer.py    # MemorySummarizer and SummarizationScheduler
+```
+
 **Persona Engine:**
 - **Big Five Model**: Openness, Conscientiousness, Extraversion, Agreeableness, Neuroticism
 - **Behavioral Modifiers**: Verbosity, tone, risk tolerance
+- **Persona Overlays**: Optional conversation modes on top of base persona (`default`, `friend`, `coach`, `therapist`, `teacher`)
 - **Dynamic Generation**: Real-time system instruction creation
 - **Single Mapping Source**: One shared trait-to-instruction mapper is used across service, UI preview, and engine
 - **Stable Adaptation**: Adaptive trait updates use smoothing, cooldown, and hourly caps to avoid abrupt personality swings
@@ -373,7 +540,7 @@ npm run dist       # Package for distribution
 - **Keyboard Input**: Text typing, hotkeys, shortcuts
 - **Reliable Symbol Input**: URL/symbol-heavy typing auto-falls back to clipboard paste to avoid keyboard-layout corruption
 - **Application Launch**: App opening and management
-- **Media Control**: Pause/stop active music playback (global or app-specific)
+- **Media Control**: Play/pause/stop active music playback (global or app-specific)
 - **Browser Automation**: Navigation, form filling, scraping
 - **Screen Capture**: Screenshot and analysis
 - **Color Detection**: Pixel-based targeting
@@ -389,6 +556,52 @@ When a direct single-command automation plan fails, Secretary now attempts a fal
 - **Compound Quick Commands**: Handles multi-action requests like `open spotify and stop music` without waiting for LLM planning.
 - **Intent-Based Browser Planning**: Browser commands are inferred from intent (new window/search/site/first result) instead of requiring exact phrasing.
 - **Browser-App Respect**: Commands like `open safari and search ...` execute inside the requested browser instead of defaulting to Playwright Chromium.
+
+### Smart Fallback System (Phase 3)
+
+When primary automation methods fail, the **LLM-First Smart Fallback Engine** intelligently plans recovery:
+
+**How It Works:**
+1. **Primary Action Fails** → Capture error context
+2. **LLM Plans Recovery** → Analyze failure, generate optimal recovery plan
+3. **Execute LLM Plan** → Try each LLM-suggested approach
+4. **Heuristic Fallback** → If LLM unavailable, use predefined strategies
+
+**LLM-Planned Recovery:**
+The LLM receives full context including:
+- Failed action and parameters
+- Error message
+- System capabilities (AppleScript, URL schemes, shortcuts, AI vision)
+- It generates a prioritized list of alternative approaches
+
+**Example LLM Plan for "play music in Spotify":**
+```json
+[
+  {"strategy": "applescript", "command": "tell application \"Spotify\" to play", "reason": "Direct control"},
+  {"strategy": "url_scheme", "command": "spotify:", "reason": "Opens/focuses Spotify"},
+  {"strategy": "ai_vision", "vision_prompt": "Find the large green play button", "reason": "Visual fallback"}
+]
+```
+
+**Available Strategies:**
+| Strategy | Description |
+|----------|-------------|
+| `applescript` | Direct macOS app control |
+| `url_scheme` | Deep links (spotify:, music://, zoommtg://) |
+| `keyboard_shortcut` | System hotkeys |
+| `ai_vision` | Screenshot analysis + click |
+| `spotlight` | macOS Spotlight search |
+| `terminal` | Shell commands |
+| `media_key` | Hardware media controls |
+
+**Supported URL Schemes:**
+- Spotify, Apple Music, Safari, Chrome, Slack, Zoom, VS Code, Terminal, Notes, Reminders, Calendar, Maps, Messages, FaceTime
+
+**Configuration:**
+```bash
+SMART_FALLBACK_ENABLED=true    # Enable/disable smart fallback (default: true)
+SECRETARY_VISION_ENABLED=true  # Required for AI Vision fallback
+```
 
 ### Intelligent Cursor Navigation (Phase 1)
 
@@ -412,13 +625,16 @@ Typical result messages now include verification hints such as `hover_ok=true/fa
 Recent persona-system improvements:
 
 - **Single Instruction Mapper**: One shared trait-to-instruction generator now powers engine output, service preview, and control-panel preview.
+- **Mode Overlays**: Conversation modes (`friend`, `coach`, `therapist`, `teacher`) are applied as overlay instructions and optional trait nudges.
 - **Smoothed Trait Adaptation**: Live trait updates now use confidence-weighted EMA smoothing to reduce noisy jumps.
 - **Cooldown Protection**: Rapid back-to-back trait writes are throttled with a per-trait cooldown window.
 - **Hourly Drift Cap**: A per-trait hourly absolute-change budget prevents runaway personality drift.
+- **Persistent Mode Selection**: Active conversation mode is stored in assistant settings and restored on restart.
 - **Event-Driven Signals**: Runtime events (`user_spoke`, `llm_replied`, `action_executed`) now feed adaptive persona signals.
 - **Behavior Analyzer Lifecycle**: Analyzer starts/stops with the event bus and is rebound safely when persona user changes.
 - **Sentiment Hooks**: Positive/negative text signals from user and assistant replies can influence persona adjustment.
 - **Thread-Safe Writes**: Trait persistence updates are lock-protected to avoid concurrent write races.
+- **UI Controls**: Mode switcher is available in both Assistant and Settings views for fast role changes.
 
 ## 🛠️ Development Guide
 

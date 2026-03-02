@@ -1,0 +1,243 @@
+"""
+Memory lane data models for the 3-lane architecture:
+- Raw lane: immutable chat events with short retention
+- Fact lane: canonical facts with confidence, last_seen, source_refs, optional expiry
+- Summary lane: session summaries, daily digests, rolling profile summaries
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime
+from enum import Enum
+from typing import Any, Dict, List, Optional
+import uuid
+
+
+class MemoryLane(str, Enum):
+    """Memory lane types."""
+    RAW = "raw"
+    FACT = "fact"
+    SUMMARY = "summary"
+
+
+class SummaryType(str, Enum):
+    """Summary subtypes for the summary lane."""
+    SESSION = "session"
+    DAILY_DIGEST = "daily_digest"
+    PROFILE = "profile"
+
+
+@dataclass
+class RawMemory:
+    """
+    Raw lane entry: immutable chat event.
+    Short retention policy - these are cleaned up after summarization.
+    """
+    id: str = field(default_factory=lambda: str(uuid.uuid4()))
+    user_key: str = "default"
+    role: str = "user"  # user, assistant, system
+    content: str = ""
+    source: str = "gui"  # gui, voice, memory
+    session_id: Optional[str] = None
+    created_at: datetime = field(default_factory=datetime.utcnow)
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "lane": MemoryLane.RAW.value,
+            "user_key": self.user_key,
+            "role": self.role,
+            "content": self.content,
+            "source": self.source,
+            "session_id": self.session_id,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "metadata": self.metadata,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> RawMemory:
+        created_at = data.get("created_at")
+        if isinstance(created_at, str):
+            try:
+                created_at = datetime.fromisoformat(created_at)
+            except Exception:
+                created_at = datetime.utcnow()
+        elif not isinstance(created_at, datetime):
+            created_at = datetime.utcnow()
+        return cls(
+            id=str(data.get("id") or uuid.uuid4()),
+            user_key=str(data.get("user_key", "default")),
+            role=str(data.get("role", "user")),
+            content=str(data.get("content", "")),
+            source=str(data.get("source", "gui")),
+            session_id=data.get("session_id"),
+            created_at=created_at,
+            metadata=data.get("metadata") or {},
+        )
+
+
+@dataclass
+class FactMemory:
+    """
+    Fact lane entry: canonical fact with confidence tracking.
+    - confidence: 0.0-1.0 score indicating reliability
+    - last_seen: timestamp of last reference/confirmation
+    - source_refs: list of raw memory IDs that contributed
+    - expires_at: optional expiration for time-sensitive facts
+    - categories: semantic categories (identity, preferences, etc.)
+    """
+    id: str = field(default_factory=lambda: str(uuid.uuid4()))
+    user_key: str = "default"
+    content: str = ""
+    confidence: float = 0.5
+    categories: List[str] = field(default_factory=list)
+    source_refs: List[str] = field(default_factory=list)
+    created_at: datetime = field(default_factory=datetime.utcnow)
+    last_seen: datetime = field(default_factory=datetime.utcnow)
+    expires_at: Optional[datetime] = None
+    importance: int = 0  # 0-10 scale
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def is_expired(self) -> bool:
+        if self.expires_at is None:
+            return False
+        return datetime.utcnow() > self.expires_at
+
+    def touch(self) -> None:
+        """Update last_seen timestamp."""
+        self.last_seen = datetime.utcnow()
+
+    def boost_confidence(self, delta: float = 0.1) -> None:
+        """Increase confidence when fact is reconfirmed."""
+        self.confidence = min(1.0, self.confidence + delta)
+        self.touch()
+
+    def add_source_ref(self, ref_id: str) -> None:
+        """Add a source reference if not already present."""
+        if ref_id and ref_id not in self.source_refs:
+            self.source_refs.append(ref_id)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "lane": MemoryLane.FACT.value,
+            "user_key": self.user_key,
+            "content": self.content,
+            "confidence": self.confidence,
+            "categories": self.categories,
+            "source_refs": self.source_refs,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "last_seen": self.last_seen.isoformat() if self.last_seen else None,
+            "expires_at": self.expires_at.isoformat() if self.expires_at else None,
+            "importance": self.importance,
+            "metadata": self.metadata,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> FactMemory:
+        def parse_dt(val: Any) -> Optional[datetime]:
+            if val is None:
+                return None
+            if isinstance(val, datetime):
+                return val
+            if isinstance(val, str):
+                try:
+                    return datetime.fromisoformat(val)
+                except Exception:
+                    return None
+            return None
+
+        return cls(
+            id=str(data.get("id") or uuid.uuid4()),
+            user_key=str(data.get("user_key", "default")),
+            content=str(data.get("content", "")),
+            confidence=float(data.get("confidence", 0.5)),
+            categories=list(data.get("categories") or []),
+            source_refs=list(data.get("source_refs") or []),
+            created_at=parse_dt(data.get("created_at")) or datetime.utcnow(),
+            last_seen=parse_dt(data.get("last_seen")) or datetime.utcnow(),
+            expires_at=parse_dt(data.get("expires_at")),
+            importance=int(data.get("importance", 0)),
+            metadata=data.get("metadata") or {},
+        )
+
+
+@dataclass
+class SummaryMemory:
+    """
+    Summary lane entry: session summary, daily digest, or rolling profile.
+    """
+    id: str = field(default_factory=lambda: str(uuid.uuid4()))
+    user_key: str = "default"
+    summary_type: SummaryType = SummaryType.SESSION
+    content: str = ""
+    session_id: Optional[str] = None
+    date_key: Optional[str] = None  # YYYY-MM-DD for daily digests
+    source_refs: List[str] = field(default_factory=list)  # IDs of raw/fact entries summarized
+    created_at: datetime = field(default_factory=datetime.utcnow)
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "lane": MemoryLane.SUMMARY.value,
+            "user_key": self.user_key,
+            "summary_type": self.summary_type.value,
+            "content": self.content,
+            "session_id": self.session_id,
+            "date_key": self.date_key,
+            "source_refs": self.source_refs,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "metadata": self.metadata,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> SummaryMemory:
+        created_at = data.get("created_at")
+        if isinstance(created_at, str):
+            try:
+                created_at = datetime.fromisoformat(created_at)
+            except Exception:
+                created_at = datetime.utcnow()
+        elif not isinstance(created_at, datetime):
+            created_at = datetime.utcnow()
+
+        summary_type_val = data.get("summary_type", "session")
+        try:
+            summary_type = SummaryType(summary_type_val)
+        except ValueError:
+            summary_type = SummaryType.SESSION
+
+        return cls(
+            id=str(data.get("id") or uuid.uuid4()),
+            user_key=str(data.get("user_key", "default")),
+            summary_type=summary_type,
+            content=str(data.get("content", "")),
+            session_id=data.get("session_id"),
+            date_key=data.get("date_key"),
+            source_refs=list(data.get("source_refs") or []),
+            created_at=created_at,
+            metadata=data.get("metadata") or {},
+        )
+
+
+@dataclass
+class RetrievalBudget:
+    """
+    Retrieval budget configuration for budgeted memory access.
+    Controls how many items from each category are retrieved.
+    """
+    identity_profile: int = 2  # 1-2 identity/profile memories
+    task_context_facts: int = 3  # 2-3 task/context-relevant facts
+    recent_conversation: int = 1  # 1 recent conversational snippet
+    max_total_chars: int = 2000  # Maximum total characters for context
+
+    def to_dict(self) -> Dict[str, int]:
+        return {
+            "identity_profile": self.identity_profile,
+            "task_context_facts": self.task_context_facts,
+            "recent_conversation": self.recent_conversation,
+            "max_total_chars": self.max_total_chars,
+        }

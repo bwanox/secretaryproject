@@ -27,6 +27,7 @@ _TOOLS: Dict[str, Dict[str, Any]] = {
             "close_application": {"risk": 0.55},
             "set_volume": {"risk": 0.5},
             "stop_music": {"risk": 0.45},
+            "play_music": {"risk": 0.45},
         },
     },
     "open_app": {

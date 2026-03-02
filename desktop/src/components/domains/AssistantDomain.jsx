@@ -8,6 +8,9 @@ function AssistantDomain({
   setPrompt,
   assistantBusy,
   conversation,
+  personaMode,
+  personaModes,
+  onSetPersonaMode,
   onSendPrompt,
   onInterrupt,
   onClearConversation,
@@ -23,6 +26,10 @@ function AssistantDomain({
   const [pickerQuery, setPickerQuery] = useState("");
   const [pickerLoading, setPickerLoading] = useState(false);
   const [pickerError, setPickerError] = useState("");
+  const availablePersonaModes = Array.isArray(personaModes) && personaModes.length > 0
+    ? personaModes
+    : [{ id: "default", label: "Default", description: "Balanced assistant behavior." }];
+  const activePersonaMode = availablePersonaModes.find((mode) => mode.id === personaMode) || availablePersonaModes[0];
 
   // Auto-scroll to bottom
   useEffect(() => {
@@ -149,6 +156,19 @@ function AssistantDomain({
           >
             [ATTACH DIR]
           </span>
+        </div>
+        <div className="assistant-mode-bar">
+          <span className="assistant-mode-label">MODE</span>
+          <select
+            className="assistant-mode-select"
+            value={personaMode || "default"}
+            onChange={(event) => onSetPersonaMode(event.target.value)}
+          >
+            {availablePersonaModes.map((mode) => (
+              <option key={mode.id} value={mode.id}>{mode.label}</option>
+            ))}
+          </select>
+          <span className="assistant-mode-description">{activePersonaMode?.description || ""}</span>
         </div>
 
         {pickerOpen && (

@@ -21,11 +21,44 @@ except Exception as exc:  # pragma: no cover - runtime environment dependent
     log_event = None
     DB_IMPORT_ERROR = exc
 
+try:
+    from app.automation.smart_fallback import (
+        SmartFallbackEngine,
+        ActionContext,
+        get_fallback_engine,
+    )
+    SMART_FALLBACK_AVAILABLE = True
+except Exception:
+    SMART_FALLBACK_AVAILABLE = False
+    SmartFallbackEngine = None
+    ActionContext = None
+    get_fallback_engine = None
+
+# Environment flag to enable/disable smart fallback
+SMART_FALLBACK_ENABLED = os.getenv("SMART_FALLBACK_ENABLED", "true").lower() in ("true", "1", "yes", "on")
+
+
 class ActionDispatcher:
     def __init__(self):
         self.browser = None
         self.desktop = DesktopController()
         self.governor = SafetyGovernor()
+        self._fallback_engine: Optional[Any] = None
+        self._init_fallback_engine()
+
+    def _init_fallback_engine(self) -> None:
+        """Initialize the smart fallback engine if available."""
+        if SMART_FALLBACK_AVAILABLE and SMART_FALLBACK_ENABLED:
+            try:
+                self._fallback_engine = get_fallback_engine()
+                self._fallback_engine.set_desktop_controller(self.desktop)
+            except Exception:
+                self._fallback_engine = None
+
+    def set_llm_generator(self, generator) -> None:
+        """Set LLM generator for smart fallback reasoning."""
+        if self._fallback_engine:
+            self._fallback_engine.set_llm_generator(generator)
 
     def dispatch(self, command: Dict[str, Any]) -> str:
         tool = command.get("tool")
@@ -159,6 +192,20 @@ class ActionDispatcher:
             return f"Unknown browser action: {action}"
 
     def _handle_desktop(self, action, params):
+        """Handle desktop action with smart fallback support."""
+        # Define primary action based on action type
+        primary_result = self._execute_desktop_action(action, params)
+        
+        # Check if primary action failed and smart fallback is available
+        if self._should_use_fallback(primary_result, action):
+            fallback_result = self._try_smart_fallback("desktop", action, params, primary_result)
+            if fallback_result:
+                return fallback_result
+        
+        return primary_result
+
+    def _execute_desktop_action(self, action, params):
+        """Execute the primary desktop action."""
         if action == "type_text":
             return self.desktop.type_text(params.get("text"), params.get("interval", 0.05))
         elif action == "click_at":
@@ -179,6 +226,17 @@ class ActionDispatcher:
             return self.desktop.create_directory(params.get("name"), params.get("path"))
         elif action == "stop_music":
             return self.desktop.stop_music(params.get("application"))
+        elif action == "play_music":
+            return self.desktop.play_music(
+                application=params.get("application"),
+                playlist=params.get("playlist"),
+                query=params.get("query"),
+            )
+        elif action == "take_picture":
+            return self.desktop.take_picture(
+                application=params.get("application"),
+                open_after=params.get("open", True) is not False,
+            )
         elif action == "move_to_color_target":
             return self.desktop.move_to_color_target(params.get("color"), params.get("click", False), params.get("tolerance", 40), params.get("min_area", 300))
         elif action == "move_to_corner_color":
@@ -209,6 +267,54 @@ class ActionDispatcher:
             return self.desktop.select_all()
         else:
             return f"Unknown desktop action: {action}"
+
+    def _should_use_fallback(self, result: str, action: str) -> bool:
+        """Check if we should try smart fallback based on result."""
+        if not self._fallback_engine:
+            return False
+        if not result:
+            return True
+        
+        result_lower = result.lower()
+        failure_indicators = [
+            "error", "failed", "denied", "not found", "unavailable",
+            "couldn't", "could not", "unable", "no controllable",
+            "unknown", "unsupported"
+        ]
+        return any(ind in result_lower for ind in failure_indicators)
+
+    def _try_smart_fallback(
+        self,
+        tool: str,
+        action: str,
+        params: dict,
+        original_error: str,
+    ) -> Optional[str]:
+        """Try smart fallback strategies for failed action."""
+        if not self._fallback_engine or not SMART_FALLBACK_AVAILABLE:
+            return None
+        
+        try:
+            context = ActionContext(
+                tool=tool,
+                action=action,
+                params=params or {},
+                original_error=original_error,
+            )
+            
+            # Define a no-op primary (since we already tried)
+            def already_failed():
+                return original_error
+            
+            result = self._fallback_engine.execute_with_fallback(context, already_failed)
+            
+            if result.success:
+                strategy_name = result.strategy_used.value if result.strategy_used else "fallback"
+                return f"{result.message} (via {strategy_name})"
+            
+            return None
+        except Exception:
+            return None
 
     def _describe_action(self, tool, action, params):
         if tool == "browser":
@@ -242,6 +348,16 @@ class ActionDispatcher:
                 if app:
                     return f"Stop music in {app}"
                 return "Stop active music playback"
+            if action == "play_music":
+                app = str(params.get("application", "") or "").strip()
+                if app:
+                    return f"Start music in {app}"
+                return "Start/resume music playback"
+            if action == "take_picture":
+                app = str(params.get("application", "") or "").strip()
+                if app:
+                    return f"Take a picture using {app}"
+                return "Take a picture using Photo Booth"
             if action == "move_to_color_target":
                 return f"Move to color '{params.get('color', '')}' and {'click' if params.get('click') else 'hover'}"
             if action == "move_to_corner_color":

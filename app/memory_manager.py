@@ -1,3 +1,7 @@
+"""
+Legacy MemoryManager - maintained for backward compatibility.
+For new code, use the 3-lane architecture in app.memory instead.
+"""
 import hashlib
 import os
 import re
@@ -6,6 +10,15 @@ from typing import Any, Dict, Iterable, List, Optional
 from qdrant_client.http import models as qmodels
 
 from app.vector_store import DEFAULT_COLLECTION_NAME, DEFAULT_VECTOR_SIZE, ensure_user_memory_collection, get_qdrant_client
+
+# Try to use the new embedding provider, fall back to hash-based
+try:
+    from app.memory.embeddings import get_embedding_provider
+    _EMBEDDING_PROVIDER = get_embedding_provider()
+    _USE_REAL_EMBEDDINGS = True
+except Exception:
+    _EMBEDDING_PROVIDER = None
+    _USE_REAL_EMBEDDINGS = False
 
 
 class MemoryManager:
@@ -97,6 +110,18 @@ class MemoryManager:
         return hits
 
     def _embed(self, text: str) -> List[float]:
+        """
+        Generate embedding for text.
+        Uses Ollama embeddings if available, falls back to hash-based.
+        """
+        # Try real embeddings first
+        if _USE_REAL_EMBEDDINGS and _EMBEDDING_PROVIDER is not None:
+            try:
+                return _EMBEDDING_PROVIDER.embed(text)
+            except Exception:
+                pass  # Fall through to hash-based
+        
+        # Hash-based fallback
         tokens = re.findall(r"[a-zA-Z0-9_]+", text.lower())
         vector = [0.0 for _ in range(self.vector_size)]
         if not tokens:

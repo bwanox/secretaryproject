@@ -18,6 +18,10 @@ const SettingsDrawer = ({ isOpen, onClose, domains }) => {
   const assistant = domains.assistant;
   const persona = domains.persona;
   const voice = domains.assistant.voice;
+  const personaModes = Array.isArray(assistant.personaModes) && assistant.personaModes.length > 0
+    ? assistant.personaModes
+    : [{ id: "default", label: "Default", description: "Balanced assistant behavior." }];
+  const activePersonaMode = String(assistant.personaMode || "default");
 
   const personaName = persona.personaUsername;
   const personaDirty = persona.personaDirty;
@@ -42,6 +46,29 @@ const SettingsDrawer = ({ isOpen, onClose, domains }) => {
           <Row label="Use Persona">
             <ToggleSquare value={assistant.usePersona} onChange={(next) => assistant.onToggleUsePersona(next)} />
           </Row>
+          <Row label="Conversation Mode">
+            <select
+              value={activePersonaMode}
+              onChange={(event) => assistant.onSetPersonaMode(event.target.value)}
+              style={{
+                border: '1px solid var(--seam)',
+                padding: '6px 8px',
+                background: 'var(--coal)',
+                color: 'var(--bright)',
+                fontFamily: 'var(--font-mono)',
+                minWidth: '170px',
+              }}
+            >
+              {personaModes.map((mode) => (
+                <option key={mode.id} value={mode.id}>
+                  {mode.label}
+                </option>
+              ))}
+            </select>
+          </Row>
+          <div style={{ fontSize: '10px', color: 'var(--dim)' }}>
+            {(personaModes.find((mode) => mode.id === activePersonaMode)?.description || "").toString()}
+          </div>
         </div>
 
         <div style={{ borderTop: '1px solid var(--seam)', paddingTop: '16px' }}>

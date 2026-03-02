@@ -60,6 +60,9 @@ function isOnboardingComplete(profile, completedFlag = false) {
 const VOICE_KEY_STORAGE_KEY = "secretary_voice_picovoice_key";
 const VOICE_BACKGROUND_STORAGE_KEY = "secretary_voice_background";
 const VOICE_SPEAK_REPLY_STORAGE_KEY = "secretary_voice_speak_reply";
+const DEFAULT_ASSISTANT_PERSONA_MODES = [
+  { id: "default", label: "Default", description: "Balanced secretary behavior from your base trait profile." },
+];
 
 function useSecretaryConsole() {
   const bridgeApi = window.secretaryApi;
@@ -94,6 +97,8 @@ function useSecretaryConsole() {
 
   const [prompt, setPrompt] = useState("");
   const [usePersona, setUsePersona] = useState(true);
+  const [assistantPersonaMode, setAssistantPersonaMode] = useState("default");
+  const [assistantPersonaModes, setAssistantPersonaModes] = useState(DEFAULT_ASSISTANT_PERSONA_MODES);
   const [assistantStatus, setAssistantStatus] = useState("Idle");
   const [assistantLatency, setAssistantLatency] = useState("Latency: -");
   const [assistantBusy, setAssistantBusy] = useState(false);
@@ -434,6 +439,10 @@ function useSecretaryConsole() {
 
         if (initial.assistant) {
           setUsePersona(Boolean(initial.assistant.use_persona ?? true));
+          setAssistantPersonaMode(String(initial.assistant.persona_mode || "default"));
+          if (Array.isArray(initial.assistant.persona_modes) && initial.assistant.persona_modes.length > 0) {
+            setAssistantPersonaModes(initial.assistant.persona_modes);
+          }
           setAssistantBusy(Boolean(initial.assistant.running));
           setAssistantRoutingDebug(Boolean(initial.assistant.routing_debug ?? false));
           setMemoryPersistent(Boolean(initial.assistant.memory_persistent ?? true));
@@ -910,6 +919,7 @@ function useSecretaryConsole() {
         const result = await invoke("ask_secretary", {
           prompt: cleanPrompt,
           use_persona: usePersona,
+          persona_mode: assistantPersonaMode,
           source: "gui",
           request_id: requestId,
         });
@@ -934,7 +944,7 @@ function useSecretaryConsole() {
       assistantRequestRef.current = null;
       activeAssistantMessageRef.current = null;
     }
-  }, [appendConversationMessage, finalizeAssistantMessage, invoke, prompt, usePersona]);
+  }, [appendConversationMessage, finalizeAssistantMessage, invoke, prompt, usePersona, assistantPersonaMode]);
 
   const interruptAssistant = useCallback(async () => {
     try {
@@ -952,7 +962,32 @@ function useSecretaryConsole() {
     async (nextValue) => {
       setUsePersona(nextValue);
       try {
-        await invoke("set_assistant_options", { use_persona: nextValue });
+        const result = await invoke("set_assistant_options", { use_persona: nextValue });
+        if (result?.persona_mode) {
+          setAssistantPersonaMode(String(result.persona_mode));
+        }
+        if (Array.isArray(result?.persona_modes) && result.persona_modes.length > 0) {
+          setAssistantPersonaModes(result.persona_modes);
+        }
+      } catch (error) {
+        setBannerError(formatError(error));
+      }
+    },
+    [invoke]
+  );
+
+  const onSetPersonaMode = useCallback(
+    async (nextMode) => {
+      const target = String(nextMode || "").trim().toLowerCase() || "default";
+      setAssistantPersonaMode(target);
+      try {
+        const result = await invoke("set_assistant_options", { persona_mode: target });
+        if (result?.persona_mode) {
+          setAssistantPersonaMode(String(result.persona_mode));
+        }
+        if (Array.isArray(result?.persona_modes) && result.persona_modes.length > 0) {
+          setAssistantPersonaModes(result.persona_modes);
+        }
       } catch (error) {
         setBannerError(formatError(error));
       }
@@ -1694,6 +1729,9 @@ function useSecretaryConsole() {
         setPrompt,
         usePersona,
         onToggleUsePersona,
+        personaMode: assistantPersonaMode,
+        personaModes: assistantPersonaModes,
+        onSetPersonaMode,
         routingDebug: assistantRoutingDebug,
         onToggleRoutingDebug,
         onListProjectEntries: listAssistantProjectEntries,

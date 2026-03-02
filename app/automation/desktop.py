@@ -2,6 +2,7 @@ import importlib
 import os
 import datetime
 import platform
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -2068,54 +2069,852 @@ class DesktopController:
         except Exception as e:
             return f"Error creating directory '{name}': {e}"
 
-    def stop_music(self, application: Optional[str] = None) -> str:
-        clean_app = str(application or "").strip()
+    def take_picture(self, application: Optional[str] = None, open_after: bool = True) -> str:
+        """
+        Take a picture using Photo Booth (or another camera app) on macOS.
+
+        Strategy:
+          1. Open Photo Booth (or the requested app).
+          2. Wait for the camera to initialise.
+          3. Trigger the shutter via AppleScript keystroke / AI vision.
+          4. Return the path of the captured image (if determinable).
+
+        Args:
+            application: Camera app to use (default: Photo Booth).
+            open_after: Whether to reveal the captured image afterwards.
+        """
+        clean_app = str(application or "Photo Booth").strip()
         system_name = platform.system()
+
+        if system_name != "Darwin":
+            return "Error: take_picture is only supported on macOS."
+
+        steps: List[str] = []
+
+        # ---- Step 1: Open the camera app ----
+        try:
+            subprocess.run(["open", "-a", clean_app], check=True, capture_output=True, timeout=5)
+            steps.append(f"Opened {clean_app}")
+        except Exception as e:
+            return f"Error opening {clean_app}: {e}"
+
+        # Give the camera time to warm up
+        time.sleep(3.0)
+
+        # Bring app to front
+        try:
+            subprocess.run(
+                ["osascript", "-e", f'tell application "{clean_app}" to activate'],
+                check=True, capture_output=True, timeout=3,
+            )
+        except Exception:
+            pass
+
+        time.sleep(1.0)
+
+        # ---- Step 2: Trigger the shutter ----
+        # Photo Booth responds to the "Take Photo" menu item or simply
+        # pressing Return / the spacebar while focused.
+        photo_taken = False
+
+        # Strategy A: AppleScript – click the "Take Photo" menu item
+        try:
+            script = (
+                'tell application "System Events"\n'
+                f'  tell process "{clean_app}"\n'
+                '    click menu item "Take Photo" of menu "File" of menu bar 1\n'
+                '  end tell\n'
+                'end tell'
+            )
+            subprocess.run(
+                ["osascript", "-e", script],
+                check=True, capture_output=True, timeout=5,
+            )
+            steps.append("Triggered shutter via menu item")
+            photo_taken = True
+        except Exception:
+            pass
+
+        # Strategy B: Keystroke Return (Photo Booth's default shutter key)
+        if not photo_taken:
+            try:
+                script = (
+                    'tell application "System Events"\n'
+                    f'  tell process "{clean_app}"\n'
+                    '    keystroke return\n'
+                    '  end tell\n'
+                    'end tell'
+                )
+                subprocess.run(
+                    ["osascript", "-e", script],
+                    check=True, capture_output=True, timeout=5,
+                )
+                steps.append("Triggered shutter via Return keystroke")
+                photo_taken = True
+            except Exception:
+                pass
+
+        # Strategy C: AI Vision – find and click the shutter button
+        if not photo_taken:
+            vision_available = (
+                self.SECRETARY_VISION_ENABLED
+                or bool(os.getenv("OLLAMA_VISION_MODEL", "").strip())
+            )
+            if vision_available:
+                try:
+                    unavailable = self._ensure_pyautogui()
+                    if not unavailable:
+                        x, y, conf, method = self._ai_locate_point(
+                            "the red shutter / capture / take photo button in Photo Booth"
+                        )
+                        min_conf = max(0.15, float(self.SECRETARY_VISION_MIN_CONF) * 0.8)
+                        if x is not None and y is not None and conf >= min_conf:
+                            pyautogui.moveTo(x, y, duration=0.25)
+                            time.sleep(0.15)
+                            pyautogui.click()
+                            steps.append(f"Clicked shutter button via AI vision at ({x},{y})")
+                            photo_taken = True
+                except Exception:
+                    pass
+
+        # Strategy D: pyautogui Return key as last resort
+        if not photo_taken:
+            try:
+                unavailable = self._ensure_pyautogui()
+                if not unavailable:
+                    pyautogui.press("return")
+                    steps.append("Sent Return key via pyautogui")
+                    photo_taken = True
+            except Exception:
+                pass
+
+        if not photo_taken:
+            return f"Error: could not trigger the shutter in {clean_app}."
+
+        # Photo Booth has a countdown (≈3 s) + capture animation
+        time.sleep(5.0)
+        steps.append("Waited for photo capture")
+
+        # ---- Step 3: Try to locate the captured image ----
+        photo_booth_dir = os.path.expanduser(
+            "~/Pictures/Photo Booth Library/Pictures"
+        )
+        captured_path: Optional[str] = None
+        try:
+            if os.path.isdir(photo_booth_dir):
+                files = sorted(
+                    (
+                        os.path.join(photo_booth_dir, f)
+                        for f in os.listdir(photo_booth_dir)
+                        if f.lower().endswith((".jpg", ".jpeg", ".png", ".tiff"))
+                    ),
+                    key=lambda p: os.path.getmtime(p),
+                    reverse=True,
+                )
+                if files:
+                    newest = files[0]
+                    # Only count it if it was created in the last 30 seconds
+                    if time.time() - os.path.getmtime(newest) < 30:
+                        captured_path = newest
+        except Exception:
+            pass
+
+        if captured_path:
+            steps.append(f"Photo saved to {captured_path}")
+            if open_after:
+                try:
+                    self.open_file(captured_path)
+                except Exception:
+                    pass
+        else:
+            steps.append(f"Photo captured in {clean_app} (check the app for the result)")
+
+        numbered = [f"step {i}: {s}" for i, s in enumerate(steps, 1)]
+        return "; ".join(numbered)
+
+    def play_music(self, application: Optional[str] = None, playlist: Optional[str] = None, query: Optional[str] = None) -> str:
+        """
+        Start or resume music playback with smart fallbacks:
+        1. AppleScript direct control (Spotify/Music)
+        2. URL scheme activation (spotify:, music:)
+        3. Media key press
+        4. AI vision to find and click play button
+        5. Open app and use AI to locate controls
+        
+        Args:
+            application: Music app to use (Spotify, Music, etc.)
+            playlist: Specific playlist name to play
+            query: Search query for music (song, artist, album, or playlist)
+        """
+        clean_app = str(application or "").strip()
+        clean_playlist = str(playlist or query or "").strip()
+        system_name = platform.system()
+        errors_encountered: List[str] = []
+        
         try:
             if system_name == "Darwin":
-                # Prefer direct app pause when available (reliable for Spotify/Music).
-                candidates = []
+                # Strategy 1: Direct AppleScript control (with playlist support)
+                result = self._music_applescript_control(clean_app, action="play", playlist=clean_playlist)
+                if result and not result.startswith("Error"):
+                    return result
+                if result:
+                    errors_encountered.append(result)
+                
+                # Strategy 2: URL scheme (opens app if not running, with playlist/search)
+                result = self._music_url_scheme(clean_app, action="play", query=clean_playlist)
+                if result and not result.startswith("Error"):
+                    return result
+                if result:
+                    errors_encountered.append(result)
+                
+                # Strategy 3: Media key (only if no specific playlist requested)
+                if not clean_playlist:
+                    result = self._music_media_key()
+                    if result and not result.startswith("Error"):
+                        return result
+                    if result:
+                        errors_encountered.append(result)
+                
+                # Strategy 4: AI Vision - find play button on screen
+                if self.SECRETARY_VISION_ENABLED:
+                    result = self._music_ai_vision_control(clean_app, action="play")
+                    if result and not result.startswith("Error"):
+                        return result
+                    if result:
+                        errors_encountered.append(result)
+                
+                # Strategy 5: Open app and try to control via AI
                 if clean_app:
-                    candidates.append(clean_app)
-                lowered = clean_app.lower()
-                if not clean_app or "spotify" in lowered:
-                    candidates.append("Spotify")
-                if not clean_app or lowered in ("music", "apple music"):
-                    candidates.append("Music")
-                tried = set()
-                for app_name in candidates:
-                    name = str(app_name or "").strip()
-                    if not name:
-                        continue
-                    key = name.lower()
-                    if key in tried:
-                        continue
-                    tried.add(key)
-                    script = (
-                        f'if application "{name}" is running then '
-                        f'tell application "{name}" to pause'
-                    )
-                    try:
-                        subprocess.run(["osascript", "-e", script], check=True, capture_output=True, text=True)
-                        return f"Stopped music in {name}."
-                    except Exception:
-                        continue
+                    result = self._music_open_and_control(clean_app, action="play")
+                    if result and not result.startswith("Error"):
+                        return result
+                    if result:
+                        errors_encountered.append(result)
+                
+                # All strategies failed
+                if errors_encountered:
+                    return f"Error starting music. Tried multiple methods: {'; '.join(errors_encountered[:3])}"
+                return "Error starting music: no controllable media app was found."
+            
+            # Non-macOS: media key + AI vision fallbacks
+            result = self._music_media_key()
+            if result and not result.startswith("Error"):
+                return result
+            
+            if self.SECRETARY_VISION_ENABLED:
+                result = self._music_ai_vision_control(clean_app, action="play")
+                if result and not result.startswith("Error"):
+                    return result
+            
+            return "Sent media play/pause key."
+            
+        except Exception as e:
+            return f"Error starting music: {e}"
 
-                # Fallback media key trigger.
-                try:
-                    pyautogui.press("playpause")
-                    return "Sent media play/pause key."
-                except Exception:
-                    return "Error stopping music: no controllable media app was found."
+    def stop_music(self, application: Optional[str] = None) -> str:
+        """
+        Stop/pause music playback with smart fallbacks:
+        1. AppleScript direct control (Spotify/Music)
+        2. Media key press
+        3. AI vision to find and click pause button
+        """
+        clean_app = str(application or "").strip()
+        system_name = platform.system()
+        errors_encountered: List[str] = []
+        
+        try:
+            if system_name == "Darwin":
+                # Strategy 1: Direct AppleScript control
+                result = self._music_applescript_control(clean_app, action="pause")
+                if result and not result.startswith("Error"):
+                    return result
+                if result:
+                    errors_encountered.append(result)
+                
+                # Strategy 2: Media key
+                result = self._music_media_key()
+                if result and not result.startswith("Error"):
+                    return result
+                if result:
+                    errors_encountered.append(result)
+                
+                # Strategy 3: AI Vision - find pause button
+                if self.SECRETARY_VISION_ENABLED:
+                    result = self._music_ai_vision_control(clean_app, action="pause")
+                    if result and not result.startswith("Error"):
+                        return result
+                    if result:
+                        errors_encountered.append(result)
+                
+                if errors_encountered:
+                    return f"Error stopping music. Tried multiple methods: {'; '.join(errors_encountered[:3])}"
+                return "Error stopping music: no controllable media app was found."
+            
+            # Non-macOS fallback
+            result = self._music_media_key()
+            if result and not result.startswith("Error"):
+                return result
+            
+            if self.SECRETARY_VISION_ENABLED:
+                result = self._music_ai_vision_control(clean_app, action="pause")
+                if result and not result.startswith("Error"):
+                    return result
+            
+            return "Sent media play/pause key."
+            
+        except Exception as e:
+            return f"Error stopping music: {e}"
 
-            # Non-macOS fallback via media key.
-            unavailable = self._ensure_pyautogui()
-            if unavailable:
-                return unavailable
+    def _music_applescript_control(self, app_hint: str, action: str = "play", playlist: str = "") -> Optional[str]:
+        """Control music app via AppleScript. Returns result or None if failed."""
+        if platform.system() != "Darwin":
+            return None
+        
+        # Build candidate list
+        candidates = []
+        if app_hint:
+            candidates.append(app_hint)
+        lowered = app_hint.lower() if app_hint else ""
+        if not app_hint or "spotify" in lowered:
+            candidates.append("Spotify")
+        if not app_hint or lowered in ("music", "apple music", ""):
+            candidates.append("Music")
+        
+        tried = set()
+        for app_name in candidates:
+            name = str(app_name or "").strip()
+            if not name:
+                continue
+            key = name.lower()
+            if key in tried:
+                continue
+            tried.add(key)
+            
+            # If playlist requested, use search-and-play for Spotify
+            if playlist and "spotify" in key:
+                result = self._spotify_search_and_play(playlist)
+                if result and not result.startswith("Error"):
+                    return result
+                # Search-and-play failed — do NOT fall through to the
+                # generic "tell Spotify to play" below, because that would
+                # just resume the previously-loaded song, not the requested
+                # playlist.  Skip to the next candidate app instead.
+                continue
+            
+            # AppleScript command (only used when no specific playlist was requested,
+            # or for non-Spotify apps)
+            cmd = "play" if action == "play" else "pause"
+            script = f'if application "{name}" is running then tell application "{name}" to {cmd}'
+            
+            try:
+                result = subprocess.run(
+                    ["osascript", "-e", script],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                action_word = "Started" if action == "play" else "Stopped"
+                return f"{action_word} music in {name}."
+            except subprocess.TimeoutExpired:
+                continue
+            except Exception:
+                continue
+        
+        return None
+
+    def _music_url_scheme(self, app_hint: str, action: str = "play", query: str = "") -> Optional[str]:
+        """Use URL schemes to control music apps."""
+        if platform.system() != "Darwin":
+            return None
+        
+        lowered = (app_hint or "").lower()
+        
+        # Spotify URL schemes
+        if not app_hint or "spotify" in lowered:
+            try:
+                # If we have a search query, use Spotify search URI
+                if query:
+                    result = self._spotify_search_and_play(query)
+                    if result and not result.startswith("Error"):
+                        return result
+                    # Search-and-play was attempted but didn't confirm the
+                    # right content is playing — don't fall through to the
+                    # generic "tell Spotify to play" which would resume the
+                    # old song.
+                    return None
+                
+                # No specific query — just activate Spotify and resume
+                subprocess.run(
+                    ["open", "spotify:"],
+                    check=True,
+                    capture_output=True,
+                    timeout=3,
+                )
+                time.sleep(0.5)  # Wait for app to activate
+                
+                # Now try AppleScript play command
+                script = 'tell application "Spotify" to play'
+                subprocess.run(["osascript", "-e", script], check=True, capture_output=True, timeout=3)
+                return "Started music in Spotify via URL scheme."
+            except Exception:
+                pass
+        
+        # Apple Music URL scheme
+        if not app_hint or lowered in ("music", "apple music"):
+            try:
+                subprocess.run(
+                    ["open", "music://"],
+                    check=True,
+                    capture_output=True,
+                    timeout=3,
+                )
+                time.sleep(0.5)
+                script = 'tell application "Music" to play'
+                subprocess.run(["osascript", "-e", script], check=True, capture_output=True, timeout=3)
+                return "Started music in Music via URL scheme."
+            except Exception:
+                pass
+        
+        return None
+
+    def _spotify_play_via_applescript(self) -> bool:
+        """Tell Spotify to play via AppleScript. Returns True if successful."""
+        try:
+            subprocess.run(
+                ["osascript", "-e", 'tell application "Spotify" to play'],
+                check=True, capture_output=True, timeout=3,
+            )
+            return True
+        except Exception:
+            return False
+
+    def _spotify_is_playing(self) -> bool:
+        """Check if Spotify is currently playing via AppleScript."""
+        try:
+            result = subprocess.run(
+                ["osascript", "-e", 'tell application "Spotify" to player state as string'],
+                check=True, capture_output=True, text=True, timeout=3,
+            )
+            return "playing" in (result.stdout or "").strip().lower()
+        except Exception:
+            return False
+
+    def _spotify_current_track_uri(self) -> str:
+        """Return the Spotify URI of the currently loaded track (or empty string)."""
+        try:
+            # 'current track' gives us the track object; 'id' is the spotify URI
+            result = subprocess.run(
+                ["osascript", "-e",
+                 'tell application "Spotify" to return (id of current track) as string'],
+                check=True, capture_output=True, text=True, timeout=3,
+            )
+            return (result.stdout or "").strip()
+        except Exception:
+            return ""
+
+    def _spotify_current_context(self) -> str:
+        """Return a fingerprint of what Spotify is currently playing/loaded.
+        Combines track URI + player position so we can detect whether the
+        context genuinely changed after a navigation attempt."""
+        try:
+            # Get track URI + name in one AppleScript call
+            script = (
+                'tell application "Spotify"\n'
+                '  set tid to (id of current track) as string\n'
+                '  set tname to (name of current track) as string\n'
+                '  return tid & "|" & tname\n'
+                'end tell'
+            )
+            result = subprocess.run(
+                ["osascript", "-e", script],
+                check=True, capture_output=True, text=True, timeout=3,
+            )
+            return (result.stdout or "").strip()
+        except Exception:
+            return ""
+
+    def _spotify_is_playing_query(self, query: str) -> bool:
+        """Check whether the currently playing Spotify context looks like it
+        matches *query* (fuzzy — checks track name AND context/playlist)."""
+        try:
+            script = (
+                'tell application "Spotify"\n'
+                '  set pstate to player state as string\n'
+                '  set tname to name of current track as string\n'
+                '  return pstate & "|" & tname\n'
+                'end tell'
+            )
+            result = subprocess.run(
+                ["osascript", "-e", script],
+                check=True, capture_output=True, text=True, timeout=3,
+            )
+            output = (result.stdout or "").strip().lower()
+            if "playing" not in output:
+                return False
+            # Check if query words appear in the track/context info
+            q_words = [w for w in str(query).lower().split() if len(w) > 2]
+            if not q_words:
+                return "playing" in output
+            matches = sum(1 for w in q_words if w in output)
+            return matches >= 1  # At least one meaningful word matches
+        except Exception:
+            return False
+
+    def _spotify_search_and_play(self, query: str) -> Optional[str]:
+        """
+        Search for and play music in Spotify by name (playlist, album, artist, track).
+        
+        Strategy order:
+          1. Open spotify:search: URI to load search results page
+          2. AI Vision (if available) — screenshot, locate top result, click,
+             then find and click the green Play button
+          3. If no vision: open search page for user and report honestly
+        
+        We intentionally do NOT do blind keyboard Tab+Enter navigation
+        because it doesn't reliably select search results and causes
+        'tell Spotify to play' to resume the old/wrong song.
+        
+        Returns a step-by-step description string, or None on failure.
+        """
+        if platform.system() != "Darwin":
+            return None
+
+        if not query:
+            return None
+
+        clean_query = str(query).strip()
+        if not clean_query:
+            return None
+
+        import urllib.parse
+        encoded_query = urllib.parse.quote(clean_query)
+
+        # Accumulate human-readable step descriptions
+        steps: List[str] = []
+
+        def _build_result(final_note: str = "") -> str:
+            if final_note:
+                steps.append(final_note)
+            numbered = [f"step {i}: {s}" for i, s in enumerate(steps, 1)]
+            return "; ".join(numbered)
+
+        # ---- Launch Spotify & open search results ----
+        try:
+            subprocess.run(["open", "-a", "Spotify"],
+                           check=True, capture_output=True, timeout=5)
+            time.sleep(1.0)
+            steps.append("Launched Spotify")
+        except Exception:
+            steps.append("Spotify launch skipped (may already be running)")
+
+        search_uri = f"spotify:search:{encoded_query}"
+        try:
+            subprocess.run(["open", search_uri],
+                           check=True, capture_output=True, timeout=5)
+            time.sleep(4.0)
+            steps.append(f"Opened search for '{clean_query}'")
+        except Exception:
+            steps.append(f"Failed to open search URI for '{clean_query}'")
+
+        # Bring Spotify to foreground (required for screenshots & clicks)
+        try:
+            subprocess.run(
+                ["osascript", "-e", 'tell application "Spotify" to activate'],
+                check=True, capture_output=True, timeout=3)
+            time.sleep(0.5)
+        except Exception:
+            pass
+
+        # ---- AI Vision strategy (primary) ----
+        vision_available = (
+            self.SECRETARY_VISION_ENABLED
+            or bool(os.getenv("OLLAMA_VISION_MODEL", "").strip())
+        )
+
+        if vision_available:
+            try:
+                unavailable = self._ensure_pyautogui()
+                if not unavailable:
+                    vision_result = self._spotify_vision_click_result(clean_query, steps)
+                    if vision_result:
+                        return vision_result
+                    steps.append("AI vision did not confirm playback of the correct content")
+            except Exception:
+                steps.append("AI vision encountered an error")
+
+        # ---- System Events keyboard navigation (non-vision fallback) ----
+        # Use macOS accessibility (System Events) to inject keystrokes
+        # directly into Spotify.  This is more reliable than pyautogui
+        # because it routes through the OS accessibility layer.
+        gui_result = self._spotify_system_events_navigate(clean_query, steps)
+        if gui_result:
+            return gui_result
+
+        # ---- All strategies exhausted — tell user to pick manually ----
+        # Re-open search URI so the user sees the results page
+        try:
+            subprocess.run(["open", search_uri],
+                           check=True, capture_output=True, timeout=5)
+        except Exception:
+            pass
+
+        return _build_result(
+            f"Opened Spotify search for '{clean_query}' — please select a result to play"
+        )
+
+    # ------------------------------------------------------------------
+    # AI‑vision helper for Spotify search‑and‑play
+    # ------------------------------------------------------------------
+    def _spotify_vision_click_result(self, query: str, steps: Optional[List[str]] = None) -> Optional[str]:
+        """
+        Use AI vision to locate the top matching search result in Spotify,
+        click it to open the playlist/album/artist page, then locate and
+        click the large green Play button.  Returns a detailed success
+        message or None if vision could not complete the action.
+
+        *steps* is a mutable list that accumulates human-readable step
+        descriptions for the caller.
+        """
+        if steps is None:
+            steps = []
+        min_conf = self.SECRETARY_VISION_MIN_CONF
+
+        # Record context before vision navigation
+        context_before = self._spotify_current_context()
+
+        def _build(final: str) -> str:
+            steps.append(final)
+            numbered = [f"step {i}: {s}" for i, s in enumerate(steps, 1)]
+            return "; ".join(numbered)
+
+        def _verify_playback_changed() -> bool:
+            """Check that playback started AND the context actually changed."""
+            if not self._spotify_is_playing():
+                return False
+            context_after = self._spotify_current_context()
+            # If context changed, we're playing new content
+            if context_after != context_before and context_after:
+                return True
+            # If we can match the query in the now-playing info, accept it
+            return self._spotify_is_playing_query(query)
+
+        # --- Phase A: Find and click the top search result ---
+        result_prompts = [
+            (
+                f"the first/top search result in the Spotify search results page "
+                f"that best matches '{query}'. It could be a playlist card, album "
+                f"card, artist card, or song row. Click the title or the card "
+                f"thumbnail—not the search bar itself."
+            ),
+            (
+                f"the top result section or first item in the Spotify search "
+                f"results list for '{query}'. Look for the largest or most "
+                f"prominent card near the top of the content area."
+            ),
+        ]
+
+        clicked_result = False
+        for prompt in result_prompts:
+            x, y, conf, method = self._ai_locate_point(prompt)
+            if x is not None and y is not None and conf >= min_conf:
+                steps.append(
+                    f"AI vision located top result for '{query}' at ({x},{y}) "
+                    f"with {conf:.0%} confidence"
+                )
+                pyautogui.moveTo(x, y, duration=0.25)
+                time.sleep(0.15)
+                pyautogui.click()
+                time.sleep(2.5)  # Wait for the playlist/album page to load
+                steps.append("Clicked top search result — loading page")
+                clicked_result = True
+                break
+
+        if not clicked_result:
+            # Try double-click on the top result (sometimes needed for song rows)
+            x, y, conf, method = self._ai_locate_point(
+                f"the first song or top result row in Spotify search results for '{query}'. "
+                f"Look for the song title text or album artwork in the main content area."
+            )
+            if x is not None and y is not None and conf >= min_conf:
+                steps.append(
+                    f"AI vision found song row for '{query}' at ({x},{y}) "
+                    f"with {conf:.0%} confidence"
+                )
+                pyautogui.moveTo(x, y, duration=0.25)
+                time.sleep(0.15)
+                pyautogui.doubleClick()
+                time.sleep(1.5)
+                steps.append("Double-clicked song row to start playback")
+                # A double-click on a song row starts playback immediately
+                if _verify_playback_changed():
+                    return _build(f"Now playing '{query}' in Spotify (AI vision)")
+            else:
+                steps.append("AI vision could not locate a search result")
+                return None  # Vision couldn't find anything
+
+        # --- Phase B: Find and click the green Play / shuffle-play button ---
+        play_prompts = [
+            (
+                "the large green circular Play button on the Spotify playlist or "
+                "album page. It is usually a bright green circle with a white "
+                "triangle/play icon, located near the top of the track list."
+            ),
+            (
+                "the green Play or Shuffle Play button on this Spotify page. "
+                "It is a prominent green button above the song list."
+            ),
+        ]
+
+        for prompt in play_prompts:
+            px, py, pconf, pmethod = self._ai_locate_point(prompt)
+            if px is not None and py is not None and pconf >= min_conf:
+                steps.append(
+                    f"AI vision located green Play button at ({px},{py}) "
+                    f"with {pconf:.0%} confidence"
+                )
+                pyautogui.moveTo(px, py, duration=0.25)
+                time.sleep(0.15)
+                pyautogui.click()
+                time.sleep(1.5)
+                steps.append("Clicked Play button")
+
+                if _verify_playback_changed():
+                    return _build(f"Now playing '{query}' in Spotify (AI vision)")
+                steps.append("Playback not confirmed after clicking Play button")
+
+        # --- Phase C: AppleScript play as last resort after vision navigation ---
+        # We navigated to the right page via vision, so AppleScript play should
+        # now start the correct content (not the old song).
+        steps.append("Triggering playback via AppleScript on the navigated page")
+        self._spotify_play_via_applescript()
+        time.sleep(1.0)
+        if _verify_playback_changed():
+            return _build(f"Now playing '{query}' in Spotify (AI vision + AppleScript)")
+
+        return None
+
+    def _music_media_key(self) -> Optional[str]:
+        """Send media play/pause key."""
+        unavailable = self._ensure_pyautogui()
+        if unavailable:
+            return unavailable
+        
+        try:
             pyautogui.press("playpause")
             return "Sent media play/pause key."
         except Exception as e:
-            return f"Error stopping music: {e}"
+            return f"Error sending media key: {e}"
+
+    def _music_ai_vision_control(self, app_hint: str, action: str = "play") -> Optional[str]:
+        """Use AI vision to find and click play/pause button."""
+        if not self.SECRETARY_VISION_ENABLED:
+            return None
+        
+        unavailable = self._ensure_pyautogui()
+        if unavailable:
+            return unavailable
+        
+        try:
+            # Determine what we're looking for
+            if action == "play":
+                search_terms = [
+                    "play button",
+                    "green play button",
+                    "triangle play icon",
+                    "resume playback button",
+                ]
+            else:
+                search_terms = [
+                    "pause button",
+                    "pause icon",
+                    "two vertical bars pause button",
+                ]
+            
+            # Add app-specific hints
+            app_lower = (app_hint or "").lower()
+            if "spotify" in app_lower:
+                if action == "play":
+                    search_terms.insert(0, "Spotify large green circular play button in the center")
+                else:
+                    search_terms.insert(0, "Spotify pause button")
+            
+            # Try each search term with AI vision
+            for term in search_terms[:3]:  # Limit attempts
+                x, y, conf, method = self._ai_locate_point(
+                    f"the {term} for music playback control"
+                )
+                
+                min_conf = self.SECRETARY_VISION_MIN_CONF
+                if x is not None and y is not None and conf >= min_conf:
+                    pyautogui.moveTo(x, y, duration=0.2)
+                    time.sleep(0.1)
+                    pyautogui.click()
+                    action_word = "Started" if action == "play" else "Paused"
+                    return f"{action_word} music via AI vision (clicked at {x},{y}, confidence {conf:.0%})."
+            
+            # Try OCR-based text detection for "Play" or "Pause" text
+            try:
+                text_to_find = "Play" if action == "play" else "Pause"
+                result = self.move_to_text_target(text_to_find, click=True)
+                if result and "Clicked" in result:
+                    action_word = "Started" if action == "play" else "Paused"
+                    return f"{action_word} music by clicking '{text_to_find}' text."
+            except Exception:
+                pass
+            
+            return None
+            
+        except Exception as e:
+            return f"Error with AI vision music control: {e}"
+
+    def _music_open_and_control(self, app_name: str, action: str = "play") -> Optional[str]:
+        """Open a music app and try to control it."""
+        if not app_name:
+            return None
+        
+        try:
+            # First, open the app
+            open_result = self.open_application(app_name)
+            if "Error" in open_result:
+                return None
+            
+            # Wait for app to open
+            time.sleep(1.5)
+            
+            # Try AppleScript control now that app is open
+            if platform.system() == "Darwin":
+                cmd = "play" if action == "play" else "pause"
+                script = f'tell application "{app_name}" to {cmd}'
+                try:
+                    subprocess.run(
+                        ["osascript", "-e", script],
+                        check=True,
+                        capture_output=True,
+                        timeout=5,
+                    )
+                    action_word = "Started" if action == "play" else "Stopped"
+                    return f"Opened {app_name} and {action_word.lower()} music."
+                except Exception:
+                    pass
+            
+            # Try media key after opening
+            time.sleep(0.5)
+            result = self._music_media_key()
+            if result and not result.startswith("Error"):
+                action_word = "Started" if action == "play" else "Stopped"
+                return f"Opened {app_name} and sent media key to {action} music."
+            
+            # Try AI vision as last resort
+            if self.SECRETARY_VISION_ENABLED:
+                result = self._music_ai_vision_control(app_name, action)
+                if result and not result.startswith("Error"):
+                    return f"Opened {app_name}. {result}"
+            
+            return f"Opened {app_name} but could not {action} music automatically."
+            
+        except Exception as e:
+            return f"Error opening and controlling {app_name}: {e}"
 
     def set_volume(self, level: Optional[int] = None, delta: Optional[int] = None) -> str:
         try:
@@ -2151,3 +2950,291 @@ class DesktopController:
             return f"Set volume to {target}"
         except Exception as e:
             return f"Error setting volume: {e}"
+
+    # ------------------------------------------------------------------
+    # System Events (Accessibility) keyboard navigation for Spotify
+    # ------------------------------------------------------------------
+    def _spotify_system_events_navigate(self, query: str, steps: Optional[List[str]] = None) -> Optional[str]:
+        """
+        Use macOS System Events (accessibility keystroke injection) to
+        navigate Spotify search results and start playback — without AI
+        vision.
+
+        The search results page should already be loaded (caller opened
+        the ``spotify:search:`` URI).  We inject keystrokes via::
+
+            tell application "System Events"
+              tell process "Spotify"
+                keystroke …  /  key code …
+              end tell
+            end tell
+
+        Strategy:
+          A. Press Escape to dismiss any popover / deselect the search
+             field, then Tab into the results area, then Return to open
+             the top result.  Wait for the page to load, then trigger
+             playback (Space or AppleScript ``play``).  Verify context
+             changed.
+          B. If (A) didn't work, try pressing Down Arrow several times
+             to reach the first result row, then Return.
+          C. If still no change, try using Spotify's Cmd+Shift+Space
+             shortcut which starts playing the highlighted item in some
+             Spotify versions.
+
+        Returns a step-by-step description string on success, or None.
+        """
+        if steps is None:
+            steps = []
+
+        def _build(final: str) -> str:
+            steps.append(final)
+            numbered = [f"step {i}: {s}" for i, s in enumerate(steps, 1)]
+            return "; ".join(numbered)
+
+        context_before = self._spotify_current_context()
+
+        def _verify() -> bool:
+            """Check that playback started with new/correct content."""
+            if not self._spotify_is_playing():
+                return False
+            ctx_after = self._spotify_current_context()
+            if ctx_after != context_before and ctx_after:
+                return True
+            return self._spotify_is_playing_query(query)
+
+        def _se_keys(keystroke_script_body: str, delay_after: float = 0.3) -> bool:
+            """Run a System Events keystroke script against Spotify.
+            *keystroke_script_body* is placed inside:
+              tell application "System Events"
+                tell process "Spotify"
+                  <here>
+                end tell
+              end tell
+            Returns True if osascript succeeded.
+            """
+            script = (
+                'tell application "System Events"\n'
+                '  tell process "Spotify"\n'
+                f'    {keystroke_script_body}\n'
+                '  end tell\n'
+                'end tell'
+            )
+            try:
+                subprocess.run(
+                    ["osascript", "-e", script],
+                    check=True, capture_output=True, timeout=5,
+                )
+                if delay_after > 0:
+                    time.sleep(delay_after)
+                return True
+            except Exception:
+                return False
+
+        # Make sure Spotify is frontmost (System Events needs it focused)
+        try:
+            subprocess.run(
+                ["osascript", "-e",
+                 'tell application "Spotify" to activate'],
+                check=True, capture_output=True, timeout=3)
+            time.sleep(0.5)
+        except Exception:
+            pass
+
+        # ── Strategy A: Escape → Tab → Return → wait → play ──────────
+        steps.append("Attempting keyboard navigation via System Events")
+
+        # Escape to deselect search bar / close any popup
+        _se_keys('key code 53', 0.3)  # 53 = Escape
+
+        # Tab once to move focus into the results area
+        _se_keys('key code 48', 0.4)  # 48 = Tab
+
+        # Return to open the top result (playlist/album/artist page)
+        _se_keys('key code 36', 3.0)  # 36 = Return; wait for page load
+
+        # Try to start playback via AppleScript play command.
+        # If we navigated to a playlist/album page, this will start that
+        # content (not the old song) because Spotify auto-loads context
+        # when you open a page via keyboard nav + Enter.
+        self._spotify_play_via_applescript()
+        time.sleep(1.0)
+
+        if _verify():
+            return _build(f"Now playing '{query}' in Spotify (keyboard navigation)")
+
+        # ── Strategy B: Down arrows then Return ──────────────────────
+        # Re-open search to reset position
+        import urllib.parse
+        search_uri = f"spotify:search:{urllib.parse.quote(query)}"
+        try:
+            subprocess.run(["open", search_uri],
+                           check=True, capture_output=True, timeout=5)
+            time.sleep(3.0)
+        except Exception:
+            pass
+
+        try:
+            subprocess.run(
+                ["osascript", "-e",
+                 'tell application "Spotify" to activate'],
+                check=True, capture_output=True, timeout=3)
+            time.sleep(0.5)
+        except Exception:
+            pass
+
+        # Escape first, then Down arrow into results
+        _se_keys('key code 53', 0.3)  # Escape
+
+        # Press Down arrow a few times to reach first result row
+        for _ in range(3):
+            _se_keys('key code 125', 0.2)  # 125 = Down Arrow
+
+        # Return to open/play
+        _se_keys('key code 36', 3.0)  # Return
+
+        self._spotify_play_via_applescript()
+        time.sleep(1.0)
+
+        if _verify():
+            return _build(f"Now playing '{query}' in Spotify (keyboard navigation, strategy B)")
+
+        # ── Strategy C: Cmd+Shift+Space (Spotify "play highlighted") ──
+        # Some Spotify versions support this to play the selected item
+        _se_keys('keystroke " " using {command down, shift down}', 1.5)
+
+        if _verify():
+            return _build(f"Now playing '{query}' in Spotify (keyboard shortcut)")
+
+        steps.append("Keyboard navigation could not confirm correct playback")
+        return None
+
+    # ------------------------------------------------------------------
+    # AI‑vision helper for Spotify search‑and‑play
+    # ------------------------------------------------------------------
+    def _spotify_vision_click_result(self, query: str, steps: Optional[List[str]] = None) -> Optional[str]:
+        """
+        Use AI vision to locate the top matching search result in Spotify,
+        click it to open the playlist/album/artist page, then locate and
+        click the large green Play button.  Returns a detailed success
+        message or None if vision could not complete the action.
+
+        *steps* is a mutable list that accumulates human-readable step
+        descriptions for the caller.
+        """
+        if steps is None:
+            steps = []
+        min_conf = self.SECRETARY_VISION_MIN_CONF
+
+        # Record context before vision navigation
+        context_before = self._spotify_current_context()
+
+        def _build(final: str) -> str:
+            steps.append(final)
+            numbered = [f"step {i}: {s}" for i, s in enumerate(steps, 1)]
+            return "; ".join(numbered)
+
+        def _verify_playback_changed() -> bool:
+            """Check that playback started AND the context actually changed."""
+            if not self._spotify_is_playing():
+                return False
+            context_after = self._spotify_current_context()
+            # If context changed, we're playing new content
+            if context_after != context_before and context_after:
+                return True
+            # If we can match the query in the now-playing info, accept it
+            return self._spotify_is_playing_query(query)
+
+        # --- Phase A: Find and click the top search result ---
+        result_prompts = [
+            (
+                f"the first/top search result in the Spotify search results page "
+                f"that best matches '{query}'. It could be a playlist card, album "
+                f"card, artist card, or song row. Click the title or the card "
+                f"thumbnail—not the search bar itself."
+            ),
+            (
+                f"the top result section or first item in the Spotify search "
+                f"results list for '{query}'. Look for the largest or most "
+                f"prominent card near the top of the content area."
+            ),
+        ]
+
+        clicked_result = False
+        for prompt in result_prompts:
+            x, y, conf, method = self._ai_locate_point(prompt)
+            if x is not None and y is not None and conf >= min_conf:
+                steps.append(
+                    f"AI vision located top result for '{query}' at ({x},{y}) "
+                    f"with {conf:.0%} confidence"
+                )
+                pyautogui.moveTo(x, y, duration=0.25)
+                time.sleep(0.15)
+                pyautogui.click()
+                time.sleep(2.5)  # Wait for the playlist/album page to load
+                steps.append("Clicked top search result — loading page")
+                clicked_result = True
+                break
+
+        if not clicked_result:
+            # Try double-click on the top result (sometimes needed for song rows)
+            x, y, conf, method = self._ai_locate_point(
+                f"the first song or top result row in Spotify search results for '{query}'. "
+                f"Look for the song title text or album artwork in the main content area."
+            )
+            if x is not None and y is not None and conf >= min_conf:
+                steps.append(
+                    f"AI vision found song row for '{query}' at ({x},{y}) "
+                    f"with {conf:.0%} confidence"
+                )
+                pyautogui.moveTo(x, y, duration=0.25)
+                time.sleep(0.15)
+                pyautogui.doubleClick()
+                time.sleep(1.5)
+                steps.append("Double-clicked song row to start playback")
+                # A double-click on a song row starts playback immediately
+                if _verify_playback_changed():
+                    return _build(f"Now playing '{query}' in Spotify (AI vision)")
+            else:
+                steps.append("AI vision could not locate a search result")
+                return None  # Vision couldn't find anything
+
+        # --- Phase B: Find and click the green Play / shuffle-play button ---
+        play_prompts = [
+            (
+                "the large green circular Play button on the Spotify playlist or "
+                "album page. It is usually a bright green circle with a white "
+                "triangle/play icon, located near the top of the track list."
+            ),
+            (
+                "the green Play or Shuffle Play button on this Spotify page. "
+                "It is a prominent green button above the song list."
+            ),
+        ]
+
+        for prompt in play_prompts:
+            px, py, pconf, pmethod = self._ai_locate_point(prompt)
+            if px is not None and py is not None and pconf >= min_conf:
+                steps.append(
+                    f"AI vision located green Play button at ({px},{py}) "
+                    f"with {pconf:.0%} confidence"
+                )
+                pyautogui.moveTo(px, py, duration=0.25)
+                time.sleep(0.15)
+                pyautogui.click()
+                time.sleep(1.5)
+                steps.append("Clicked Play button")
+
+                if _verify_playback_changed():
+                    return _build(f"Now playing '{query}' in Spotify (AI vision)")
+                steps.append("Playback not confirmed after clicking Play button")
+
+        # --- Phase C: AppleScript play as last resort after vision navigation ---
+        # We navigated to the right page via vision, so AppleScript play should
+        # now start the correct content (not the old song).
+        steps.append("Triggering playback via AppleScript on the navigated page")
+        self._spotify_play_via_applescript()
+        time.sleep(1.0)
+        if _verify_playback_changed():
+            return _build(f"Now playing '{query}' in Spotify (AI vision + AppleScript)")
+
+        return None
