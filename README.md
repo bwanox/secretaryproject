@@ -2,6 +2,23 @@
 
 A powerful, local-first AI executive assistant that lives on your desktop. The Secretary Project combines a modern Electron GUI, voice interaction, and intelligent desktop automation to help manage your digital life.
 
+**Key Capabilities:**
+- 🖥️ **Modern Electron + React GUI** with real-time streaming, event monitoring, and persona controls
+- 🧠 **Local LLM Intelligence** via Ollama (Llama 3, Mistral, etc.) with optional Gemini cloud fallback
+- 🗣️ **Voice Interaction** — wake-word detection (Porcupine), Whisper STT, Coqui/system TTS
+- ⚡ **Desktop Automation** — natural-language mouse/keyboard control, app launch, media playback, camera capture
+- 🤖 **Observe-Act Agent Loop** — intelligent multi-step automation that watches the screen, plans one action at a time, and reacts to results like a human
+- 👁️ **Screen State Awareness** — live OCR + YOLO + active app detection gives the LLM "eyes" before every command
+- ⏳ **Wait / Assert Primitives** — poll-based screen conditions (wait for text, wait for app, assert visible) replace blind `sleep()` calls with reliable state verification
+- 🧠 **Procedure Learning** — successful multi-step tasks are automatically saved as reusable procedures to `~/.secretary/procedures/`
+- 🔄 **Generalize & Replay** — similar future tasks are handled by adapting and replaying stored procedures (no LLM calls needed)
+- 🎵 **Spotify Search & Play** — "play [playlist] on Spotify" with AI vision + keyboard nav + playback verification
+- 📸 **Camera / Photo Booth** — "open photo booth and take a picture" with multi-strategy shutter trigger
+- 👁️ **Computer Vision** — YOLOv8 + Ollama vision (LLaVA) + OCR for on-screen element targeting
+- 🔁 **Smart Fallback Engine** — LLM-planned recovery when primary automation fails (AppleScript, URL schemes, hotkeys, vision)
+- 🧬 **3-Lane Memory System** — Raw → Fact → Summary lanes with budgeted retrieval and Ollama embeddings
+- 🎭 **Adaptive Persona** — Big Five personality model with conversation modes, event-driven learning, and drift protection
+
 ## 🚀 Quick Start for New Users
 
 ### Option 1: Clone and Run (Recommended)
@@ -140,6 +157,10 @@ SECRETARY_CORNER_COLOR_MIN_SCORE=55     # Minimum color match score
 
 # Smart Fallback System
 SMART_FALLBACK_ENABLED=true             # Enable intelligent fallback for failed actions
+
+# Task Agent (Observe-Act Loop)
+TASK_AGENT_MAX_ITERATIONS=12            # Max observe-act cycles per task (default: 12)
+TASK_AGENT_STEP_DELAY=1.0              # Seconds to wait between steps for UI to settle
 ```
 
 #### Memory & Context Settings
@@ -223,13 +244,17 @@ ASSISTANT_MEMORY_USER=default
 secretaryproject/
 ├── app/                          # Python backend
 │   ├── automation/               # Desktop automation modules
-│   │   ├── desktop.py           # Desktop control (mouse, keyboard, vision)
+│   │   ├── desktop.py           # Desktop control (mouse, keyboard, vision, media, camera)
 │   │   ├── browser.py           # Browser automation
 │   │   ├── dispatcher.py        # Action dispatcher
+│   │   ├── smart_fallback.py    # LLM-first intelligent fallback engine
+│   │   ├── governor.py          # Safety & approval governor
+│   │   ├── registry.py          # Action registry & risk scoring
 │   │   └── telemetry.py         # Usage tracking
 │   ├── gui/                     # GUI backend
 │   │   ├── secretary_service.py # Main service layer
 │   │   ├── secretary_bridge.py  # Electron bridge
+│   │   ├── secretary_control_panel.py # Control panel interface
 │   │   └── routing/            # Intent routing
 │   │       ├── classifier.py    # LLM intent classification
 │   │       ├── decision_engine.py # Route decisions
@@ -241,7 +266,9 @@ secretaryproject/
 │   ├── persona/                 # Personality engine
 │   │   ├── engine.py            # Persona management
 │   │   ├── models.py            # Personality models
-│   │   └── behavior_loop.py     # Behavior generation
+│   │   ├── modes.py             # Conversation mode definitions & overlays
+│   │   ├── behavior_loop.py     # Behavior generation
+│   │   └── integration_hook.py  # Event-driven persona signal hooks
 │   ├── memory/                  # 3-Lane Memory System
 │   │   ├── models.py            # Memory data models
 │   │   ├── embeddings.py        # Ollama embedding provider
@@ -249,7 +276,7 @@ secretaryproject/
 │   │   ├── retrieval.py         # Budgeted memory retrieval
 │   │   └── summarizer.py        # Session/daily summarization
 │   ├── episodic/                # Episode tracking
-│   │   ├── manager.py           # Episode management
+│   │   └── manager.py           # Episode management
 │   ├── privacy/                 # Privacy and security
 │   │   ├── identity_store.py    # Identity management
 │   │   ├── sensitivity.py       # Data sensitivity analysis
@@ -271,15 +298,18 @@ secretaryproject/
 │   ├── package.json            # Node.js dependencies
 │   └── vite.config.js          # Vite configuration
 ├── db/                          # Database schemas
-│   └── init.sql                # PostgreSQL initialization
+│   ├── init.sql                # PostgreSQL initialization
+│   └── migrations/             # Database migrations
 ├── docs/                        # Documentation
 │   ├── ELECTRON_GUI_README.md  # Electron GUI migration guide
+│   ├── GUI_DESIGN.md           # GUI design reference
 │   ├── GUI_README.md           # Legacy Tkinter GUI docs
 │   └── generate_report.py      # Report generation
 ├── tests/                       # Test files
 │   └── stress_test.py          # Performance testing
 ├── docker-compose.yaml         # Infrastructure services
 ├── requirements.txt            # Python dependencies
+├── .env.example                # Environment variable template
 ├── .gitignore                  # Git ignore rules
 └── LICENSE                     # MIT License
 ```
@@ -512,6 +542,8 @@ app/memory/
 
 **Natural Language Control:**
 - **Command Parsing**: Regex and LLM-based intent recognition
+- **Quick-Command Fast Path**: Common patterns (open app, play music, take picture, browser search) are parsed instantly without LLM round-trip
+- **Compound Command Parsing**: Multi-step requests like "open spotify and play X" are split into action sequences automatically
 - **Action Routing**: Intelligent tool selection
 - **Parameter Extraction**: Dynamic argument parsing
 - **Workaround Sequencing**: Unsupported requests are decomposed into valid multi-step commands using existing actions
@@ -541,9 +573,12 @@ app/memory/
 - **Reliable Symbol Input**: URL/symbol-heavy typing auto-falls back to clipboard paste to avoid keyboard-layout corruption
 - **Application Launch**: App opening and management
 - **Media Control**: Play/pause/stop active music playback (global or app-specific)
+- **Spotify Search & Play**: Search by playlist/album/artist/track name with multi-strategy playback (see below)
+- **Camera / Photo Capture**: Take pictures via Photo Booth or other camera apps
 - **Browser Automation**: Navigation, form filling, scraping
 - **Screen Capture**: Screenshot and analysis
 - **Color Detection**: Pixel-based targeting
+- **Directory Creation**: Create folders at specified paths
 
 ### Intelligent Automation Workarounds (Phase 2)
 
@@ -553,7 +588,7 @@ When a direct single-command automation plan fails, Secretary now attempts a fal
 - **Strict Validation**: Each generated step is validated against the supported tool/action allowlist before execution.
 - **Step Recovery**: Invalid steps are auto-rewritten through the existing single-command generator when possible.
 - **Safe Execution Model**: Steps execute in order and stop immediately on first failure.
-- **Compound Quick Commands**: Handles multi-action requests like `open spotify and stop music` without waiting for LLM planning.
+- **Compound Quick Commands**: Handles multi-action requests like `open spotify and stop music`, `open photo booth and take a picture`, or `open spotify and play [name] playlist` without waiting for LLM planning.
 - **Intent-Based Browser Planning**: Browser commands are inferred from intent (new window/search/site/first result) instead of requiring exact phrasing.
 - **Browser-App Respect**: Commands like `open safari and search ...` execute inside the requested browser instead of defaulting to Playwright Chromium.
 
@@ -603,6 +638,72 @@ SMART_FALLBACK_ENABLED=true    # Enable/disable smart fallback (default: true)
 SECRETARY_VISION_ENABLED=true  # Required for AI Vision fallback
 ```
 
+### Spotify Search & Play (Phase 4)
+
+Secretary can search for and play specific playlists, albums, artists, or tracks in Spotify by name. A multi-strategy pipeline ensures the *correct* content plays rather than resuming a previously loaded song.
+
+**Natural Language Examples:**
+```
+"open spotify and play mind over matter playlist"
+"play lofi beats album"
+"play Taylor Swift on spotify"
+"open spotify and start chill vibes playlist"
+```
+
+**Strategy Pipeline:**
+1. **`spotify:search:` URI** — Opens Spotify's search results page for the query.
+2. **AI Vision** (if enabled) — Screenshots the search results, locates the top matching card/row, clicks it, then finds and clicks the green Play button.
+3. **System Events Keyboard Navigation** — Uses macOS Accessibility (System Events) to inject Escape → Tab → Return keystrokes directly into Spotify, navigating the results without screen vision.
+4. **Context Verification** — After each attempt, AppleScript checks that Spotify is actually playing *new* content (track URI + name fingerprint) rather than the old song.
+5. **User Fallback** — If all strategies fail, the search results page is left open for manual selection.
+
+**Playback Verification:**
+- `_spotify_current_context()` captures a track URI + name fingerprint before and after navigation.
+- `_spotify_is_playing_query()` fuzzy-matches the query words against the now-playing track info.
+- A strategy is only reported as successful if the context genuinely changed *or* the query matches the current track.
+
+**Configuration:**
+```bash
+# AI Vision improves accuracy significantly for search-and-play
+SECRETARY_VISION_ENABLED=true
+OLLAMA_VISION_MODEL=llava
+SECRETARY_VISION_MIN_CONF=0.25
+```
+
+### Camera & Photo Capture (Phase 4)
+
+Secretary can open Photo Booth (or another camera app) and take a picture automatically.
+
+**Natural Language Examples:**
+```
+"open photo booth and take a picture"
+"take a photo"
+"capture a selfie with photo booth"
+"snap a picture"
+```
+
+**Strategy Pipeline:**
+1. **Open Camera App** — Launches Photo Booth (or the specified app) and waits for camera warm-up.
+2. **AppleScript Menu Click** — Tries `click menu item "Take Photo"` via System Events.
+3. **Keystroke Return** — Sends the Return key (Photo Booth's default shutter trigger) via System Events.
+4. **AI Vision** — If enabled, locates and clicks the red shutter button on screen.
+5. **pyautogui Fallback** — Sends the Return key via pyautogui as a last resort.
+6. **Image Discovery** — Scans `~/Pictures/Photo Booth Library/Pictures` for the newest image created in the last 30 seconds.
+
+### Enhanced Compound Quick Commands (Phase 4)
+
+The quick-command parser now handles multi-step compound requests without waiting for LLM planning:
+
+| Pattern | Actions |
+|---------|---------|
+| `open photo booth and take a picture` | open_app → take_picture |
+| `open spotify and play [name] playlist` | open_app → play_music (with playlist query) |
+| `open spotify and stop music` | open_app → stop_music |
+| `open chrome and search for [query]` | open_app → Cmd+L → type_text → Enter |
+| `open safari and open new window [site]` | open_app → Cmd+N → navigate |
+| `take a picture` | take_picture (standalone) |
+| `take a photo with [app]` | take_picture (with app param) |
+
 ### Intelligent Cursor Navigation (Phase 1)
 
 Recent reliability improvements for on-screen commands:
@@ -635,6 +736,356 @@ Recent persona-system improvements:
 - **Sentiment Hooks**: Positive/negative text signals from user and assistant replies can influence persona adjustment.
 - **Thread-Safe Writes**: Trait persistence updates are lock-protected to avoid concurrent write races.
 - **UI Controls**: Mode switcher is available in both Assistant and Settings views for fast role changes.
+
+### 👁️ Screen State Awareness (Agent Phase 1)
+
+The automation system now captures a live snapshot of the screen state before generating commands, giving the LLM "eyes" on what's currently visible. This dramatically improves accuracy for context-dependent tasks.
+
+**Module:** `app/automation/screen_state.py`
+
+**What Gets Captured:**
+- **Active App & Window Title** — via macOS `AppKit`/`Quartz` APIs (with `osascript` fallback)
+- **OCR Text** — visible text on screen via `pytesseract`, with phrase grouping and deduplication
+- **YOLO UI Elements** — detected buttons, icons, and interactive elements with bounding boxes
+- **Compressed Screenshot** — JPEG thumbnail for optional LLM vision analysis
+- **AI Scene Description** — optional natural-language scene summary via Ollama vision
+
+**Screen Context Injection:**
+Both the single-command planner (`_automation_llm_system_context`) and the workaround sequence planner (`_automation_workaround_system_context`) now receive live screen context as part of their system prompts. This means even the legacy automation path benefits from knowing what app is active and what text/buttons are visible.
+
+**Key Classes:**
+| Class | Purpose |
+|-------|---------|
+| `ScreenState` | Dataclass holding captured state; `.to_prompt_context()` formats for LLM |
+| `ScreenStateCapture` | Orchestrates capture pipeline; `.capture()` (full) and `.capture_lightweight()` (fast) |
+
+**Configuration:**
+```bash
+SECRETARY_VISION_ENABLED=false   # Enable AI scene description (default: false)
+OLLAMA_VISION_MODEL=llava        # Vision model for scene description
+```
+
+### 🤖 Observe-Act Agent Loop (Agent Phase 2)
+
+For complex multi-step tasks, Secretary now employs an intelligent **observe-act agent loop** that mimics how a human would interact with the GUI — look at the screen, decide what to do, execute one action, check the result, repeat.
+
+**Module:** `app/automation/task_agent.py`
+
+**How It Works:**
+```
+┌─────────┐    ┌──────────┐    ┌────────────┐    ┌─────────┐    ┌────────┐
+│ OBSERVE  │───▶│  PLAN    │───▶│  EXECUTE   │───▶│  WAIT   │───▶│ VERIFY │──┐
+│ (screen) │    │  (LLM)   │    │(dispatcher)│    │ (settle)│    │ (loop) │  │
+└─────────┘    └──────────┘    └────────────┘    └─────────┘    └────────┘  │
+     ▲                                                                       │
+     └───────────────────────────────────────────────────────────────────────┘
+```
+
+1. **Observe** — Capture screen state (active app, visible text, UI elements)
+2. **Plan** — Send state + goal + action history to LLM, get ONE next action
+3. **Execute** — Run the action through the existing dispatcher pipeline
+4. **Wait** — Let the UI settle (adaptive delay per action type)
+5. **Verify** — Loop back and observe the new state; detect if stuck
+
+**Complexity Detection:**
+The `is_complex_task()` heuristic automatically routes complex prompts to the agent loop:
+- Multi-step indicators: "and then", "after that", "first... then..."
+- App navigation + specific content: "play X playlist on Spotify"
+- Multiple action verbs in one prompt
+- In-app content references: "search for X in Y and click..."
+
+Simple commands ("open Spotify", "set volume to 50") bypass the agent and go through the fast single-command path.
+
+**Stuck Detection:**
+The agent tracks screen state hashes across iterations. If the screen hasn't changed for 3 consecutive iterations, it reports "stuck" and stops — preventing infinite loops.
+
+**Available Agent Actions:**
+| Action | Description |
+|--------|-------------|
+| `open_app` | Launch an application |
+| `click_text` | Click on visible text label |
+| `click_icon` | Click on a UI element/icon |
+| `click_at` | Click at specific coordinates |
+| `type_text` | Type text at current cursor |
+| `press_hotkey` | Execute keyboard shortcut |
+| `scroll` | Scroll up/down |
+| `wait` | Pause for UI to load |
+| `open_url` | Open URL in browser |
+| `play_music` / `stop_music` | Media control |
+| `set_volume` | Adjust system volume |
+| `close_app` | Close an application |
+| `done` | Report task completed |
+| `stuck` | Report inability to proceed |
+
+**Procedure Learning (Foundation for Phase 4):**
+When the agent successfully completes a task, it extracts a reusable procedure from the successful steps. This is returned in the result payload as `learned_procedure` for future memory storage.
+
+**Configuration:**
+```bash
+TASK_AGENT_MAX_ITERATIONS=12      # Max observe-act cycles (default: 12)
+TASK_AGENT_STEP_DELAY=1.0         # Seconds between steps (default: 1.0)
+SECRETARY_VISION_ENABLED=false    # Enable AI vision for richer screen state
+```
+
+**Example — "Play mind over matter playlist on Spotify":**
+```
+Step 1: open_app "Spotify"                    → Spotify launched
+Step 2: wait 2s (waiting for app to load)     → Waited 2.0s
+Step 3: press_hotkey ["command", "k"]         → Search bar focused
+Step 4: type_text "mind over matter"          → Text typed
+Step 5: wait 1s (waiting for results)         → Waited 1.0s
+Step 6: click_text "mind over matter"         → Clicked search result
+Step 7: click_text "Play"                     → Playback started
+Step 8: done "Playing mind over matter playlist on Spotify"
+```
+
+### ⏳ Wait / Assert Primitives (Agent Phase 3)
+
+Traditional automation uses blind `time.sleep()` calls — "click the button, sleep 3 seconds, hope the page loaded." This is fragile: too short and the UI hasn't updated; too long and the user waits for nothing.
+
+Phase 3 replaces blind sleeps with **poll-based screen conditions** that watch the screen and proceed the instant the expected state appears (or report failure after a timeout).
+
+**Module:** `app/automation/wait_conditions.py`
+
+**How It Works:**
+```
+┌───────────┐     ┌──────────────┐     ┌────────────┐
+│  ACTION   │────▶│  POLL LOOP   │────▶│  PROCEED   │
+│ (click)   │     │  capture()   │     │  or FAIL   │
+└───────────┘     │  check cond  │     └────────────┘
+                  │  sleep 0.5s  │
+                  │  repeat...   │
+                  └──────────────┘
+                   timeout → fail
+```
+
+Every primitive captures a screen snapshot, evaluates a condition, and either returns success or sleeps briefly and retries — up to a configurable timeout.
+
+**Wait Primitives (polling):**
+| Function | Description |
+|----------|-------------|
+| `wait_for_text(text, timeout)` | Poll until text appears on screen (OCR + window title) |
+| `wait_for_any_text(texts, timeout)` | Poll until any of the given texts appears |
+| `wait_for_all_texts(texts, timeout)` | Poll until all of the given texts are visible |
+| `wait_for_app(app_name, timeout)` | Poll until an app becomes frontmost |
+| `wait_for_change(ref_state, timeout)` | Poll until the screen looks different from a reference |
+| `wait_for_element(label, timeout)` | Poll until a YOLO-detected UI element appears |
+| `wait_for_regex(pattern, timeout)` | Poll until text matching a regex appears |
+
+**Assert Primitives (immediate, single check):**
+| Function | Description |
+|----------|-------------|
+| `assert_text_visible(text)` | Check if text is on screen right now |
+| `assert_app_active(app_name)` | Check if an app is frontmost right now |
+| `assert_text_not_visible(text)` | Check that text is NOT on screen |
+
+**Retry Helper:**
+| Function | Description |
+|----------|-------------|
+| `retry_action(action, condition, max_retries)` | Execute an action, check condition, retry if not met |
+
+All functions return a `WaitResult` dataclass:
+```python
+@dataclass
+class WaitResult:
+    success: bool         # Whether the condition was met
+    elapsed_ms: float     # Time taken
+    message: str          # Human-readable description
+    polls: int            # How many screen captures were done
+    final_state: ScreenState  # The screen state at completion
+```
+
+**Agent Integration:**
+The LLM agent (Phase 2) can now use these as first-class actions:
+```json
+{"action": "wait_for_text", "text": "Search", "timeout": 8}
+{"action": "wait_for_app", "app": "Spotify", "timeout": 5}
+{"action": "wait_for_change", "timeout": 5}
+{"action": "assert_text", "text": "Now Playing"}
+{"action": "assert_app", "app": "Chrome"}
+```
+
+**Smart Post-Action Waits:**
+After actions like `open_app`, `click_text`, and `play_music`, the agent now uses `wait_for_change()` instead of a fixed `time.sleep()`. This means:
+- The agent proceeds as soon as the UI updates (faster)
+- Slow transitions don't get missed (more reliable)
+- No wasted time sleeping when the UI updated instantly
+
+**Dispatcher Integration:**
+The wait/assert primitives are also available as dispatcher actions:
+```python
+dispatcher.dispatch({
+    "tool": "desktop",
+    "action": "wait_for_text",
+    "params": {"text": "Search Results", "timeout": 10}
+})
+```
+
+**Example — Robust app launch:**
+```
+Step 1: open_app "Spotify"                              → launched
+Step 2: wait_for_app "Spotify" (timeout=5)              → [✓] app active (1200ms, 3 polls)
+Step 3: wait_for_text "Search" (timeout=8)              → [✓] text found (2100ms, 5 polls)
+Step 4: click_text "Search"                             → clicked
+Step 5: type_text "mind over matter"                    → typed
+Step 6: wait_for_text "mind over matter" (timeout=6)    → [✓] results loaded (3400ms, 7 polls)
+Step 7: click_text "Mind Over Matter"                   → clicked result
+Step 8: assert_text "Play"                              → [✓] Play button visible
+Step 9: click_text "Play"                               → playback started
+Step 10: done "Playing Mind Over Matter on Spotify"
+```
+
+### 🧠 Procedure Learning & Memory (Agent Phase 4)
+
+After a complex task completes successfully, the agent **extracts a reusable procedure** from the successful steps and stores it to disk. Next time a similar task is requested, the stored procedure can be replayed instantly — skipping the expensive LLM observe-act loop entirely.
+
+**Module:** `app/automation/procedure_memory.py`
+
+**How It Works:**
+```
+┌──────────────────────────────────────────────────────────┐
+│                   ProcedureMemory                        │
+│  ┌──────────┐    ┌──────────┐    ┌───────────────────┐   │
+│  │  store()  │    │ recall() │    │ generalize_and_   │   │
+│  │          │    │          │    │ replay()           │   │
+│  └──────────┘    └──────────┘    └───────────────────┘   │
+│       ↓               ↓                ↓                 │
+│  ┌─────────────────────────────────────────────────────┐ │
+│  │          JSON file storage                          │ │
+│  │   ~/.secretary/procedures/                          │ │
+│  │     <hash>.json   — one file per procedure          │ │
+│  │     _index.json   — goal → hash fast lookup         │ │
+│  └─────────────────────────────────────────────────────┘ │
+└──────────────────────────────────────────────────────────┘
+```
+
+**Procedure Storage Format:**
+Each learned procedure is stored as a JSON file:
+```json
+{
+  "id": "a3f9b1c2",
+  "goal": "play mind over matter playlist on spotify",
+  "goal_template": "play {query} playlist on {app}",
+  "tags": ["music", "spotify", "playlist"],
+  "steps": [
+    {"action": "open_app", "params": {"application": "Spotify"}, "wait_after": null},
+    {"action": "wait_for_app", "params": {"app": "Spotify"}, "wait_after": null},
+    {"action": "press_hotkey", "params": {"keys": ["command", "k"]}, "wait_after": "change"},
+    {"action": "type_text", "params": {"text": "mind over matter"}, "wait_after": "change"},
+    {"action": "click_text", "params": {"text": "Mind Over Matter"}, "wait_after": "change"},
+    {"action": "click_text", "params": {"text": "Play"}, "wait_after": null}
+  ],
+  "success_count": 3,
+  "fail_count": 0,
+  "avg_duration_ms": 8500.0,
+  "created_at": "2026-03-01T12:00:00",
+  "last_used_at": "2026-03-03T09:30:00"
+}
+```
+
+**Key Features:**
+- **Automatic extraction** — On successful task completion, the agent stores the procedure automatically
+- **Deduplication** — If a procedure for the same goal already exists, keeps the shorter (more efficient) version
+- **Reliability tracking** — `success_count` / `fail_count` drive a reliability score; unreliable procedures are skipped during recall
+- **Rolling duration average** — 70/30 weighted average of execution times
+- **Auto-pruning** — Maximum 200 stored procedures (configurable), oldest/least reliable pruned first
+
+**Recall Logic:**
+1. **Exact match** — Hash the normalized goal; if a procedure file exists, return it instantly
+2. **Fuzzy match** — Score all stored procedures by weighted combination:
+   - Sequence similarity (35%) — `difflib.SequenceMatcher`
+   - Jaccard token overlap (30%) — shared words / total words
+   - Template similarity (35%) — structural match via goal templates
+3. **Tag boosting** — Procedures with matching semantic tags (app names, content types, action verbs) get a score boost
+4. **Reliability threshold** — Procedures with reliability < 0.3 are filtered out
+
+**Configuration:**
+```bash
+SECRETARY_PROCEDURE_DIR=~/.secretary/procedures   # Storage directory
+SECRETARY_RECALL_THRESHOLD=0.55                    # Min similarity for fuzzy recall
+SECRETARY_MAX_PROCEDURES=200                       # Max stored procedures
+```
+
+### 🔄 Generalization — Recall, Adapt, Replay (Agent Phase 5)
+
+Phase 5 closes the learning loop: when a *new* task arrives that is *similar* (but not identical) to a learned procedure, Secretary **adapts and replays** the stored procedure with new parameters — no LLM calls needed.
+
+**How It Works:**
+```
+New task: "play chill vibes playlist on spotify"
+              │
+              ▼
+  ┌──────────────────────┐
+  │  recall("chill...")  │  ← fuzzy match finds "play mind over matter playlist on spotify"
+  └──────────────────────┘
+              │
+              ▼
+  ┌──────────────────────────────────────────┐
+  │  Template:  "play {query} playlist on {app}" │
+  │  Old bindings: {query: "mind over matter", app: "spotify"} │
+  │  New bindings: {query: "chill vibes", app: "spotify"}      │
+  └──────────────────────────────────────────┘
+              │
+              ▼
+  ┌──────────────────────┐
+  │  adapt_procedure()   │  ← replaces "mind over matter" → "chill vibes" in all steps
+  └──────────────────────┘
+              │
+              ▼
+  ┌──────────────────────┐
+  │  replay step-by-step │  ← executes adapted steps via dispatcher
+  └──────────────────────┘
+              │
+        ┌─────┴─────┐
+        │           │
+     success     failure
+        │           │
+   return result  fall back to
+                  full agent loop
+```
+
+**Template Extraction:**
+The `extract_template()` function identifies semantic slots in goal text:
+| Placeholder | Detects |
+|-------------|---------|
+| `{app}` | Known app names (Spotify, Chrome, Safari, Slack, etc.) |
+| `{query}` | Quoted strings, "search for X", "play X" content |
+| `{url}` | URLs (http://, https://, www.) |
+| `{path}` | File paths (/Users/..., ~/...) |
+
+**Replay Verification:**
+Each step is executed and checked:
+- If a step fails and is **not optional**, replay aborts and falls back to the full agent loop
+- If a step fails and **is optional**, it's skipped
+- Post-step waits from the stored procedure are honored
+- On success, the procedure's `success_count` and `avg_duration_ms` are updated
+
+**Pipeline Integration:**
+When `TaskAgent.run(goal)` is called:
+1. **First** — Try `_try_procedure_replay(goal)` (Phase 5)
+2. If replay succeeds → return immediately (fast, no LLM calls)
+3. If replay fails or no match → fall through to full observe-act loop (Phase 2)
+4. If full loop succeeds → `_store_procedure(goal, result)` (Phase 4) saves it for next time
+
+**Activity Log Events:**
+The UI activity log shows procedure events in real-time:
+```
+[info]    Replaying learned procedure (6 steps, 92% match): play chill vibes on spotify
+[info]    Replay step 1/6: open_app
+[info]    Replay step 2/6: wait_for_app
+[info]    Replay step 3/6: press_hotkey
+[info]    Replay step 4/6: type_text
+[info]    Replay step 5/6: click_text
+[info]    Replay step 6/6: click_text
+[success] Procedure replay completed (6 steps, 7200ms)
+```
+
+On failure:
+```
+[warning] Procedure replay failed at step 5: click_text → text not found
+[warning] Procedure replay failed at step 5, falling back to full agent loop
+[info]    Agent loop started: play chill vibes playlist on spotify
+```
 
 ## 🛠️ Development Guide
 
@@ -682,7 +1133,10 @@ Recent persona-system improvements:
 - **Routing Layer**: `app/gui/routing/` - Intent classification and routing
 - **Automation Layer**: `app/automation/` - Desktop and browser control
 - **Perception Layer**: `app/perception/` - Audio and visual processing
-- **Memory Layer**: `app/episodic/` and `app/memory_manager.py`
+- **Persona Layer**: `app/persona/` - Personality engine, conversation modes, event-driven adaptation
+- **Memory Layer**: `app/memory/` - 3-Lane memory system (Raw/Fact/Summary)
+- **Episodic Layer**: `app/episodic/` - Episode tracking and semantic search
+- **Privacy Layer**: `app/privacy/` - Identity protection, sensitivity analysis, placeholder system
 
 **Frontend Architecture:**
 - **React Components**: `desktop/src/components/`

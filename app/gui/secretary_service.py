@@ -48,6 +48,45 @@ except Exception as exc:  # pragma: no cover - runtime environment dependent
 from app.gui.routing.classifier import classify_intent
 from app.gui.routing.capability_engine import compute_capability_scores
 from app.gui.routing.decision_engine import decide_route
+
+try:
+    from app.automation.screen_state import ScreenStateCapture, ScreenState
+    SCREEN_STATE_AVAILABLE = True
+except Exception:
+    ScreenStateCapture = None  # type: ignore[assignment,misc]
+    ScreenState = None  # type: ignore[assignment,misc]
+    SCREEN_STATE_AVAILABLE = False
+
+try:
+    from app.automation.task_agent import TaskAgent, AgentResult, is_complex_task
+    TASK_AGENT_AVAILABLE = True
+except Exception:
+    TaskAgent = None  # type: ignore[assignment,misc]
+    AgentResult = None  # type: ignore[assignment,misc]
+    is_complex_task = None  # type: ignore[assignment]
+    TASK_AGENT_AVAILABLE = False
+
+try:
+    from app.automation.wait_conditions import (
+        WaitResult,
+        wait_for_text,
+        wait_for_app,
+        wait_for_change,
+        assert_text_visible,
+        assert_app_active,
+    )
+    WAIT_CONDITIONS_AVAILABLE = True
+except Exception:
+    WAIT_CONDITIONS_AVAILABLE = False
+
+try:
+    from app.automation.procedure_memory import ProcedureMemory, ReplayResult
+    PROCEDURE_MEMORY_AVAILABLE = True
+except Exception:
+    ProcedureMemory = None  # type: ignore[assignment,misc]
+    ReplayResult = None  # type: ignore[assignment,misc]
+    PROCEDURE_MEMORY_AVAILABLE = False
+
 from app.episodic.manager import create_episode, summarize_entries, list_episodes
 from app.privacy.identity_store import IdentityStore
 from app.privacy.placeholder import map_placeholders
@@ -4323,7 +4362,23 @@ class SecretaryService:
                 return self.run_automation(action_name="Quick automation", command=quick_command)
             except Exception:
                 pass
-        
+
+        # ── Phase 2: Observe-Act Agent Loop for complex tasks ──
+        # If the task is complex (multi-step, requires navigation, specific
+        # in-app content), use the agent loop which observes the screen between
+        # each step instead of planning blindly.
+        if TASK_AGENT_AVAILABLE and is_complex_task(prompt):
+            try:
+                agent_result = self._run_task_agent(prompt)
+                if agent_result is not None:
+                    return agent_result
+                # Agent returned None → fall through to legacy path
+            except Exception as exc:
+                self._append_activity(
+                    f"Task agent error, falling back to legacy: {exc}",
+                    level="warning",
+                )
+
         # Fall back to LLM for other commands
         generated = self.generate_automation_command(prompt=prompt)
         if generated.get("success") and isinstance(generated.get("command"), dict):
@@ -4400,6 +4455,226 @@ class SecretaryService:
             self._append_activity(f"Automation policy update failed: {exc}", level="error")
             return {"error": str(exc)}
         return result
+
+    # ------------------------------------------------------------------
+    # Phase 2: Observe-Act Agent Loop — glue code
+    # ------------------------------------------------------------------
+
+    def _run_task_agent(self, prompt: str) -> Optional[Dict[str, Any]]:
+        """
+        Create a TaskAgent instance, run the observe-act loop, and return
+        the result formatted as the standard automation payload dict.
+
+        Returns None if the agent cannot be instantiated or if the result
+        should fall through to the legacy path.
+        """
+        if not TASK_AGENT_AVAILABLE or TaskAgent is None:
+            return None
+
+        self._append_activity(
+            f"Task agent activated for: {prompt[:80]}{'…' if len(prompt) > 80 else ''}",
+            level="info",
+        )
+
+        # --- LLM generator callable ---
+        # The TaskAgent expects a callable (prompt_text, system_context) -> str.
+        # We collect the streaming chunks from Ollama into a single string.
+        def llm_generator(prompt_text: str, system_context: Optional[str] = None) -> str:
+            chunks: List[str] = []
+            for chunk in self.ollama.generate_response(
+                prompt_text,
+                system_context=system_context,
+            ):
+                chunks.append(chunk)
+                # Safety limit: agent prompts should not need huge responses
+                if len("".join(chunks)) > 1600:
+                    break
+            return "".join(chunks).strip()
+
+        # --- Action executor callable ---
+        # The TaskAgent expects a callable (command_dict) -> str.
+        def action_executor(command: Dict[str, Any]) -> str:
+            dispatcher = self._get_dispatcher()
+            result = dispatcher.dispatch(command)
+            # Publish to event bus for UI feedback
+            if self.event_bus is not None:
+                self.event_bus.publish(
+                    "ACTION_EXECUTED",
+                    {"command": command, "result": result, "source": "task_agent"},
+                )
+            return str(result or "")
+
+        # --- Event emitter for agent status ---
+        def agent_event_emitter(event_type: str, data: Dict[str, Any]) -> None:
+            self._emit(event_type, data)
+            # Also push to activity log
+            msg = data.get("summary") or data.get("reason") or data.get("goal", "")
+            if event_type == "task_agent_started":
+                self._append_activity(f"Agent loop started: {msg[:120]}", level="info")
+            elif event_type == "task_agent_step":
+                action = data.get("action", "?")
+                iteration = data.get("iteration", "?")
+                self._append_activity(
+                    f"Agent step {iteration}: {action} {json.dumps(data.get('params', {}))[:100]}",
+                    level="info",
+                )
+            elif event_type == "task_agent_done":
+                self._append_activity(f"Agent completed: {msg[:120]}", level="success")
+            elif event_type in ("task_agent_stuck", "task_agent_max_iterations"):
+                self._append_activity(f"Agent stopped: {msg[:120]}", level="warning")
+            # Phase 4/5 — Procedure memory events
+            elif event_type == "procedure_stored":
+                pid = data.get("procedure_id", "?")
+                sc = data.get("steps_count", "?")
+                self._append_activity(
+                    f"Learned procedure ({sc} steps) for: {msg[:100]}",
+                    level="success",
+                )
+            elif event_type == "procedure_replay_started":
+                pid = data.get("procedure_id", "?")
+                sim = data.get("similarity", 0)
+                sc = data.get("steps_count", "?")
+                self._append_activity(
+                    f"Replaying learned procedure ({sc} steps, {sim:.0%} match): {msg[:100]}",
+                    level="info",
+                )
+            elif event_type == "procedure_replay_step":
+                idx = data.get("step_index", "?")
+                total = data.get("step_total", "?")
+                action = data.get("action", "?")
+                self._append_activity(
+                    f"Replay step {idx}/{total}: {action}",
+                    level="info",
+                )
+            elif event_type == "procedure_replay_done":
+                sc = data.get("steps_completed", "?")
+                dur = data.get("duration_ms", 0)
+                self._append_activity(
+                    f"Procedure replay completed ({sc} steps, {dur:.0f}ms)",
+                    level="success",
+                )
+            elif event_type == "procedure_replay_failed":
+                failed_at = data.get("failed_at", "?")
+                result_str = data.get("result", "")[:80]
+                self._append_activity(
+                    f"Procedure replay failed at step {failed_at}: {result_str}",
+                    level="warning",
+                )
+            elif event_type == "procedure_replay_fallback":
+                pid = data.get("procedure_id", "?")
+                failed_at = data.get("failed_at", "?")
+                self._append_activity(
+                    f"Procedure replay failed at step {failed_at}, falling back to full agent loop",
+                    level="warning",
+                )
+
+        # --- Get the desktop controller from the dispatcher ---
+        dispatcher = self._get_dispatcher()
+        desktop_controller = getattr(dispatcher, "desktop", None)
+
+        # --- Phase 4/5: Procedure memory for learning & replay ---
+        proc_memory = None
+        if PROCEDURE_MEMORY_AVAILABLE and ProcedureMemory is not None:
+            try:
+                proc_memory = ProcedureMemory()
+            except Exception:
+                pass
+
+        try:
+            agent = TaskAgent(
+                llm_generator=llm_generator,
+                action_executor=action_executor,
+                desktop_controller=desktop_controller,
+                max_iterations=int(os.getenv("TASK_AGENT_MAX_ITERATIONS", "12")),
+                step_delay=float(os.getenv("TASK_AGENT_STEP_DELAY", "1.0")),
+                enable_vision=os.getenv("SECRETARY_VISION_ENABLED", "false").lower()
+                in ("true", "1", "yes", "on"),
+                governor=getattr(dispatcher, "governor", None),
+                event_emitter=agent_event_emitter,
+                procedure_memory=proc_memory,
+            )
+        except Exception as exc:
+            self._append_activity(f"Task agent init failed: {exc}", level="error")
+            return None
+
+        try:
+            agent_result = agent.run(goal=prompt)
+        except Exception as exc:
+            self._append_activity(f"Task agent run failed: {exc}", level="error")
+            return None
+
+        if agent_result is None:
+            return None
+
+        # --- Format as standard automation payload ---
+        steps_summary = []
+        for step in (agent_result.steps or []):
+            action_desc = "unknown"
+            if step.parsed_action:
+                action_desc = step.parsed_action.get("action", "unknown")
+            steps_summary.append({
+                "index": step.iteration,
+                "action": action_desc,
+                "success": step.success,
+                "result": (step.action_result or "")[:200],
+                "duration_ms": round(step.duration_ms, 1),
+            })
+
+        payload: Dict[str, Any] = {
+            "action_name": "Task agent automation",
+            "success": agent_result.success,
+            "result": agent_result.summary,
+            "steps": steps_summary,
+            "source": "task_agent",
+            "total_iterations": agent_result.total_iterations,
+            "total_duration_ms": round(agent_result.total_duration_ms, 1),
+            "goal": agent_result.goal,
+        }
+        if agent_result.learned_procedure:
+            payload["learned_procedure"] = agent_result.learned_procedure
+
+        self._emit("automation_result", payload)
+        try:
+            self._adapt_persona_from_automation_payload(payload)
+        except Exception:
+            pass
+
+        return payload
+
+    # ------------------------------------------------------------------
+    # Phase 1: Screen State Context helpers
+    # ------------------------------------------------------------------
+
+    def _get_screen_state_context(self, lightweight: bool = True) -> str:
+        """
+        Capture the current screen state and return it as a text string
+        suitable for injecting into LLM system prompts.
+
+        Args:
+            lightweight: If True, skip AI description and use faster capture.
+
+        Returns:
+            A multi-line text block describing current screen state,
+            or an empty string if capture is unavailable/fails.
+        """
+        if not SCREEN_STATE_AVAILABLE or ScreenStateCapture is None:
+            return ""
+        try:
+            dispatcher = self._get_dispatcher()
+            desktop_controller = getattr(dispatcher, "desktop", None)
+            capture = ScreenStateCapture(
+                desktop_controller=desktop_controller,
+                enable_ocr=True,
+                enable_yolo=bool(desktop_controller),
+                enable_ai_description=False,
+            )
+            if lightweight:
+                state = capture.capture_lightweight()
+            else:
+                state = capture.capture()
+            return state.to_prompt_context()
+        except Exception:
+            return ""
 
     def generate_automation_command(self, prompt: str) -> Dict[str, Any]:
         clean_prompt = (prompt or "").strip()
@@ -5808,9 +6083,8 @@ Return ONLY the JSON, no explanation.'''
         
         return None
 
-    @staticmethod
-    def _automation_workaround_system_context() -> str:
-        return (
+    def _automation_workaround_system_context(self) -> str:
+        base = (
             "Return only JSON. Build the smallest safe automation plan using only supported actions. "
             "When a request is not directly supported, decompose it into a sequence of valid actions. "
             "Output schema: {\"commands\":[...],\"notes\":\"optional short rationale\"}. "
@@ -5827,10 +6101,20 @@ Return ONLY the JSON, no explanation.'''
             "desktop.cut(), desktop.select_all(). "
             "Do not invent unknown tools/actions. Do not include markdown or prose outside JSON."
         )
+        # Phase 1: inject live screen context so the planner knows what's visible
+        try:
+            screen_ctx = self._get_screen_state_context(lightweight=True)
+            if screen_ctx:
+                base += (
+                    "\n\nCURRENT SCREEN CONTEXT (use this to make better decisions):\n"
+                    + screen_ctx
+                )
+        except Exception:
+            pass
+        return base
 
-    @staticmethod
-    def _automation_llm_system_context() -> str:
-        return (
+    def _automation_llm_system_context(self) -> str:
+        base = (
             "Return only a JSON object for a single automation command. "
             "If the user asks to open, close, exit, or quit an app, return the appropriate open_app or desktop.close_application command. "
             "If the user mentions volume up/down or set volume, return desktop.set_volume. "
@@ -5883,6 +6167,17 @@ Return ONLY the JSON, no explanation.'''
             '{"tool":"desktop","action":"select_all","params":{}}\n'
             "Do not include markdown or commentary."
         )
+        # Phase 1: inject live screen context so the planner knows what's visible
+        try:
+            screen_ctx = self._get_screen_state_context(lightweight=True)
+            if screen_ctx:
+                base += (
+                    "\n\nCURRENT SCREEN CONTEXT (use this to inform your command choice):\n"
+                    + screen_ctx
+                )
+        except Exception:
+            pass
+        return base
 
     @staticmethod
     def _parse_automation_json(text: str) -> Optional[Dict[str, Any]]:

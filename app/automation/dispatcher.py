@@ -14,6 +14,23 @@ from app.automation.governor import SafetyGovernor
 from app.automation.registry import evaluate, get_threshold
 from app.automation.telemetry import record
 import time
+
+try:
+    from app.automation.wait_conditions import (
+        wait_for_text,
+        wait_for_any_text,
+        wait_for_app,
+        wait_for_change,
+        wait_for_element,
+        wait_for_regex,
+        assert_text_visible,
+        assert_app_active,
+        assert_text_not_visible,
+        check_screen,
+    )
+    WAIT_CONDITIONS_AVAILABLE = True
+except Exception:
+    WAIT_CONDITIONS_AVAILABLE = False
 try:
     from app.database import log_event
     DB_IMPORT_ERROR: Optional[Exception] = None
@@ -265,6 +282,54 @@ class ActionDispatcher:
             return self.desktop.cut()
         elif action == "select_all":
             return self.desktop.select_all()
+        # --- Phase 3: Wait / Assert primitives ---
+        elif action == "wait_for_text" and WAIT_CONDITIONS_AVAILABLE:
+            result = wait_for_text(
+                params.get("text", ""),
+                timeout=float(params.get("timeout", 10)),
+                interval=float(params.get("interval", 0.5)),
+                desktop_controller=self.desktop,
+            )
+            return str(result)
+        elif action == "wait_for_app" and WAIT_CONDITIONS_AVAILABLE:
+            result = wait_for_app(
+                params.get("app", "") or params.get("application", ""),
+                timeout=float(params.get("timeout", 10)),
+                interval=float(params.get("interval", 0.5)),
+                desktop_controller=self.desktop,
+            )
+            return str(result)
+        elif action == "wait_for_change" and WAIT_CONDITIONS_AVAILABLE:
+            result = wait_for_change(
+                timeout=float(params.get("timeout", 10)),
+                interval=float(params.get("interval", 0.5)),
+                desktop_controller=self.desktop,
+            )
+            return str(result)
+        elif action == "wait_for_element" and WAIT_CONDITIONS_AVAILABLE:
+            result = wait_for_element(
+                params.get("label", ""),
+                timeout=float(params.get("timeout", 10)),
+                interval=float(params.get("interval", 0.5)),
+                min_confidence=float(params.get("min_confidence", 0.3)),
+                desktop_controller=self.desktop,
+            )
+            return str(result)
+        elif action == "assert_text_visible" and WAIT_CONDITIONS_AVAILABLE:
+            result = assert_text_visible(
+                params.get("text", ""),
+                desktop_controller=self.desktop,
+            )
+            return str(result)
+        elif action == "assert_app_active" and WAIT_CONDITIONS_AVAILABLE:
+            result = assert_app_active(
+                params.get("app", "") or params.get("application", ""),
+                desktop_controller=self.desktop,
+            )
+            return str(result)
+        elif action == "check_screen" and WAIT_CONDITIONS_AVAILABLE:
+            state = check_screen(desktop_controller=self.desktop)
+            return state.to_prompt_context()
         else:
             return f"Unknown desktop action: {action}"
 
@@ -382,6 +447,20 @@ class ActionDispatcher:
                 return "Cut to clipboard"
             if action == "select_all":
                 return "Select all"
+            if action == "wait_for_text":
+                return f"Wait for text '{params.get('text', '')}' to appear on screen"
+            if action == "wait_for_app":
+                return f"Wait for app '{params.get('app', '') or params.get('application', '')}' to activate"
+            if action == "wait_for_change":
+                return f"Wait for screen to change (timeout={params.get('timeout', 10)}s)"
+            if action == "wait_for_element":
+                return f"Wait for UI element '{params.get('label', '')}' to appear"
+            if action == "assert_text_visible":
+                return f"Assert text '{params.get('text', '')}' is visible"
+            if action == "assert_app_active":
+                return f"Assert app '{params.get('app', '') or params.get('application', '')}' is active"
+            if action == "check_screen":
+                return "Check current screen state"
         return f"{tool} {action} with params {params}"
 
     def _log(self, tool, action, params, outcome):

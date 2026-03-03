@@ -1,0 +1,445 @@
+"""
+Phase 1: Screen State Awareness
+
+Captures and describes the current screen state for LLM planning context.
+Combines:
+  - Active app / window title (via macOS APIs or ScreenEye)
+  - OCR text visible on screen (via pytesseract)
+  - YOLO-detected UI element bounding boxes
+  - Optional AI vision description
+
+This module gives the LLM "eyes" — it knows what's on screen before
+generating automation plans, dramatically improving accuracy.
+"""
+from __future__ import annotations
+
+import base64
+import io
+import json
+import os
+import platform
+import subprocess
+import time
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Tuple
+
+try:
+    import pyautogui
+except Exception:
+    pyautogui = None
+
+try:
+    from PIL import Image
+except Exception:
+    Image = None
+
+try:
+    import pytesseract  # type: ignore
+except Exception:
+    pytesseract = None
+
+try:
+    import mss
+except Exception:
+    mss = None
+
+
+@dataclass
+class ScreenState:
+    """Snapshot of the current screen state."""
+    app_name: str = ""
+    window_title: str = ""
+    visible_text: List[str] = field(default_factory=list)
+    ui_elements: List[Dict[str, Any]] = field(default_factory=list)
+    screen_size: Tuple[int, int] = (0, 0)
+    timestamp: float = 0.0
+    ai_description: str = ""
+    screenshot_b64: str = ""  # compressed JPEG for LLM vision
+
+    def to_prompt_context(self, include_image: bool = False, max_text_items: int = 40) -> str:
+        """Format screen state as text context for LLM planning prompts."""
+        lines: List[str] = []
+        lines.append("=== CURRENT SCREEN STATE ===")
+        lines.append(f"Active App: {self.app_name or 'Unknown'}")
+        lines.append(f"Window Title: {self.window_title or 'Unknown'}")
+        lines.append(f"Screen Size: {self.screen_size[0]}x{self.screen_size[1]}")
+
+        if self.visible_text:
+            deduplicated = _deduplicate_text(self.visible_text)
+            truncated = deduplicated[:max_text_items]
+            lines.append(f"Visible Text on Screen ({len(truncated)} items):")
+            for t in truncated:
+                lines.append(f"  - \"{t}\"")
+
+        if self.ui_elements:
+            lines.append(f"Detected UI Elements ({len(self.ui_elements)}):")
+            for elem in self.ui_elements[:15]:
+                label = elem.get("label", elem.get("class", "element"))
+                conf = elem.get("confidence", 0)
+                x, y = elem.get("x", 0), elem.get("y", 0)
+                lines.append(f"  - {label} at ({x},{y}) conf={conf:.0%}")
+
+        if self.ai_description:
+            lines.append(f"AI Scene Description: {self.ai_description}")
+
+        lines.append("=== END SCREEN STATE ===")
+        return "\n".join(lines)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "app_name": self.app_name,
+            "window_title": self.window_title,
+            "visible_text": self.visible_text[:50],
+            "ui_elements": self.ui_elements[:20],
+            "screen_size": list(self.screen_size),
+            "timestamp": self.timestamp,
+            "ai_description": self.ai_description,
+        }
+
+
+def _deduplicate_text(items: List[str]) -> List[str]:
+    """Remove near-duplicate OCR fragments."""
+    seen: set = set()
+    result: List[str] = []
+    for item in items:
+        key = item.strip().lower()
+        if not key or len(key) < 2:
+            continue
+        if key in seen:
+            continue
+        # Skip if this is a substring of an already-seen item
+        is_sub = False
+        for s in seen:
+            if key in s or s in key:
+                is_sub = True
+                break
+        if is_sub:
+            continue
+        seen.add(key)
+        result.append(item.strip())
+    return result
+
+
+class ScreenStateCapture:
+    """
+    Captures the current screen state using available perception tools.
+
+    Usage:
+        capture = ScreenStateCapture(desktop_controller=dc)
+        state = capture.capture()
+        prompt_context = state.to_prompt_context()
+    """
+
+    # Compression settings for LLM vision
+    VISION_MAX_DIM = int(os.getenv("SECRETARY_VISION_MAX_DIM", "1024") or "1024")
+    VISION_JPEG_QUALITY = int(os.getenv("SECRETARY_VISION_JPEG_QUALITY", "65") or "65")
+
+    def __init__(
+        self,
+        desktop_controller: Any = None,
+        enable_ocr: bool = True,
+        enable_yolo: bool = True,
+        enable_ai_description: bool = False,
+    ) -> None:
+        self._desktop = desktop_controller
+        self._enable_ocr = enable_ocr
+        self._enable_yolo = enable_yolo
+        self._enable_ai_description = enable_ai_description
+
+    def capture(self, include_screenshot_b64: bool = False) -> ScreenState:
+        """Take a full snapshot of the current screen state."""
+        state = ScreenState(timestamp=time.time())
+
+        # 1) Active app / window
+        app_info = self._get_active_app()
+        state.app_name = app_info.get("app_name", "")
+        state.window_title = app_info.get("window_title", "")
+
+        # 2) Screenshot
+        screenshot = self._take_screenshot()
+        if screenshot is not None:
+            state.screen_size = screenshot.size
+
+            # 3) OCR — extract visible text
+            if self._enable_ocr:
+                state.visible_text = self._extract_text(screenshot)
+
+            # 4) YOLO — detect UI elements
+            if self._enable_yolo:
+                state.ui_elements = self._detect_ui_elements(screenshot)
+
+            # 5) Compressed screenshot for LLM vision
+            if include_screenshot_b64 or self._enable_ai_description:
+                state.screenshot_b64 = self._compress_screenshot(screenshot)
+
+            # 6) AI description of the screen
+            if self._enable_ai_description and state.screenshot_b64:
+                state.ai_description = self._describe_screen(state.screenshot_b64, screenshot.size)
+
+        return state
+
+    def capture_lightweight(self) -> ScreenState:
+        """Quick capture: just app info + OCR, no YOLO or vision."""
+        state = ScreenState(timestamp=time.time())
+        app_info = self._get_active_app()
+        state.app_name = app_info.get("app_name", "")
+        state.window_title = app_info.get("window_title", "")
+        screenshot = self._take_screenshot()
+        if screenshot is not None:
+            state.screen_size = screenshot.size
+            if self._enable_ocr:
+                state.visible_text = self._extract_text(screenshot)
+        return state
+
+    # ------------------------------------------------------------------
+    # Private helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _get_active_app() -> Dict[str, str]:
+        """Get the currently active application and window title."""
+        if platform.system() != "Darwin":
+            return {"app_name": "Unknown", "window_title": "Unknown"}
+        try:
+            from AppKit import NSWorkspace  # type: ignore
+            from Quartz import (  # type: ignore
+                CGWindowListCopyWindowInfo,
+                kCGWindowListOptionOnScreenOnly,
+                kCGNullWindowID,
+            )
+            ws = NSWorkspace.sharedWorkspace()
+            app = ws.frontmostApplication()
+            app_name = app.localizedName() or "Unknown"
+            pid = app.processIdentifier()
+            window_title = "Unknown"
+            window_list = CGWindowListCopyWindowInfo(
+                kCGWindowListOptionOnScreenOnly, kCGNullWindowID
+            )
+            for win in window_list:
+                if win.get("kCGWindowOwnerPID") == pid:
+                    title = win.get("kCGWindowName")
+                    if title:
+                        window_title = str(title)
+                        break
+            return {"app_name": str(app_name), "window_title": window_title}
+        except Exception:
+            # Fallback using osascript
+            try:
+                result = subprocess.run(
+                    [
+                        "osascript",
+                        "-e",
+                        'tell application "System Events" to get name of first application process whose frontmost is true',
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                )
+                app_name = (result.stdout or "").strip() or "Unknown"
+                return {"app_name": app_name, "window_title": "Unknown"}
+            except Exception:
+                return {"app_name": "Unknown", "window_title": "Unknown"}
+
+    @staticmethod
+    def _take_screenshot() -> Optional[Any]:
+        """Take a screenshot, preferring mss for speed."""
+        try:
+            if mss is not None and Image is not None:
+                with mss.mss() as sct:
+                    mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+                    shot = sct.grab(mon)
+                    return Image.frombytes("RGB", shot.size, shot.rgb)
+        except Exception:
+            pass
+        try:
+            if pyautogui is not None:
+                return pyautogui.screenshot().convert("RGB")
+        except Exception:
+            pass
+        return None
+
+    @staticmethod
+    def _extract_text(screenshot: Any) -> List[str]:
+        """Run OCR on screenshot and return unique text fragments."""
+        if pytesseract is None:
+            return []
+        try:
+            data = pytesseract.image_to_data(
+                screenshot, output_type=pytesseract.Output.DICT, config="--psm 11"
+            )
+            texts: List[str] = []
+            n = len(data.get("text", []))
+            for i in range(n):
+                word = str(data["text"][i] or "").strip()
+                conf = int(data.get("conf", [0])[i] or 0)
+                if word and conf > 40 and len(word) >= 2:
+                    texts.append(word)
+            # Group consecutive words into phrases
+            phrases = _group_ocr_words_into_phrases(data)
+            # Combine individual words + phrases, deduplicate
+            combined = list(set(phrases + texts))
+            return combined[:80]
+        except Exception:
+            return []
+
+    def _detect_ui_elements(self, screenshot: Any) -> List[Dict[str, Any]]:
+        """Use YOLO to detect UI element bounding boxes."""
+        if self._desktop is None:
+            return []
+        try:
+            model = self._desktop._get_yolo_model()
+            if model is None:
+                return []
+            device = self._desktop.SECRETARY_YOLO_DEVICE or None
+            conf = self._desktop.SECRETARY_YOLO_CONF
+            results = model.predict(screenshot, device=device, conf=conf, verbose=False)
+            if not results or not getattr(results[0], "boxes", None):
+                return []
+            boxes = results[0].boxes
+            elements: List[Dict[str, Any]] = []
+            xyxy = boxes.xyxy
+            if hasattr(xyxy, "cpu"):
+                xyxy = xyxy.cpu().numpy()
+            elif hasattr(xyxy, "numpy"):
+                xyxy = xyxy.numpy()
+            confs = boxes.conf
+            if hasattr(confs, "cpu"):
+                confs = confs.cpu().numpy()
+            elif hasattr(confs, "numpy"):
+                confs = confs.numpy()
+            cls_ids = boxes.cls
+            if hasattr(cls_ids, "cpu"):
+                cls_ids = cls_ids.cpu().numpy()
+            elif hasattr(cls_ids, "numpy"):
+                cls_ids = cls_ids.numpy()
+            names = getattr(results[0], "names", {}) or {}
+            max_boxes = self._desktop.SECRETARY_YOLO_MAX_BOXES
+            for idx in range(min(len(xyxy), max_boxes)):
+                x1, y1, x2, y2 = [int(v) for v in xyxy[idx][:4]]
+                cx = (x1 + x2) // 2
+                cy = (y1 + y2) // 2
+                c = float(confs[idx]) if idx < len(confs) else 0.0
+                cls_id = int(cls_ids[idx]) if idx < len(cls_ids) else -1
+                label = names.get(cls_id, f"class_{cls_id}")
+                elements.append({
+                    "label": label,
+                    "x": cx,
+                    "y": cy,
+                    "x1": x1,
+                    "y1": y1,
+                    "x2": x2,
+                    "y2": y2,
+                    "confidence": c,
+                })
+            return elements
+        except Exception:
+            return []
+
+    def _compress_screenshot(self, screenshot: Any) -> str:
+        """Compress screenshot to base64 JPEG for LLM vision."""
+        if Image is None:
+            return ""
+        try:
+            img = screenshot
+            w, h = img.size
+            max_dim = self.VISION_MAX_DIM
+            if max_dim > 0 and (w > max_dim or h > max_dim):
+                scale = float(max_dim) / float(max(w, h))
+                nw = max(1, int(w * scale))
+                nh = max(1, int(h * scale))
+                img = img.resize((nw, nh))
+            buf = io.BytesIO()
+            quality = max(20, min(95, self.VISION_JPEG_QUALITY))
+            img.save(buf, format="JPEG", quality=quality, optimize=True)
+            return base64.b64encode(buf.getvalue()).decode("ascii")
+        except Exception:
+            return ""
+
+    def _describe_screen(self, screenshot_b64: str, original_size: Tuple[int, int]) -> str:
+        """Use Ollama vision model to describe what's on screen."""
+        if not screenshot_b64:
+            return ""
+        try:
+            import urllib.request
+
+            base_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/")
+            model = (
+                os.getenv("OLLAMA_VISION_MODEL", "").strip()
+                or os.getenv("OLLAMA_MODEL_NAME", "").strip()
+                or "llava"
+            )
+            prompt = (
+                f"Screenshot size: {original_size[0]}x{original_size[1]}. "
+                "Briefly describe what application is shown, what page/view is visible, "
+                "and list the main interactive elements you can see (buttons, menus, text fields, "
+                "navigation items). Be concise — max 4 sentences."
+            )
+            payload = {
+                "model": model,
+                "stream": False,
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": "You are a screen description assistant. Describe UI elements concisely.",
+                    },
+                    {
+                        "role": "user",
+                        "content": prompt,
+                        "images": [screenshot_b64],
+                    },
+                ],
+            }
+            req = urllib.request.Request(
+                f"{base_url}/api/chat",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                body = resp.read()
+            decoded = json.loads(body.decode("utf-8"))
+            message = decoded.get("message") or {}
+            return str(message.get("content") or "").strip()[:500]
+        except Exception:
+            return ""
+
+
+def _group_ocr_words_into_phrases(data: Dict[str, Any]) -> List[str]:
+    """Group OCR words that are on the same line into short phrases."""
+    phrases: List[str] = []
+    n = len(data.get("text", []))
+    current_phrase: List[str] = []
+    last_line = -1
+    last_block = -1
+
+    for i in range(n):
+        word = str(data["text"][i] or "").strip()
+        conf = int(data.get("conf", [0])[i] or 0)
+        line_num = int(data.get("line_num", [0])[i] or 0)
+        block_num = int(data.get("block_num", [0])[i] or 0)
+
+        if not word or conf < 40:
+            if current_phrase:
+                phrase = " ".join(current_phrase)
+                if len(phrase) >= 3:
+                    phrases.append(phrase)
+                current_phrase = []
+            continue
+
+        if line_num != last_line or block_num != last_block:
+            if current_phrase:
+                phrase = " ".join(current_phrase)
+                if len(phrase) >= 3:
+                    phrases.append(phrase)
+                current_phrase = []
+
+        current_phrase.append(word)
+        last_line = line_num
+        last_block = block_num
+
+    if current_phrase:
+        phrase = " ".join(current_phrase)
+        if len(phrase) >= 3:
+            phrases.append(phrase)
+
+    return phrases
