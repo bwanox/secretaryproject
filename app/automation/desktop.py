@@ -12,7 +12,7 @@ import json
 import urllib.request
 import time
 import re
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 try:
     import pyautogui
@@ -706,9 +706,22 @@ class DesktopController:
     ) -> Optional[str]:
         if not candidates:
             return None
+        # Prefer YOLO+OCR sourced candidates, then higher confidence
+        def _score(item: Tuple[int, int, float, str]) -> float:
+            _, _, conf, method = item
+            bias = 0.0
+            m = (method or "").lower()
+            if "yolo" in m and "ocr" in m:
+                bias += 0.08
+            elif "yolo" in m:
+                bias += 0.05
+            elif "ocr" in m:
+                bias += 0.02
+            return float(conf or 0.0) + bias
+        ranked = sorted(candidates, key=_score, reverse=True)
         # Keep distinct points only.
         unique: List[Tuple[int, int, float, str]] = []
-        for cx, cy, conf, method in sorted(candidates, key=lambda item: item[2], reverse=True):
+        for cx, cy, conf, method in ranked:
             duplicate = False
             for ux, uy, _, _ in unique:
                 if (ux - cx) ** 2 + (uy - cy) ** 2 <= 18 ** 2:
@@ -796,6 +809,9 @@ class DesktopController:
                 crop = img.crop((x1, y1, x2, y2))
                 data = pytesseract.image_to_data(crop, output_type=pytesseract.Output.DICT)
                 n = len(data.get("level", []))
+                bx = (x1 + x2) / 2.0
+                by = (y1 + y2) / 2.0
+                bdiag = max(1.0, ((x2 - x1) ** 2 + (y2 - y1) ** 2) ** 0.5)
                 for i in range(n):
                     token = str(data["text"][i] or "").strip()
                     match_score = self._text_match_score(text, token)
@@ -814,6 +830,10 @@ class DesktopController:
                     score = conf + (match_score * 45.0)
                     if 10 <= h <= 100 and 20 <= w <= 400:
                         score += 10.0
+                    # Center proximity bonus within YOLO box — proxy for button label inside a clickable region
+                    center_dist = ((cx - bx) ** 2 + (cy - by) ** 2) ** 0.5
+                    center_norm = center_dist / bdiag
+                    score += max(0.0, 25.0 - (center_norm * 25.0))
                     dist = ((sx - anchor[0]) ** 2 + (sy - anchor[1]) ** 2) ** 0.5
                     score += max(0.0, 80.0 - dist / 12.0)
                     if color_key:
@@ -1927,6 +1947,21 @@ class DesktopController:
             system_name = platform.system()
             if system_name == "Darwin":
                 subprocess.run(["open", "-a", application], check=True)
+                # Also activate the app so it comes to the foreground
+                # (open -a may not always focus the window, e.g. when
+                # launched from an Electron process).
+                try:
+                    activate_script = (
+                        f'tell application "{application}" to activate'
+                    )
+                    subprocess.run(
+                        ["osascript", "-e", activate_script],
+                        check=False,
+                        capture_output=True,
+                        timeout=5,
+                    )
+                except Exception:
+                    pass  # best-effort
             elif system_name == "Windows":
                 subprocess.Popen(["cmd", "/c", "start", "", application])
             else:
@@ -1934,6 +1969,57 @@ class DesktopController:
             return f"Opened application: {application}"
         except Exception as e:
             return f"Error opening application '{application}': {e}"
+
+    def focus_application(self, application: str) -> str:
+        """Bring an already-running application to the foreground on macOS."""
+        clean_app = str(application or "").strip()
+        if not clean_app:
+            return "Error focusing application: missing application name."
+        try:
+            if platform.system() == "Darwin":
+                # Primary focus via activate
+                try:
+                    script = f'tell application "{clean_app}" to activate'
+                    subprocess.run(
+                        ["osascript", "-e", script],
+                        check=True,
+                        capture_output=True,
+                        timeout=5,
+                    )
+                except Exception:
+                    pass
+                # Accessibility raise attempt (requires Accessibility permission)
+                try:
+                    ax_script = (
+                        'tell application "System Events" to '
+                        f'tell process "{clean_app}" to try '
+                        'perform action "AXRaise" of window 1 '
+                        'end try'
+                    )
+                    subprocess.run(
+                        ["osascript", "-e", ax_script],
+                        check=False,
+                        capture_output=True,
+                        timeout=3,
+                    )
+                except Exception:
+                    pass
+                # As a last resort, reopen to bring front
+                try:
+                    reopen_script = f'tell application "{clean_app}" to reopen'
+                    subprocess.run(
+                        ["osascript", "-e", reopen_script],
+                        check=False,
+                        capture_output=True,
+                        timeout=3,
+                    )
+                except Exception:
+                    pass
+                return f"Focused application: {clean_app}"
+            else:
+                return f"focus_application is only supported on macOS."
+        except Exception as e:
+            return f"Error focusing application '{clean_app}': {e}"
 
     def close_application(self, application: str) -> str:
         clean_app = str(application or "").strip()
@@ -2643,6 +2729,14 @@ class DesktopController:
             except Exception:
                 steps.append("AI vision encountered an error")
 
+        # ---- OCR-based text click strategy ----
+        # Use OCR to find the search result text and click on it directly.
+        # This is more reliable than blind keyboard navigation because we
+        # actually READ what's on screen and click the matching result.
+        ocr_result = self._spotify_ocr_click_result(clean_query, search_uri, steps)
+        if ocr_result:
+            return ocr_result
+
         # ---- System Events keyboard navigation (non-vision fallback) ----
         # Use macOS accessibility (System Events) to inject keystrokes
         # directly into Spotify.  This is more reliable than pyautogui
@@ -2792,6 +2886,182 @@ class DesktopController:
         if _verify_playback_changed():
             return _build(f"Now playing '{query}' in Spotify (AI vision + AppleScript)")
 
+        return None
+
+    # ------------------------------------------------------------------
+    # OCR-based helper for Spotify search-and-play
+    # ------------------------------------------------------------------
+    def _spotify_ocr_click_result(self, query: str, search_uri: str, steps: Optional[List[str]] = None) -> Optional[str]:
+        """
+        Use OCR (pytesseract) to find the search result matching *query*
+        on the Spotify search results page and click it, then start
+        playback.  Returns a step description string on success, or None.
+
+        This is the primary non-vision strategy — it actually reads
+        what's on screen instead of doing blind keyboard navigation.
+        """
+        if steps is None:
+            steps = []
+
+        unavailable = self._ensure_pyautogui()
+        if unavailable:
+            return None
+
+        try:
+            import pytesseract as _tess
+        except ImportError:
+            steps.append("OCR unavailable (pytesseract not installed)")
+            return None
+
+        def _build(final: str) -> str:
+            steps.append(final)
+            numbered = [f"step {i}: {s}" for i, s in enumerate(steps, 1)]
+            return "; ".join(numbered)
+
+        context_before = self._spotify_current_context()
+
+        def _verify() -> bool:
+            if not self._spotify_is_playing():
+                return False
+            ctx_after = self._spotify_current_context()
+            if ctx_after != context_before and ctx_after:
+                return True
+            return self._spotify_is_playing_query(query)
+
+        # --- Take screenshot and OCR it ---
+        try:
+            shot = pyautogui.screenshot().convert("RGB")
+        except Exception:
+            steps.append("OCR: could not take screenshot")
+            return None
+
+        try:
+            data = _tess.image_to_data(shot, output_type=_tess.Output.DICT)
+        except Exception:
+            steps.append("OCR: tesseract failed")
+            return None
+
+        # --- Find text regions matching the query ---
+        query_lower = query.lower().strip()
+        query_words = [w for w in query_lower.split() if len(w) > 2]
+        if not query_words:
+            query_words = query_lower.split()
+
+        n = len(data.get("text", []))
+        # Build phrase-level candidates by grouping adjacent words on the
+        # same line (Spotify search results often have multi-word titles).
+        line_groups: Dict[Tuple[int, int], List[Tuple[str, int, int, int, int, float]]] = {}
+        for i in range(n):
+            word = str(data["text"][i] or "").strip()
+            conf = float(data.get("conf", [0])[i] or 0)
+            if not word or conf < 30:
+                continue
+            line_key = (int(data.get("block_num", [0])[i] or 0),
+                        int(data.get("line_num", [0])[i] or 0))
+            x = int(data["left"][i])
+            y = int(data["top"][i])
+            w = int(data["width"][i])
+            h = int(data["height"][i])
+            line_groups.setdefault(line_key, []).append((word, x, y, w, h, conf))
+
+        # Score each line-group by how well it matches the query
+        scored_lines: List[Tuple[float, int, int, str]] = []
+        screen_w, screen_h = shot.size
+        for _key, words_in_line in line_groups.items():
+            phrase = " ".join(w[0] for w in words_in_line).strip()
+            phrase_lower = phrase.lower()
+            if len(phrase) < 3:
+                continue
+            # Compute match score
+            matched_words = sum(1 for qw in query_words if qw in phrase_lower)
+            if matched_words == 0:
+                continue
+            score = matched_words / max(len(query_words), 1)
+            # Bonus for exact substring match
+            if query_lower in phrase_lower:
+                score += 0.5
+            # Compute center of the phrase's bounding box
+            x_min = min(w[1] for w in words_in_line)
+            y_min = min(w[2] for w in words_in_line)
+            x_max = max(w[1] + w[3] for w in words_in_line)
+            y_max = max(w[2] + w[4] for w in words_in_line)
+            cx = (x_min + x_max) // 2
+            cy = (y_min + y_max) // 2
+            # Penalize items in the very top (menu bar) or very bottom
+            if cy < 60 or cy > screen_h - 40:
+                continue
+            # Penalize items in the extreme left sidebar if too narrow
+            # (sidebar items are usually navigation, not search results)
+            if x_max < 220 and screen_w > 800:
+                score -= 0.2
+            scored_lines.append((score, cx, cy, phrase))
+
+        if not scored_lines:
+            steps.append("OCR: no text matching the query found on screen")
+            return None
+
+        # Sort by score descending, take the best match
+        scored_lines.sort(key=lambda t: -t[0])
+        best_score, best_cx, best_cy, best_phrase = scored_lines[0]
+
+        if best_score < 0.3:
+            steps.append(f"OCR: best match '{best_phrase}' score {best_score:.2f} too low")
+            return None
+
+        steps.append(
+            f"OCR found '{best_phrase}' at ({best_cx},{best_cy}) "
+            f"matching '{query}' (score {best_score:.2f})"
+        )
+
+        # --- Click the matching result ---
+        try:
+            pyautogui.moveTo(best_cx, best_cy, duration=0.25)
+            time.sleep(0.15)
+            # Double-click to open/play the result
+            pyautogui.doubleClick()
+            time.sleep(3.0)  # Wait for the playlist/album page to load
+            steps.append(f"Double-clicked '{best_phrase}'")
+        except Exception as e:
+            steps.append(f"OCR: click failed — {e}")
+            return None
+
+        # Check if double-click already started playback
+        if _verify():
+            return _build(f"Now playing '{query}' in Spotify (OCR click)")
+
+        # --- Try to start playback via AppleScript on the newly opened page ---
+        self._spotify_play_via_applescript()
+        time.sleep(1.0)
+        if _verify():
+            return _build(f"Now playing '{query}' in Spotify (OCR click + AppleScript)")
+
+        # --- Try clicking a "Play" or "Shuffle Play" button via OCR ---
+        play_clicked = False
+        for play_label in ["Play", "Shuffle Play", "PLAY", "Shuffle play"]:
+            try:
+                result = self.move_to_text_target(play_label, click=True)
+                if result and "Clicked" in result:
+                    time.sleep(1.5)
+                    play_clicked = True
+                    steps.append(f"Clicked '{play_label}' button")
+                    break
+            except Exception:
+                continue
+
+        if play_clicked and _verify():
+            return _build(f"Now playing '{query}' in Spotify (OCR click + Play button)")
+
+        # --- Last resort: press Space to toggle play on the opened page ---
+        try:
+            pyautogui.press("space")
+            time.sleep(1.0)
+        except Exception:
+            pass
+
+        if _verify():
+            return _build(f"Now playing '{query}' in Spotify (OCR click + Space)")
+
+        steps.append("OCR: navigated to result but could not confirm playback started")
         return None
 
     def _music_media_key(self) -> Optional[str]:

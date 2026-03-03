@@ -187,6 +187,8 @@ class ActionDispatcher:
             if a == "close_application":
                 app = str(params.get("application", "")).strip()
                 return "moderate", f"closing application '{app}'"
+            if a == "focus_application":
+                return "none", ""
         # browser generally safe
         return "none", ""
 
@@ -233,6 +235,8 @@ class ActionDispatcher:
             return self.desktop.open_application(params.get("application"))
         elif action == "close_application":
             return self.desktop.close_application(params.get("application"))
+        elif action == "focus_application":
+            return self.desktop.focus_application(params.get("application"))
         elif action == "take_screenshot":
             return self.desktop.take_screenshot(params.get("open", True) is not False, params.get("path"))
         elif action == "open_file":
@@ -402,6 +406,8 @@ class ActionDispatcher:
                 return f"Open application: {params.get('application', '')}"
             if action == "close_application":
                 return f"Close application: {params.get('application', '')}"
+            if action == "focus_application":
+                return f"Focus application: {params.get('application', '')}"
             if action == "take_screenshot":
                 return f"Take a screenshot"
             if action == "open_file":

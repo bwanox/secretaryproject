@@ -283,7 +283,6 @@ class ScreenStateCapture:
             return []
 
     def _detect_ui_elements(self, screenshot: Any) -> List[Dict[str, Any]]:
-        """Use YOLO to detect UI element bounding boxes."""
         if self._desktop is None:
             return []
         try:
@@ -314,6 +313,8 @@ class ScreenStateCapture:
                 cls_ids = cls_ids.numpy()
             names = getattr(results[0], "names", {}) or {}
             max_boxes = self._desktop.SECRETARY_YOLO_MAX_BOXES
+            ocr_enabled = str(os.getenv("SECRETARY_ELEMENT_OCR_ENABLED", "true")).strip().lower() in ("true", "1", "yes", "on")
+            w, h = (screenshot.size if hasattr(screenshot, "size") else (0, 0))
             for idx in range(min(len(xyxy), max_boxes)):
                 x1, y1, x2, y2 = [int(v) for v in xyxy[idx][:4]]
                 cx = (x1 + x2) // 2
@@ -321,7 +322,7 @@ class ScreenStateCapture:
                 c = float(confs[idx]) if idx < len(confs) else 0.0
                 cls_id = int(cls_ids[idx]) if idx < len(cls_ids) else -1
                 label = names.get(cls_id, f"class_{cls_id}")
-                elements.append({
+                elem: Dict[str, Any] = {
                     "label": label,
                     "x": cx,
                     "y": cy,
@@ -330,7 +331,21 @@ class ScreenStateCapture:
                     "x2": x2,
                     "y2": y2,
                     "confidence": c,
-                })
+                }
+                if ocr_enabled and Image is not None and pytesseract is not None and w and h:
+                    rx1 = max(0, min(x1, w - 1))
+                    ry1 = max(0, min(y1, h - 1))
+                    rx2 = max(0, min(x2, w))
+                    ry2 = max(0, min(y2, h))
+                    if rx2 > rx1 and ry2 > ry1:
+                        try:
+                            crop = screenshot.crop((rx1, ry1, rx2, ry2))
+                            texts = self._extract_text(crop) or []
+                            if texts:
+                                elem["text"] = str(texts[0])[:80]
+                        except Exception:
+                            pass
+                elements.append(elem)
             return elements
         except Exception:
             return []

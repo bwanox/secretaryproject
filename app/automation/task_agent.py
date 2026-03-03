@@ -102,6 +102,7 @@ DEFAULT_STEP_DELAY = 1.0  # seconds between steps for UI to settle
 DEFAULT_VISION_ENABLED = os.getenv("SECRETARY_VISION_ENABLED", "false").lower() in (
     "true", "1", "yes", "on",
 )
+DEFAULT_FULL_CAPTURE_INTERVAL = int(os.getenv("TASK_AGENT_FULL_CAPTURE_INTERVAL", "3") or "3")
 
 AGENT_SYSTEM_PROMPT = """You are an intelligent desktop automation agent. You control a macOS computer to accomplish tasks step by step, exactly like a human sitting at the keyboard.
 
@@ -113,8 +114,11 @@ TASK GOAL: {goal}
 STEPS COMPLETED SO FAR:
 {history}
 
+{dedup_warning}
+
 AVAILABLE ACTIONS (use exactly these JSON schemas):
 - Open an app: {{"action": "open_app", "application": "App Name"}}
+- Bring an app to the foreground: {{"action": "focus_app", "application": "App Name"}}
 - Click on visible text: {{"action": "click_text", "text": "exact label to click"}}
 - Click on a UI element/icon: {{"action": "click_icon", "name": "icon description"}}
 - Click at coordinates: {{"action": "click_at", "x": 100, "y": 200}}
@@ -144,32 +148,40 @@ CRITICAL RULES — READ CAREFULLY:
 2. LOOK at the screen state carefully — what app is active? What text is visible?
 3. Use click_text with the EXACT text shown on screen (case-sensitive).
 4. After every action, the next iteration shows you the updated screen — READ IT.
-5. If the screen didn't change after an action, try a DIFFERENT approach.
+5. If the screen didn't change after an action, try a DIFFERENT approach — DO NOT repeat the same action.
 6. If the goal is already achieved (based on screen state), return done immediately.
-7. Maximum {max_iterations} iterations. Be efficient but thorough.
+7. Maximum {max_iterations} iterations. Be efficient — NEVER repeat an action that already succeeded.
+8. ABSOLUTELY NEVER issue the same action with the same parameters twice.
+   - If open_app already succeeded for "Spotify", do NOT call open_app "Spotify" again.
+   - Instead use focus_app to bring it to the foreground, or proceed to the next step.
+9. If you already opened an app successfully (shown as [✓] in history), it IS running.
+   The Active App in screen state may still show a different app — that's normal.
+   Use focus_app to bring your target app to the foreground, then continue.
 
 NAVIGATION STRATEGY — HOW TO FIND & PLAY SPECIFIC CONTENT:
-8. NEVER use play_music with a query to find specific playlists, albums, or songs.
-   play_music ONLY resumes whatever is currently loaded — it cannot search or navigate.
-9. To play a SPECIFIC playlist/album/song, you MUST navigate manually:
-   a) Open the app (open_app)
-   b) Wait for it to activate (wait_for_app)
-   c) Click the search field or use the search shortcut (Spotify: Cmd+K or click "Search")
-   d) Type the search query (type_text)
-   e) Wait for search results to appear (wait_for_change or wait_for_text)
-   f) READ the screen — find the correct result in the visible text
-   g) Click on the EXACT matching result text (click_text with the playlist/album name)
-   h) Wait for the page to load (wait_for_change)
-   i) Click the Play/Shuffle button or press Space to start playback
-   j) Verify playback started, then return done
-10. After opening an app, ALWAYS use wait_for_app before interacting with it.
-11. After clicking something that loads new content, use wait_for_change or wait_for_text.
-12. Use assert_text to verify you're on the right page before proceeding.
-13. When you see search results, pick the result whose text BEST MATCHES the goal.
-    Do NOT just click the first random thing — READ the visible text items.
-14. For Spotify: use Cmd+K to open search. For Chrome: Cmd+L for address bar.
-    For Finder: Cmd+Shift+G for "Go to Folder". Use app-native shortcuts.
-15. If you need to take a photo (Photo Booth, camera apps): open the app, wait for
+10. NEVER use play_music with a query to find specific playlists, albums, or songs.
+    play_music ONLY resumes whatever is currently loaded — it cannot search or navigate.
+11. To play a SPECIFIC playlist/album/song, you MUST navigate manually:
+    a) Open the app (open_app) — ONLY ONCE, never repeat
+    b) Use focus_app to make sure the app window is in the foreground
+    c) Wait for it to activate (wait_for_app with timeout 5)
+    d) Use the search shortcut: Spotify → Cmd+K, Chrome → Cmd+L, Finder → Cmd+Shift+G
+    e) Type the search query (type_text)
+    f) Press Enter or wait for results (press_key "return" or wait_for_change)
+    g) READ the screen — find the correct result in the visible text
+    h) Click on the EXACT matching result text (click_text)
+    i) Wait for the page to load (wait_for_change)
+    j) Start playback: click Play/Shuffle button or press Space
+    k) Verify playback started, then return done
+
+IMPORTANT APP-SPECIFIC SHORTCUTS:
+12. Spotify search: press_hotkey ["command", "k"] opens the search bar directly.
+    After typing your search, press Enter, then wait for results.
+13. After opening an app, if the Active App in screen state still shows a different app,
+    use focus_app to bring it to the foreground before doing anything else.
+14. After clicking something that loads new content, use wait_for_change or wait_for_text.
+15. When you see search results, pick the result whose text BEST MATCHES the goal.
+16. If you need to take a photo (Photo Booth, camera apps): open the app, wait for
     it to load, then look for a capture/shutter button and click it.
 
 Return only the JSON action object:"""
@@ -224,8 +236,15 @@ class TaskAgent:
             enable_yolo=bool(desktop_controller),
             enable_ai_description=enable_vision,
         )
+        self._full_capture_interval = max(1, DEFAULT_FULL_CAPTURE_INTERVAL)
         # Track repeated states for stuck detection
         self._state_hashes: List[str] = []
+        # Track successful actions to prevent repeating them
+        self._completed_actions: List[str] = []
+        # Track consecutive duplicate action attempts
+        self._consecutive_dupes: int = 0
+        self._last_action_key: str = ""
+        self._stuck_recovery_attempted: bool = False
 
     def run(self, goal: str) -> AgentResult:
         """
@@ -253,6 +272,11 @@ class TaskAgent:
         # --- Full observe-act loop ---
         steps: List[AgentStep] = []
         start_time = time.time()
+        # Reset per-run tracking state
+        self._state_hashes = []
+        self._completed_actions = []
+        self._consecutive_dupes = 0
+        self._last_action_key = ""
 
         self._emit_event("task_agent_started", {"goal": goal})
 
@@ -260,39 +284,104 @@ class TaskAgent:
             step_start = time.time()
 
             # 1) OBSERVE — capture current screen state
-            screen_state = self._observe()
+            use_full_capture = (
+                iteration == 1
+                or self._screen_capture is not None
+                and getattr(self._screen_capture, "_enable_ai_description", False)
+                or self._consecutive_dupes >= 1
+                or (iteration % self._full_capture_interval == 0)
+            )
+            if use_full_capture:
+                try:
+                    screen_state = self._screen_capture.capture(include_screenshot_b64=True)
+                except Exception:
+                    screen_state = self._observe()
+            else:
+                screen_state = self._observe()
             state_text = screen_state.to_prompt_context()
 
             # Stuck detection: if screen hasn't changed 3 times in a row
             state_hash = self._hash_state(screen_state)
             self._state_hashes.append(state_hash)
             if self._is_stuck():
-                step = AgentStep(
-                    iteration=iteration,
-                    screen_state_summary=f"[{screen_state.app_name}] {screen_state.window_title}",
-                    llm_response="",
-                    timestamp=time.time(),
-                    duration_ms=(time.time() - step_start) * 1000,
-                )
-                steps.append(step)
-                result = AgentResult(
-                    success=False,
-                    summary=f"Agent stuck — screen unchanged for 3 iterations. Last app: {screen_state.app_name}",
-                    steps=steps,
-                    total_iterations=iteration,
-                    total_duration_ms=(time.time() - start_time) * 1000,
-                    goal=goal,
-                )
-                self._emit_event("task_agent_stuck", {"goal": goal, "iteration": iteration})
-                return result
+                if not self._stuck_recovery_attempted:
+                    self._stuck_recovery_attempted = True
+                    try:
+                        # Try bringing the most relevant app to foreground
+                        target_app = ""
+                        for prev in reversed(steps):
+                            pa = prev.parsed_action or {}
+                            act = pa.get("action", "")
+                            if act in ("open_app", "focus_app"):
+                                nm = pa.get("application", "")
+                                if nm:
+                                    target_app = nm
+                                    break
+                        if target_app:
+                            try:
+                                focus_cmd = self._translate_to_dispatcher_command(
+                                    {"action": "focus_app", "application": target_app}
+                                )
+                                if focus_cmd is not None:
+                                    self._execute(focus_cmd)
+                                if WAIT_CONDITIONS_AVAILABLE:
+                                    try:
+                                        wait_for_app(
+                                            target_app,
+                                            capture=self._screen_capture,
+                                            timeout=3.0,
+                                            interval=0.5,
+                                        )
+                                    except Exception:
+                                        pass
+                            except Exception:
+                                pass
+                        if WAIT_CONDITIONS_AVAILABLE:
+                            try:
+                                wait_for_change(reference_state=screen_state, capture=self._screen_capture, timeout=3.5, interval=0.5)
+                            except Exception:
+                                pass
+                        try:
+                            self._execute({"tool": "desktop", "action": "scroll", "params": {"amount": -220}})
+                            if WAIT_CONDITIONS_AVAILABLE:
+                                try:
+                                    wait_for_change(reference_state=None, capture=self._screen_capture, timeout=2.5, interval=0.4)
+                                except Exception:
+                                    pass
+                        except Exception:
+                            pass
+                    except Exception:
+                        pass
+                    continue
+                else:
+                    step = AgentStep(
+                        iteration=iteration,
+                        screen_state_summary=f"[{screen_state.app_name}] {screen_state.window_title}",
+                        llm_response="",
+                        timestamp=time.time(),
+                        duration_ms=(time.time() - step_start) * 1000,
+                    )
+                    steps.append(step)
+                    result = AgentResult(
+                        success=False,
+                        summary=f"Agent stuck — screen unchanged for 3 iterations. Last app: {screen_state.app_name}",
+                        steps=steps,
+                        total_iterations=iteration,
+                        total_duration_ms=(time.time() - start_time) * 1000,
+                        goal=goal,
+                    )
+                    self._emit_event("task_agent_stuck", {"goal": goal, "iteration": iteration})
+                    return result
 
             # 2) PLAN — ask LLM for next action
             history_text = self._format_history(steps)
+            dedup_warning = self._build_dedup_warning()
             prompt = AGENT_SYSTEM_PROMPT.format(
                 screen_state=state_text,
                 goal=goal,
                 history=history_text or "(none yet)",
                 max_iterations=self._max_iterations,
+                dedup_warning=dedup_warning,
             )
 
             llm_response = ""
@@ -308,6 +397,55 @@ class TaskAgent:
                 parsed = {"action": "stuck", "reason": f"Could not parse LLM response: {llm_response[:200]}"}
 
             action_name = parsed.get("action", "")
+
+            # --- Duplicate action guard ---
+            # If the LLM suggests an action that already succeeded, replace it
+            # with a smarter alternative (e.g. open_app → focus_app, then proceed).
+            action_key = self._action_key(parsed)
+            if action_key and action_key in self._completed_actions:
+                # The LLM is repeating an already-successful action
+                if action_name == "open_app":
+                    # Replace with focus_app instead of opening again
+                    app_name_for_focus = parsed.get("application", "")
+                    parsed = {"action": "focus_app", "application": app_name_for_focus}
+                    action_name = "focus_app"
+                    action_key = self._action_key(parsed)
+                    # If we already focused it too, skip entirely with a wait
+                    if action_key in self._completed_actions:
+                        parsed = {"action": "wait_for_app", "app": app_name_for_focus, "timeout": 3}
+                        action_name = "wait_for_app"
+                        action_key = self._action_key(parsed)
+
+            # Track consecutive duplicate attempts for faster stuck detection
+            if action_key == self._last_action_key:
+                self._consecutive_dupes += 1
+            else:
+                self._consecutive_dupes = 0
+            self._last_action_key = action_key
+
+            # If the LLM keeps issuing the exact same action 3 times, it's stuck
+            if self._consecutive_dupes >= 2:
+                step = AgentStep(
+                    iteration=iteration,
+                    screen_state_summary=f"[{screen_state.app_name}] {screen_state.window_title}",
+                    llm_response=llm_response,
+                    parsed_action=parsed,
+                    action_result=f"Agent stuck: repeated same action {self._consecutive_dupes + 1} times",
+                    success=False,
+                    timestamp=time.time(),
+                    duration_ms=(time.time() - step_start) * 1000,
+                )
+                steps.append(step)
+                result = AgentResult(
+                    success=False,
+                    summary=f"Agent stuck — kept repeating the same action: {action_name}",
+                    steps=steps,
+                    total_iterations=iteration,
+                    total_duration_ms=(time.time() - start_time) * 1000,
+                    goal=goal,
+                )
+                self._emit_event("task_agent_stuck", {"goal": goal, "iteration": iteration, "reason": f"repeated {action_name}"})
+                return result
 
             # 4) Handle terminal actions
             if action_name == "done":
@@ -361,6 +499,39 @@ class TaskAgent:
                 return result
 
             # 5) EXECUTE the action
+            # Ensure target app is foregrounded before input actions
+            foreground_required_actions = {"press_hotkey", "type_text", "click_text", "click_icon", "scroll"}
+            if action_name in ("open_app", "focus_app") and action_success is False:
+                pass
+            # Track last target app from successful app actions
+            target_app_hint = ""
+            if action_name in ("open_app", "focus_app"):
+                target_app_hint = parsed.get("application", "")
+            elif self._completed_actions:
+                # Find last app we successfully opened/focused
+                for key in reversed(self._completed_actions):
+                    if key.startswith("open_app:") or key.startswith("focus_app:"):
+                        target_app_hint = key.split(":", 1)[-1]
+                        break
+            if action_name in foreground_required_actions and target_app_hint:
+                current_app = (screen_state.app_name or "").strip().lower()
+                if current_app in ("electron", "unknown", "") or current_app != (target_app_hint or "").strip().lower():
+                    try:
+                        pre_focus_cmd = self._translate_to_dispatcher_command({"action": "focus_app", "application": target_app_hint})
+                        if pre_focus_cmd is not None:
+                            _ = self._execute(pre_focus_cmd)
+                        if WAIT_CONDITIONS_AVAILABLE:
+                            try:
+                                wait_for_app(
+                                    target_app_hint,
+                                    capture=self._screen_capture,
+                                    timeout=6.0,
+                                    interval=0.5,
+                                )
+                            except Exception:
+                                time.sleep(0.6)
+                    except Exception:
+                        pass
             self._emit_event("task_agent_step", {
                 "goal": goal,
                 "iteration": iteration,
@@ -380,6 +551,56 @@ class TaskAgent:
                 action_result = f"Error executing action: {exc}"
 
             action_success = self._is_success(action_result)
+
+            # Track successful actions so we don't repeat them
+            if action_success and action_key:
+                self._completed_actions.append(action_key)
+
+            # --- Auto-focus after open_app ---
+            # After opening an app, automatically focus it so the screen
+            # state shows the correct active app on next observation.
+            # This prevents the LLM from seeing "Electron" as active and
+            # re-issuing open_app.
+            if action_success and action_name == "open_app":
+                app_to_focus = parsed.get("application", "")
+                if app_to_focus:
+                    try:
+                        focus_cmd = self._translate_to_dispatcher_command(
+                            {"action": "focus_app", "application": app_to_focus}
+                        )
+                        if focus_cmd is not None:
+                            self._execute(focus_cmd)
+                        # Also record focus_app as completed
+                        focus_key = self._action_key({"action": "focus_app", "application": app_to_focus})
+                        if focus_key:
+                            self._completed_actions.append(focus_key)
+                    except Exception:
+                        pass  # best-effort
+
+            # --- Auto-focus after click_text if it spawned a new app window ---
+            if action_success and action_name == "click_text":
+                try:
+                    # Brief smart wait, then check active app; if it changed to a non-shell app, focus it.
+                    if WAIT_CONDITIONS_AVAILABLE:
+                        try:
+                            wait_for_change(reference_state=screen_state, capture=self._screen_capture, timeout=2.0, interval=0.4)
+                        except Exception:
+                            pass
+                    new_state = self._screen_capture.capture_lightweight()
+                    new_app = (new_state.app_name or "").strip()
+                    old_app = (screen_state.app_name or "").strip()
+                    if new_app and new_app != old_app and new_app.lower() not in ("electron", "unknown"):
+                        try:
+                            focus_cmd = self._translate_to_dispatcher_command({"action": "focus_app", "application": new_app})
+                            if focus_cmd is not None:
+                                self._execute(focus_cmd)
+                            focus_key = self._action_key({"action": "focus_app", "application": new_app})
+                            if focus_key:
+                                self._completed_actions.append(focus_key)
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
 
             step = AgentStep(
                 iteration=iteration,
@@ -403,11 +624,11 @@ class TaskAgent:
                 # These already handled their own waiting
                 pass
             elif WAIT_CONDITIONS_AVAILABLE and action_name in (
-                "open_app", "open_url", "click_text", "click_icon",
+                "open_app", "focus_app", "open_url", "click_text", "click_icon",
                 "play_music", "close_app",
             ):
                 # Smart wait: poll until screen changes (up to a max)
-                max_wait = 3.0 if action_name in ("open_app", "open_url", "play_music") else 2.0
+                max_wait = 6.0 if action_name in ("open_app", "focus_app", "open_url", "play_music") else 3.0
                 try:
                     wait_for_change(
                         reference_state=screen_state,
@@ -417,6 +638,21 @@ class TaskAgent:
                     )
                 except Exception:
                     time.sleep(self._step_delay)
+                # After open_app / focus_app, also wait for the target app
+                # to become the active foreground app so the next observation
+                # shows the correct app_name.
+                if action_name in ("open_app", "focus_app") and action_success:
+                    target_app = parsed.get("application", "")
+                    if target_app:
+                        try:
+                            wait_for_app(
+                                target_app,
+                                capture=self._screen_capture,
+                                timeout=6.0,
+                                interval=0.5,
+                            )
+                        except Exception:
+                            time.sleep(1.2)
             else:
                 # Fallback: simple delay
                 time.sleep(self._step_delay)
@@ -506,6 +742,14 @@ class TaskAgent:
             return {
                 "tool": "open_app",
                 "arguments": {"application": parsed.get("application", "")},
+            }
+
+        if action == "focus_app":
+            # Bring an already-running app to the foreground via AppleScript
+            return {
+                "tool": "desktop",
+                "action": "focus_application",
+                "params": {"application": parsed.get("application", "")},
             }
 
         if action == "close_app":
@@ -725,6 +969,60 @@ class TaskAgent:
         parts = [state.app_name, state.window_title]
         parts.extend(state.visible_text[:10])
         return "|".join(parts)
+
+    # ------------------------------------------------------------------
+    # Action deduplication
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _action_key(parsed: Dict[str, Any]) -> str:
+        """
+        Create a unique key for an action to detect duplicates.
+        e.g. "open_app:Spotify", "type_text:violin playlist"
+        """
+        action = parsed.get("action", "")
+        if not action:
+            return ""
+        # Include the most distinctive parameter for each action type
+        if action in ("open_app", "focus_app", "close_app"):
+            return f"{action}:{parsed.get('application', '')}".lower()
+        if action in ("wait_for_app", "assert_app"):
+            return f"{action}:{parsed.get('app', '') or parsed.get('application', '')}".lower()
+        if action == "click_text":
+            return f"{action}:{parsed.get('text', '')}".lower()
+        if action == "click_icon":
+            return f"{action}:{parsed.get('name', '')}".lower()
+        if action == "type_text":
+            return f"{action}:{parsed.get('text', '')}".lower()
+        if action == "press_hotkey":
+            keys = parsed.get("keys", [])
+            return f"{action}:{'+'.join(keys) if isinstance(keys, list) else keys}".lower()
+        if action == "press_key":
+            return f"{action}:{parsed.get('key', '')}".lower()
+        if action == "open_url":
+            return f"{action}:{parsed.get('url', '')}".lower()
+        if action in ("play_music", "stop_music"):
+            return f"{action}:{parsed.get('application', '')}".lower()
+        if action in ("done", "stuck", "wait", "wait_for_change", "wait_for_text",
+                       "screenshot", "scroll", "set_volume"):
+            # These are OK to repeat
+            return ""
+        return f"{action}".lower()
+
+    def _build_dedup_warning(self) -> str:
+        """
+        Build a warning string to inject into the LLM prompt, listing
+        actions that have already succeeded and must NOT be repeated.
+        """
+        if not self._completed_actions:
+            return ""
+        # Deduplicate and format
+        unique = list(dict.fromkeys(self._completed_actions))
+        lines = ["⚠️ ALREADY COMPLETED — DO NOT REPEAT THESE ACTIONS:"]
+        for key in unique:
+            lines.append(f"  ✓ {key}")
+        lines.append("If you need the app in the foreground, use focus_app. Otherwise, move to the NEXT step.")
+        return "\n".join(lines)
 
     # ------------------------------------------------------------------
     # History formatting

@@ -3620,63 +3620,106 @@ class SecretaryService:
         chunk_count = 0
         interrupted = False
 
-        # Early quick automation check (supports multi-step compound commands).
-        quick_sequence = self._quick_automation_sequence(prompt_for_llm)
-        if quick_sequence:
-            tool_payload = self._execute_automation_sequence(
-                action_name="Quick Command Sequence",
-                commands=quick_sequence,
-                source="quick_sequence",
+        # ── Routing decision: complex-task agent vs quick interceptors ──
+        # Complex tasks MUST skip the quick regex interceptors and go
+        # straight to the agent loop (via run_automation_from_prompt).
+        _is_complex = TASK_AGENT_AVAILABLE and is_complex_task is not None and is_complex_task(prompt_for_llm)
+        self._append_activity(
+            f"[routing] is_complex_task={_is_complex}, TASK_AGENT_AVAILABLE={TASK_AGENT_AVAILABLE}, prompt={prompt_for_llm[:100]!r}",
+            level="info",
+        )
+
+        if not _is_complex:
+            # Early quick automation check (supports multi-step compound commands).
+            quick_sequence = self._quick_automation_sequence(prompt_for_llm)
+            if quick_sequence:
+                self._append_activity(
+                    f"[routing] quick_sequence matched ({len(quick_sequence)} commands) — using legacy quick path",
+                    level="info",
+                )
+                tool_payload = self._execute_automation_sequence(
+                    action_name="Quick Command Sequence",
+                    commands=quick_sequence,
+                    source="quick_sequence",
+                )
+                response_text = ""
+                if tool_payload.get("success"):
+                    response_text = str(tool_payload.get("result", "")) or f"Executed: {tool_payload.get('action_name', 'Command')}."
+                else:
+                    response_text = str(tool_payload.get("error", "Failed."))
+
+                elapsed_ms = int((datetime.now() - started).total_seconds() * 1000)
+                result = {
+                    "request_id": request_id,
+                    "response": response_text,
+                    "elapsed_ms": elapsed_ms,
+                    "chars": len(response_text),
+                    "source": "quick_automation",
+                    "use_persona": use_persona,
+                    "persona_mode": resolved_persona_mode,
+                    "interrupted": False,
+                    "prompt_used": prompt_for_llm,
+                }
+                self._emit("assistant_complete", result)
+                return result
+
+            quick_cmd = self._quick_automation_command(prompt_for_llm)
+            if quick_cmd:
+                self._append_activity(
+                    f"[routing] quick_command matched: {json.dumps(quick_cmd)[:120]} — using legacy quick path",
+                    level="info",
+                )
+                tool_payload = self.run_automation(action_name="Quick Command", command=quick_cmd)
+                response_text = ""
+                if tool_payload.get("success"):
+                    response_text = str(tool_payload.get("result", "")) or f"Executed: {tool_payload.get('action_name', 'Command')}."
+                else:
+                    response_text = str(tool_payload.get("error", "Failed."))
+                
+                elapsed_ms = int((datetime.now() - started).total_seconds() * 1000)
+                result = {
+                    "request_id": request_id,
+                    "response": response_text,
+                    "elapsed_ms": elapsed_ms,
+                    "chars": len(response_text),
+                    "source": "quick_automation",
+                    "use_persona": use_persona,
+                    "persona_mode": resolved_persona_mode,
+                    "interrupted": False,
+                    "prompt_used": prompt_for_llm,
+                }
+                self._emit("assistant_complete", result)
+                return result
+
+            self._append_activity(
+                "[routing] no quick match, proceeding to intent router",
+                level="info",
             )
-            response_text = ""
-            if tool_payload.get("success"):
-                response_text = str(tool_payload.get("result", "")) or f"Executed: {tool_payload.get('action_name', 'Command')}."
-            else:
-                response_text = str(tool_payload.get("error", "Failed."))
-
-            elapsed_ms = int((datetime.now() - started).total_seconds() * 1000)
-            result = {
-                "request_id": request_id,
-                "response": response_text,
-                "elapsed_ms": elapsed_ms,
-                "chars": len(response_text),
-                "source": "quick_automation",
-                "use_persona": use_persona,
-                "persona_mode": resolved_persona_mode,
-                "interrupted": False,
-                "prompt_used": prompt_for_llm,
-            }
-            self._emit("assistant_complete", result)
-            return result
-
-        quick_cmd = self._quick_automation_command(prompt_for_llm)
-        if quick_cmd:
-            tool_payload = self.run_automation(action_name="Quick Command", command=quick_cmd)
-            response_text = ""
-            if tool_payload.get("success"):
-                response_text = str(tool_payload.get("result", "")) or f"Executed: {tool_payload.get('action_name', 'Command')}."
-            else:
-                response_text = str(tool_payload.get("error", "Failed."))
-            
-            elapsed_ms = int((datetime.now() - started).total_seconds() * 1000)
-            result = {
-                "request_id": request_id,
-                "response": response_text,
-                "elapsed_ms": elapsed_ms,
-                "chars": len(response_text),
-                "source": "quick_automation",
-                "use_persona": use_persona,
-                "persona_mode": resolved_persona_mode,
-                "interrupted": False,
-                "prompt_used": prompt_for_llm,
-            }
-            self._emit("assistant_complete", result)
-            return result
+        else:
+            self._append_activity(
+                "[routing] complex task detected — skipping quick interceptors, forcing tool route to agent loop",
+                level="info",
+            )
 
         router_result = classify_intent(prompt_for_llm)
         scores = compute_capability_scores(self, router_result, prompt_for_llm)
         fast_mode = bool(self._env_bool("ASSISTANT_FAST_MODE", False))
         decision = decide_route(router_result, scores, user_fast_mode=fast_mode)
+
+        # Override: if is_complex_task flagged it, force the tool route so
+        # the agent loop in run_automation_from_prompt handles it.
+        if _is_complex and decision.get("route") != "tool":
+            self._append_activity(
+                f"[routing] overriding route from {decision.get('route')!r} to 'tool' because is_complex_task=True",
+                level="info",
+            )
+            decision["route"] = "tool"
+
+        self._append_activity(
+            f"[routing] intent router decided route={decision.get('route')!r}",
+            level="info",
+        )
+
         prepared_prompt = prompt
         selected_llm = self.local_llm
         if decision.get("route") == "cloud" and self.cloud_llm.is_configured():
@@ -3691,7 +3734,20 @@ class SecretaryService:
                 if clar:
                     response_text = "Clarifications needed: " + "; ".join(clar)
                 else:
-                    response_text = str(tool_payload.get("error", "Unable to execute automation."))
+                    # Try "error" first, then fall back to "result" (task agent puts
+                    # the failure summary in "result")
+                    error_msg = tool_payload.get("error") or tool_payload.get("result") or ""
+                    steps = tool_payload.get("steps") or []
+                    if steps:
+                        step_descriptions = []
+                        for s in steps:
+                            action = s.get("action", s.get("command", "?"))
+                            status = "✓" if s.get("success") else "✗"
+                            result_text = (s.get("result", "") or "")[:120]
+                            step_descriptions.append(f"  [{status}] {action}: {result_text}")
+                        response_text = str(error_msg or "Automation failed.") + "\nSteps:\n" + "\n".join(step_descriptions)
+                    else:
+                        response_text = str(error_msg or "Unable to execute automation.")
             elapsed_ms = int((datetime.now() - started).total_seconds() * 1000)
             routing_info = None
             if self._assistant_routing_debug:
@@ -4347,8 +4403,46 @@ class SecretaryService:
         return generated
 
     def run_automation_from_prompt(self, prompt: str) -> Dict[str, Any]:
+        # ── Phase 2: Observe-Act Agent Loop for complex tasks ──
+        # MUST run BEFORE quick interceptors.  Complex multi-step prompts
+        # (e.g. "open spotify and search for piano playlist and play it")
+        # would otherwise be swallowed by the regex-based quick paths which
+        # only execute the first verb ("open spotify") and ignore the rest.
+        _complex = TASK_AGENT_AVAILABLE and is_complex_task(prompt)
+        self._append_activity(
+            f"[run_automation_from_prompt] is_complex={_complex}, prompt={prompt[:100]!r}",
+            level="info",
+        )
+        if _complex:
+            try:
+                self._append_activity(
+                    "[run_automation_from_prompt] dispatching to _run_task_agent (agent loop)",
+                    level="info",
+                )
+                agent_result = self._run_task_agent(prompt)
+                if agent_result is not None:
+                    self._append_activity(
+                        f"[run_automation_from_prompt] agent returned success={agent_result.get('success')}",
+                        level="info",
+                    )
+                    return agent_result
+                # Agent returned None → fall through to legacy quick paths
+                self._append_activity(
+                    "[run_automation_from_prompt] agent returned None — falling through to legacy",
+                    level="warning",
+                )
+            except Exception as exc:
+                self._append_activity(
+                    f"[run_automation_from_prompt] agent error, falling back to legacy: {exc}",
+                    level="warning",
+                )
+
         quick_sequence = self._quick_automation_sequence(prompt)
         if quick_sequence is not None:
+            self._append_activity(
+                f"[run_automation_from_prompt] quick_sequence matched ({len(quick_sequence)} cmds)",
+                level="info",
+            )
             return self._execute_automation_sequence(
                 action_name="Quick automation sequence",
                 commands=quick_sequence,
@@ -4358,28 +4452,20 @@ class SecretaryService:
         # Prioritize quick commands for screenshot requests to ensure Desktop path works reliably
         quick_command = self._quick_automation_command(prompt)
         if quick_command is not None:
+            self._append_activity(
+                f"[run_automation_from_prompt] quick_command matched: {json.dumps(quick_command)[:120]}",
+                level="info",
+            )
             try:
                 return self.run_automation(action_name="Quick automation", command=quick_command)
             except Exception:
                 pass
 
-        # ── Phase 2: Observe-Act Agent Loop for complex tasks ──
-        # If the task is complex (multi-step, requires navigation, specific
-        # in-app content), use the agent loop which observes the screen between
-        # each step instead of planning blindly.
-        if TASK_AGENT_AVAILABLE and is_complex_task(prompt):
-            try:
-                agent_result = self._run_task_agent(prompt)
-                if agent_result is not None:
-                    return agent_result
-                # Agent returned None → fall through to legacy path
-            except Exception as exc:
-                self._append_activity(
-                    f"Task agent error, falling back to legacy: {exc}",
-                    level="warning",
-                )
-
         # Fall back to LLM for other commands
+        self._append_activity(
+            "[run_automation_from_prompt] no quick match — falling back to LLM-generated command",
+            level="info",
+        )
         generated = self.generate_automation_command(prompt=prompt)
         if generated.get("success") and isinstance(generated.get("command"), dict):
             command = generated["command"]
@@ -4469,6 +4555,10 @@ class SecretaryService:
         should fall through to the legacy path.
         """
         if not TASK_AGENT_AVAILABLE or TaskAgent is None:
+            self._append_activity(
+                f"[_run_task_agent] cannot run — TASK_AGENT_AVAILABLE={TASK_AGENT_AVAILABLE}, TaskAgent={TaskAgent}",
+                level="warning",
+            )
             return None
 
         self._append_activity(
@@ -4487,9 +4577,14 @@ class SecretaryService:
             ):
                 chunks.append(chunk)
                 # Safety limit: agent prompts should not need huge responses
-                if len("".join(chunks)) > 1600:
+                if len("".join(chunks)) > 4000:
                     break
             return "".join(chunks).strip()
+
+        try:
+            dispatcher.set_llm_generator(llm_generator)
+        except Exception:
+            pass
 
         # --- Action executor callable ---
         # The TaskAgent expects a callable (command_dict) -> str.
@@ -4600,11 +4695,20 @@ class SecretaryService:
         try:
             agent_result = agent.run(goal=prompt)
         except Exception as exc:
-            self._append_activity(f"Task agent run failed: {exc}", level="error")
+            self._append_activity(f"[_run_task_agent] agent.run() raised: {exc}", level="error")
             return None
 
         if agent_result is None:
+            self._append_activity("[_run_task_agent] agent.run() returned None", level="warning")
             return None
+
+        self._append_activity(
+            f"[_run_task_agent] completed: success={agent_result.success}, "
+            f"iterations={agent_result.total_iterations}, "
+            f"steps={len(agent_result.steps or [])}, "
+            f"duration={agent_result.total_duration_ms:.0f}ms",
+            level="info",
+        )
 
         # --- Format as standard automation payload ---
         steps_summary = []
@@ -4630,6 +4734,8 @@ class SecretaryService:
             "total_duration_ms": round(agent_result.total_duration_ms, 1),
             "goal": agent_result.goal,
         }
+        if not agent_result.success:
+            payload["error"] = agent_result.summary or "Task agent failed to complete the task."
         if agent_result.learned_procedure:
             payload["learned_procedure"] = agent_result.learned_procedure
 
