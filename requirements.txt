@@ -3,3 +3,4 @@ psycopg2-binary
 qdrant-client
 requests
 keyring
+pydantic<2

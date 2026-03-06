@@ -221,6 +221,18 @@ class ScreenStateCapture:
                     if title:
                         window_title = str(title)
                         break
+            try:
+                bundle_id = ""
+                if hasattr(app, "bundleIdentifier"):
+                    bid = app.bundleIdentifier()
+                    if isinstance(bid, str):
+                        bundle_id = bid
+            except Exception:
+                bundle_id = ""
+            if str(app_name) == "Electron":
+                if "Spotify" in window_title or (bundle_id and "com.spotify.client" in bundle_id):
+                    app_name = "Spotify"
+
             return {"app_name": str(app_name), "window_title": window_title}
         except Exception:
             # Fallback using osascript
@@ -236,6 +248,23 @@ class ScreenStateCapture:
                     timeout=3,
                 )
                 app_name = (result.stdout or "").strip() or "Unknown"
+                if app_name == "Electron":
+                    try:
+                        bid_proc = subprocess.run(
+                            [
+                                "osascript",
+                                "-e",
+                                'tell application "System Events" to get bundle identifier of first application process whose frontmost is true',
+                            ],
+                            capture_output=True,
+                            text=True,
+                            timeout=3,
+                        )
+                        bundle_id = (bid_proc.stdout or "").strip()
+                        if "com.spotify.client" in bundle_id:
+                            app_name = "Spotify"
+                    except Exception:
+                        pass
                 return {"app_name": app_name, "window_title": "Unknown"}
             except Exception:
                 return {"app_name": "Unknown", "window_title": "Unknown"}

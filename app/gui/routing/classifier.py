@@ -18,15 +18,21 @@ ROUTER_SYSTEM_CONTEXT = (
 
 def _run_router(ollama: OllamaClient, prompt: str) -> str:
     chunks = []
-    for chunk in ollama.generate_response(prompt, system_context=ROUTER_SYSTEM_CONTEXT, history=None, cancel_event=None):
+    for chunk in ollama.generate_response(prompt, system_context=ROUTER_SYSTEM_CONTEXT, history=None, cancel_event=None, format="json"):
         chunks.append(chunk)
-        if len(''.join(chunks)) >= 600:
+        combined = ''.join(chunks)
+        if len(combined) >= 600:
             break
-        if '}' in ''.join(chunks):
+        if combined.lstrip().startswith("{") and combined.rstrip().endswith("}"):
             break
     return ''.join(chunks).strip()
 
 def _safe_parse_json(text: str) -> Optional[Dict[str, Any]]:
+    try:
+        return json.loads(text)
+    except Exception:
+        pass
+
     match = re.search(r"\{[\s\S]*\}", text)
     if not match:
         return None

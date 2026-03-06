@@ -1,16 +1,13 @@
-CRASH:
-Traceback (most recent call last):
-  File "/Users/bilalsahili/aiProjects/secretaryproject/run_tests_v2.py", line 44, in <module>
-    p = a._extract_procedure(steps, 'test')
-TypeError: TaskAgent._extract_procedure() takes 1 positional argument but 2 were given
-
-
-Partial results:
-PASS: syntax app/automation/screen_state.py
-PASS: syntax app/automation/task_agent.py
-PASS: syntax secretary_service.py
-PASS: import screen_state
-PASS: import task_agent
-PASS: ScreenState (ctx len=105)
-PASS: is_complex_task
-PASS: dispatcher_translation => {'tool': 'desktop', 'action': 'move_to_text_target', 'params': {'text': '', 'click': True, 'corner': '', 'color': ''}}
+PASS syntax app/automation/screen_state.py
+PASS syntax app/automation/task_agent.py
+PASS syntax app/gui/secretary_service.py
+PASS import screen_state
+PASS import task_agent
+PASS ScreenState
+PASS is_complex_task
+FAIL dedup: 
+FAIL phrase_grouping: 'str' object has no attribute 'get'
+PASS dispatcher_translation
+FAIL procedure_extraction: TaskAgent._extract_procedure() takes 1 positional argument but 2 were given
+PASS live_capture app='Safari'
+TOTAL: 9 passed, 3 failed, 0 skipped

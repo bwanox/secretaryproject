@@ -27,8 +27,13 @@ import os
 import re
 import time
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
+import difflib
 
+from pydantic import ValidationError, parse_obj_as
+
+from app.automation.actions import AutomationAction
 from app.automation.screen_state import ScreenState, ScreenStateCapture
 
 try:
@@ -77,7 +82,7 @@ class AgentStep:
     parsed_action: Optional[Dict[str, Any]] = None
     action_result: str = ""
     success: bool = False
-    timestamp: float = 0.0
+    time: str = ""  # formatted time string (HH:MM:SS)
     duration_ms: float = 0.0
 
 
@@ -97,12 +102,42 @@ class AgentResult:
 # Constants
 # ---------------------------------------------------------------------------
 
-DEFAULT_MAX_ITERATIONS = 15
+DEFAULT_MAX_ITERATIONS = 20
 DEFAULT_STEP_DELAY = 1.0  # seconds between steps for UI to settle
 DEFAULT_VISION_ENABLED = os.getenv("SECRETARY_VISION_ENABLED", "false").lower() in (
     "true", "1", "yes", "on",
 )
 DEFAULT_FULL_CAPTURE_INTERVAL = int(os.getenv("TASK_AGENT_FULL_CAPTURE_INTERVAL", "3") or "3")
+REPAIR_MAX_ATTEMPTS = 2
+SEMANTIC_MIN_SCORE = float(os.getenv("TASK_AGENT_SEMANTIC_MIN_SCORE", "0.12"))
+SCREEN_CHANGE_MIN_DELTA = float(os.getenv("TASK_AGENT_SCREEN_CHANGE_MIN_DELTA", "0.08"))
+
+ALLOWED_ACTIONS: Tuple[str, ...] = (
+    "open_app",
+    "focus_app",
+    "close_app",
+    "click_text",
+    "click_icon",
+    "click_at",
+    "type_text",
+    "press_key",
+    "press_hotkey",
+    "scroll",
+    "open_url",
+    "play_music",
+    "stop_music",
+    "set_volume",
+    "wait",
+    "wait_for_text",
+    "wait_for_app",
+    "wait_for_change",
+    "assert_text",
+    "assert_app",
+    "screenshot",
+    "done",
+    "stuck",
+)
+ALLOWED_ACTIONS_SET = set(ALLOWED_ACTIONS)
 
 AGENT_SYSTEM_PROMPT = """You are an intelligent desktop automation agent. You control a macOS computer to accomplish tasks step by step, exactly like a human sitting at the keyboard.
 
@@ -115,6 +150,10 @@ STEPS COMPLETED SO FAR:
 {history}
 
 {dedup_warning}
+
+TARGET APP LOCK:
+You are currently operating inside: {target_app_context}
+You must NOT switch applications unless explicitly required by the goal.
 
 AVAILABLE ACTIONS (use exactly these JSON schemas):
 - Open an app: {{"action": "open_app", "application": "App Name"}}
@@ -143,25 +182,60 @@ SPECIAL RESPONSES:
 - Task completed: {{"action": "done", "summary": "what was accomplished"}}
 - Cannot proceed: {{"action": "stuck", "reason": "why you can't continue"}}
 
+TASK DECOMPOSITION — THINK STEP BY STEP:
+Before choosing an action, mentally break the goal into sub-tasks. For example:
+  "open safari and open a new window and open youtube and enter first video"
+  → Sub-tasks: 1) open Safari  2) new window (Cmd+N)  3) navigate to youtube.com  4) click first video
+Execute ONE sub-task per step. Move to the next sub-task only after the current one succeeds.
+
 CRITICAL RULES — READ CAREFULLY:
 1. Return ONLY a single JSON object for the NEXT action. No markdown, no extra text.
 2. LOOK at the screen state carefully — what app is active? What text is visible?
 3. Use click_text with the EXACT text shown on screen (case-sensitive).
 4. After every action, the next iteration shows you the updated screen — READ IT.
-5. If the screen didn't change after an action, try a DIFFERENT approach — DO NOT repeat the same action.
+5. If the screen didn't change after an action, try a DIFFERENT approach — DO NOT repeat the same action with the same parameters.
 6. If the goal is already achieved (based on screen state), return done immediately.
 7. Maximum {max_iterations} iterations. Be efficient — NEVER repeat an action that already succeeded.
-8. ABSOLUTELY NEVER issue the same action with the same parameters twice.
+8. ABSOLUTELY NEVER issue the same action with the same parameters twice in a row.
    - If open_app already succeeded for "Spotify", do NOT call open_app "Spotify" again.
    - Instead use focus_app to bring it to the foreground, or proceed to the next step.
 9. If you already opened an app successfully (shown as [✓] in history), it IS running.
    The Active App in screen state may still show a different app — that's normal.
    Use focus_app to bring your target app to the foreground, then continue.
+10. If click_text fails or doesn't achieve what you wanted, try a DIFFERENT approach:
+   - Use click_at with coordinates if you can see the target's position
+   - Use click_icon for buttons/icons instead of their text labels
+   - Use press_hotkey for keyboard shortcuts
+   - Use a different, more specific text string that uniquely identifies the target
+
+COMMON macOS KEYBOARD SHORTCUTS (use press_hotkey):
+- New window: ["command", "n"]
+- New tab: ["command", "t"]
+- Close tab/window: ["command", "w"]
+- Address bar (Safari/Chrome): ["command", "l"]
+- Find/Search: ["command", "f"]
+- Refresh page: ["command", "r"]
+- Go back: ["command", "["]
+- Go forward: ["command", "]"]
+- Select all: ["command", "a"]
+- Copy: ["command", "c"]
+- Paste: ["command", "v"]
+- Undo: ["command", "z"]
+- Switch between windows of same app: ["command", "`"]
+- Minimize: ["command", "m"]
+
+BROWSER NAVIGATION (Safari / Chrome):
+- To go to a URL: press_hotkey ["command", "l"] to focus address bar, then type_text the URL, then press_key "return"
+- Alternatively: use open_url to go directly to a URL
+- To open a new window: press_hotkey ["command", "n"]
+- To open a new tab: press_hotkey ["command", "t"]
+- To click the first video on YouTube: look for the video title text in the visible text list and click_text on it. If the title is long, use just enough text to uniquely identify it. You can also use click_at if you see coordinates of thumbnails.
+- YouTube videos are arranged vertically. The first/top video result is the one closest to the top of the page.
 
 NAVIGATION STRATEGY — HOW TO FIND & PLAY SPECIFIC CONTENT:
-10. NEVER use play_music with a query to find specific playlists, albums, or songs.
+11. NEVER use play_music with a query to find specific playlists, albums, or songs.
     play_music ONLY resumes whatever is currently loaded — it cannot search or navigate.
-11. To play a SPECIFIC playlist/album/song, you MUST navigate manually:
+12. To play a SPECIFIC playlist/album/song, you MUST navigate manually:
     a) Open the app (open_app) — ONLY ONCE, never repeat
     b) Use focus_app to make sure the app window is in the foreground
     c) Wait for it to activate (wait_for_app with timeout 5)
@@ -175,14 +249,22 @@ NAVIGATION STRATEGY — HOW TO FIND & PLAY SPECIFIC CONTENT:
     k) Verify playback started, then return done
 
 IMPORTANT APP-SPECIFIC SHORTCUTS:
-12. Spotify search: press_hotkey ["command", "k"] opens the search bar directly.
+13. Spotify search: press_hotkey ["command", "k"] opens the search bar directly.
     After typing your search, press Enter, then wait for results.
-13. After opening an app, if the Active App in screen state still shows a different app,
+14. After opening an app, if the Active App in screen state still shows a different app,
     use focus_app to bring it to the foreground before doing anything else.
-14. After clicking something that loads new content, use wait_for_change or wait_for_text.
-15. When you see search results, pick the result whose text BEST MATCHES the goal.
-16. If you need to take a photo (Photo Booth, camera apps): open the app, wait for
+15. After clicking something that loads new content, use wait_for_change or wait_for_text.
+16. When you see search results or a list of items, pick the FIRST result or the one whose
+    text BEST MATCHES the goal. Use the exact text visible on screen.
+17. If you need to take a photo (Photo Booth, camera apps): open the app, wait for
     it to load, then look for a capture/shutter button and click it.
+
+STRATEGY WHEN STUCK:
+18. If an action failed, DO NOT retry it identically. Instead:
+    - Try a keyboard shortcut alternative (e.g., Cmd+N instead of clicking "New Window")
+    - Try click_at with coordinates instead of click_text
+    - Try scrolling to reveal hidden content
+    - Try a completely different approach to achieve the same sub-goal
 
 Return only the JSON action object:"""
 
@@ -241,10 +323,13 @@ class TaskAgent:
         self._state_hashes: List[str] = []
         # Track successful actions to prevent repeating them
         self._completed_actions: List[str] = []
+        # Track failed actions so LLM avoids retrying them
+        self._failed_actions: List[str] = []
         # Track consecutive duplicate action attempts
         self._consecutive_dupes: int = 0
         self._last_action_key: str = ""
         self._stuck_recovery_attempted: bool = False
+        self._target_app_lock: str = ""
 
     def run(self, goal: str) -> AgentResult:
         """
@@ -269,16 +354,26 @@ class TaskAgent:
         if replay_result is not None:
             return replay_result
 
+        # --- Deterministic shortcuts for known apps (Hybrid path) ---
+        shortcut_result = self._try_deterministic_shortcut(goal)
+        if shortcut_result is not None:
+            return shortcut_result
+
         # --- Full observe-act loop ---
         steps: List[AgentStep] = []
         start_time = time.time()
         # Reset per-run tracking state
         self._state_hashes = []
         self._completed_actions = []
+        self._failed_actions = []
         self._consecutive_dupes = 0
         self._last_action_key = ""
+        self._stuck_recovery_attempted = False
+        self._target_app_lock = self._extract_primary_app(goal)
 
         self._emit_event("task_agent_started", {"goal": goal})
+
+        action_success = False  # initialize before loop to avoid reference-before-assignment
 
         for iteration in range(1, self._max_iterations + 1):
             step_start = time.time()
@@ -358,7 +453,10 @@ class TaskAgent:
                         iteration=iteration,
                         screen_state_summary=f"[{screen_state.app_name}] {screen_state.window_title}",
                         llm_response="",
-                        timestamp=time.time(),
+                        parsed_action={"action": "stuck", "reason": "screen unchanged"},
+                        action_result="Stuck: screen unchanged for 3 iterations",
+                        success=False,
+                        time=datetime.now().strftime("%H:%M:%S"),
                         duration_ms=(time.time() - step_start) * 1000,
                     )
                     steps.append(step)
@@ -382,6 +480,7 @@ class TaskAgent:
                 history=history_text or "(none yet)",
                 max_iterations=self._max_iterations,
                 dedup_warning=dedup_warning,
+                target_app_context=self._target_app_lock or "the same application",
             )
 
             llm_response = ""
@@ -392,11 +491,29 @@ class TaskAgent:
 
             # 3) PARSE the LLM response
             parsed = self._parse_action(llm_response)
+            if parsed is not None and parsed.get("action") not in ALLOWED_ACTIONS_SET:
+                parsed = None
             if parsed is None:
-                # LLM returned garbage — try to recover
-                parsed = {"action": "stuck", "reason": f"Could not parse LLM response: {llm_response[:200]}"}
+                parsed = self._attempt_repair_and_retry(
+                    prev_response=llm_response,
+                    goal=goal,
+                    history=history_text or "(none yet)",
+                    screen_state_text=state_text,
+                )
+                if parsed is None:
+                    parsed = {"action": "stuck", "reason": f"Could not parse LLM response after repair attempts"}
 
             action_name = parsed.get("action", "")
+            if self._violates_target_app_lock(parsed, goal):
+                reconsidered = self._request_reconsideration(
+                    reason=f"Action '{action_name}' targets an app other than '{self._target_app_lock}'. You must not switch applications unless explicitly required.",
+                    goal=goal,
+                    history=history_text or "(none yet)",
+                    screen_state_text=state_text,
+                )
+                if reconsidered is not None:
+                    parsed = reconsidered
+                    action_name = parsed.get("action", "")
 
             # --- Duplicate action guard ---
             # If the LLM suggests an action that already succeeded, replace it
@@ -417,35 +534,57 @@ class TaskAgent:
                         action_key = self._action_key(parsed)
 
             # Track consecutive duplicate attempts for faster stuck detection
-            if action_key == self._last_action_key:
-                self._consecutive_dupes += 1
+            # Use a detailed key that includes all params (not the dedup key)
+            # For click_text, we allow repeats if the screen state changed
+            # (e.g., clicking "YouTube" in a tab vs in search results are different)
+            detail_key = self._detailed_action_key(parsed)
+            if detail_key and detail_key == self._last_action_key:
+                # Check if screen actually changed since last time
+                if len(self._state_hashes) >= 2 and self._state_hashes[-1] != self._state_hashes[-2]:
+                    # Screen changed — this is likely a different context, reset counter
+                    self._consecutive_dupes = 0
+                else:
+                    self._consecutive_dupes += 1
             else:
                 self._consecutive_dupes = 0
-            self._last_action_key = action_key
+            self._last_action_key = detail_key
 
-            # If the LLM keeps issuing the exact same action 3 times, it's stuck
-            if self._consecutive_dupes >= 2:
-                step = AgentStep(
-                    iteration=iteration,
-                    screen_state_summary=f"[{screen_state.app_name}] {screen_state.window_title}",
-                    llm_response=llm_response,
-                    parsed_action=parsed,
-                    action_result=f"Agent stuck: repeated same action {self._consecutive_dupes + 1} times",
-                    success=False,
-                    timestamp=time.time(),
-                    duration_ms=(time.time() - step_start) * 1000,
-                )
-                steps.append(step)
-                result = AgentResult(
-                    success=False,
-                    summary=f"Agent stuck — kept repeating the same action: {action_name}",
-                    steps=steps,
-                    total_iterations=iteration,
-                    total_duration_ms=(time.time() - start_time) * 1000,
-                    goal=goal,
-                )
-                self._emit_event("task_agent_stuck", {"goal": goal, "iteration": iteration, "reason": f"repeated {action_name}"})
-                return result
+            # If the LLM keeps issuing the exact same action 4+ times with
+            # no screen change, it's truly stuck. Try recovery first.
+            if self._consecutive_dupes >= 3:
+                # Before giving up, try an alternative approach
+                if self._consecutive_dupes == 3:
+                    # Inject a screenshot + wait to give the LLM fresh context
+                    self._emit_event("task_agent_recovering", {
+                        "goal": goal, "iteration": iteration,
+                        "reason": f"repeated {action_name} — attempting recovery",
+                    })
+                    # Override the action with a screenshot to force re-observation
+                    parsed = {"action": "screenshot"}
+                    action_name = "screenshot"
+                    action_key = ""
+                elif self._consecutive_dupes >= 4:
+                    step = AgentStep(
+                        iteration=iteration,
+                        screen_state_summary=f"[{screen_state.app_name}] {screen_state.window_title}",
+                        llm_response=llm_response,
+                        parsed_action=parsed,
+                        action_result=f"Agent stuck: repeated same action {self._consecutive_dupes + 1} times",
+                        success=False,
+                        time=datetime.now().strftime("%H:%M:%S"),
+                        duration_ms=(time.time() - step_start) * 1000,
+                    )
+                    steps.append(step)
+                    result = AgentResult(
+                        success=False,
+                        summary=f"Agent stuck — kept repeating the same action: {action_name}",
+                        steps=steps,
+                        total_iterations=iteration,
+                        total_duration_ms=(time.time() - start_time) * 1000,
+                        goal=goal,
+                    )
+                    self._emit_event("task_agent_stuck", {"goal": goal, "iteration": iteration, "reason": f"repeated {action_name}"})
+                    return result
 
             # 4) Handle terminal actions
             if action_name == "done":
@@ -456,7 +595,7 @@ class TaskAgent:
                     parsed_action=parsed,
                     action_result="Task completed",
                     success=True,
-                    timestamp=time.time(),
+                    time=datetime.now().strftime("%H:%M:%S"),
                     duration_ms=(time.time() - step_start) * 1000,
                 )
                 steps.append(step)
@@ -483,7 +622,7 @@ class TaskAgent:
                     parsed_action=parsed,
                     action_result=f"Agent stuck: {parsed.get('reason', 'unknown')}",
                     success=False,
-                    timestamp=time.time(),
+                    time=datetime.now().strftime("%H:%M:%S"),
                     duration_ms=(time.time() - step_start) * 1000,
                 )
                 steps.append(step)
@@ -501,8 +640,6 @@ class TaskAgent:
             # 5) EXECUTE the action
             # Ensure target app is foregrounded before input actions
             foreground_required_actions = {"press_hotkey", "type_text", "click_text", "click_icon", "scroll"}
-            if action_name in ("open_app", "focus_app") and action_success is False:
-                pass
             # Track last target app from successful app actions
             target_app_hint = ""
             if action_name in ("open_app", "focus_app"):
@@ -541,6 +678,17 @@ class TaskAgent:
 
             action_result = ""
             try:
+                parsed = self._ground_parameters(parsed, screen_state, goal)
+                if not self._is_action_semantically_relevant(goal, parsed):
+                    reconsidered = self._request_reconsideration(
+                        reason="The proposed action seems semantically unrelated to the goal. Reconsider.",
+                        goal=goal,
+                        history=history_text or "(none yet)",
+                        screen_state_text=state_text,
+                    )
+                    if reconsidered is not None:
+                        parsed = reconsidered
+                        action_name = parsed.get("action", action_name)
                 dispatcher_cmd = self._translate_to_dispatcher_command(parsed)
                 if dispatcher_cmd is not None:
                     action_result = self._execute(dispatcher_cmd)
@@ -551,10 +699,26 @@ class TaskAgent:
                 action_result = f"Error executing action: {exc}"
 
             action_success = self._is_success(action_result)
+            try:
+                if action_name in ("open_app", "focus_app", "open_url", "click_text", "click_icon", "click_at", "press_hotkey", "press_key", "scroll", "type_text"):
+                    new_state = self._screen_capture.capture_lightweight()
+                    conf_delta = self._screen_change_confidence(screen_state, new_state)
+                    if conf_delta < SCREEN_CHANGE_MIN_DELTA and action_success:
+                        action_success = False
+                        action_result = f"{action_result} (No meaningful screen change; conf_delta={conf_delta:.2f})"
+            except Exception:
+                pass
 
             # Track successful actions so we don't repeat them
             if action_success and action_key:
                 self._completed_actions.append(action_key)
+
+            # Track failed actions so LLM can avoid retrying them
+            if not action_success:
+                fail_desc = self._detailed_action_key(parsed)
+                if fail_desc:
+                    error_short = (action_result or "")[:100]
+                    self._failed_actions.append(f"{fail_desc} → {error_short}")
 
             # --- Auto-focus after open_app ---
             # After opening an app, automatically focus it so the screen
@@ -609,7 +773,7 @@ class TaskAgent:
                 parsed_action=parsed,
                 action_result=action_result,
                 success=action_success,
-                timestamp=time.time(),
+                time=datetime.now().strftime("%H:%M:%S"),
                 duration_ms=(time.time() - step_start) * 1000,
             )
             steps.append(step)
@@ -686,45 +850,156 @@ class TaskAgent:
 
     def _call_llm(self, prompt: str) -> str:
         """Call the LLM generator and return the response text."""
-        response = self._llm(prompt, None)
+        try:
+            response = self._llm(prompt, None, format="json")
+        except TypeError:
+            response = self._llm(prompt, None)
         return str(response or "").strip()
 
     # ------------------------------------------------------------------
     # Action parsing
     # ------------------------------------------------------------------
 
+    # Map of known action names → the primary parameter name for their value
+    # when the LLM uses the action name itself as a JSON key.
+    # e.g. {"open_app": "Spotify"} → {"action": "open_app", "application": "Spotify"}
+    _ACTION_PRIMARY_PARAM: Dict[str, str] = {
+        "open_app": "application",
+        "focus_app": "application",
+        "close_app": "application",
+        "click_text": "text",
+        "click_icon": "name",
+        "type_text": "text",
+        "press_key": "key",
+        "press_hotkey": "keys",
+        "scroll": "amount",
+        "open_url": "url",
+        "play_music": "application",
+        "stop_music": "application",
+        "set_volume": "level",
+        "wait": "seconds",
+        "wait_for_text": "text",
+        "wait_for_app": "app",
+        "wait_for_change": "timeout",
+        "assert_text": "text",
+        "assert_app": "app",
+        "click_at": "coordinates",
+        "screenshot": "",
+        "done": "summary",
+        "stuck": "reason",
+    }
+
+    @staticmethod
+    def _normalize_action(obj: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Normalize alternative JSON formats the LLM might return into
+        the canonical ``{"action": ..., **params}`` form.
+
+        Handles common deviations:
+        - ``"type"`` used instead of ``"action"``
+        - Nested ``"coordinates": {"x": ..., "y": ...}`` flattened to top-level
+        - ``"arguments"`` / ``"params"`` / ``"parameters"`` wrappers unwrapped
+        - ``"name"`` / ``"command"`` used instead of ``"action"``
+        - Action name used as the key: ``{"open_app": "Spotify"}``
+        - Action name used as the key with dict value: ``{"click_at": {"x": 100, "y": 200}}``
+        """
+        # --- Key alias: type / command / name → action ---
+        if "action" not in obj:
+            for alias in ("type", "command", "name", "tool"):
+                if alias in obj:
+                    obj["action"] = obj.pop(alias)
+                    break
+
+        # --- Action name used as JSON key ---
+        # e.g. {"open_app": "Spotify"} or {"press_hotkey": ["command", "k"]}
+        # or {"click_at": {"x": 100, "y": 200}}
+        if "action" not in obj:
+            for key in list(obj.keys()):
+                if key in TaskAgent._ACTION_PRIMARY_PARAM:
+                    value = obj.pop(key)
+                    obj["action"] = key
+                    primary_param = TaskAgent._ACTION_PRIMARY_PARAM[key]
+                    if primary_param:
+                        if isinstance(value, dict):
+                            # e.g. {"click_at": {"x": 100, "y": 200}} → flatten
+                            for k, v in value.items():
+                                if k not in obj:
+                                    obj[k] = v
+                        else:
+                            obj[primary_param] = value
+                    break
+
+        # --- Action name also used as a duplicate key ---
+        # e.g. {"action": "open_app", "open_app": "Spotify"} — the LLM
+        # included both the canonical "action" key AND repeated the action
+        # name as a key holding the parameter value.  Extract the value
+        # into the correct parameter slot.
+        action_val = obj.get("action", "")
+        if action_val and action_val in obj and action_val in TaskAgent._ACTION_PRIMARY_PARAM:
+            value = obj.pop(action_val)
+            primary_param = TaskAgent._ACTION_PRIMARY_PARAM[action_val]
+            if primary_param and primary_param not in obj:
+                if isinstance(value, dict):
+                    for k, v in value.items():
+                        if k not in obj:
+                            obj[k] = v
+                else:
+                    obj[primary_param] = value
+
+        # --- Flatten nested "coordinates" ---
+        coords = obj.pop("coordinates", None)
+        if isinstance(coords, dict):
+            for k, v in coords.items():
+                if k not in obj:
+                    obj[k] = v
+        elif isinstance(coords, (list, tuple)) and len(coords) == 2:
+            if "x" not in obj:
+                obj["x"] = coords[0]
+            if "y" not in obj:
+                obj["y"] = coords[1]
+
+        # --- Flatten nested "arguments" / "params" / "parameters" ---
+        for wrapper_key in ("arguments", "params", "parameters"):
+            inner = obj.pop(wrapper_key, None)
+            if isinstance(inner, dict):
+                for k, v in inner.items():
+                    if k not in obj:
+                        obj[k] = v
+
+        return obj
+
     @staticmethod
     def _parse_action(text: str) -> Optional[Dict[str, Any]]:
-        """Extract a JSON action object from LLM response."""
+        """Extract a JSON action object from LLM response using Pydantic."""
         raw = (text or "").strip()
         if not raw:
             return None
 
-        # Try direct parse
+        if raw.startswith("```"):
+            raw = raw.strip()
+            if raw.startswith("```json"):
+                raw = raw[len("```json") :]
+            elif raw.startswith("```"):
+                raw = raw[len("```") :]
+            raw = raw.lstrip()
+            if raw.endswith("```"):
+                raw = raw[: -len("```")].rstrip()
+
         try:
             obj = json.loads(raw)
-            if isinstance(obj, dict) and "action" in obj:
-                return obj
-        except Exception:
-            pass
+        except json.JSONDecodeError:
+            return None
 
-        # Find JSON in text (skip markdown fences)
-        for pattern in [
-            r"```(?:json)?\s*(\{[\s\S]*?\})\s*```",
-            r"(\{[^{}]*\"action\"[^{}]*\})",
-            r"(\{[\s\S]*\})",
-        ]:
-            match = re.search(pattern, raw, re.DOTALL)
-            if match:
-                try:
-                    candidate = match.group(1) if match.lastindex else match.group(0)
-                    obj = json.loads(candidate)
-                    if isinstance(obj, dict) and "action" in obj:
-                        return obj
-                except Exception:
-                    continue
+        if not isinstance(obj, dict):
+            return None
 
-        return None
+        obj = TaskAgent._normalize_action(obj)
+
+        try:
+            action_model = parse_obj_as(AutomationAction, obj)
+            return action_model.dict()
+        except ValidationError:
+            return None
 
     # ------------------------------------------------------------------
     # Translate agent actions → dispatcher commands
@@ -979,6 +1254,10 @@ class TaskAgent:
         """
         Create a unique key for an action to detect duplicates.
         e.g. "open_app:Spotify", "type_text:violin playlist"
+
+        Returns "" for actions that are legitimately repeatable in
+        different contexts (click_text, click_icon, press_key, press_hotkey)
+        — those are guarded by the consecutive-dupe tracker instead.
         """
         action = parsed.get("action", "")
         if not action:
@@ -988,40 +1267,73 @@ class TaskAgent:
             return f"{action}:{parsed.get('application', '')}".lower()
         if action in ("wait_for_app", "assert_app"):
             return f"{action}:{parsed.get('app', '') or parsed.get('application', '')}".lower()
-        if action == "click_text":
-            return f"{action}:{parsed.get('text', '')}".lower()
-        if action == "click_icon":
-            return f"{action}:{parsed.get('name', '')}".lower()
-        if action == "type_text":
-            return f"{action}:{parsed.get('text', '')}".lower()
-        if action == "press_hotkey":
-            keys = parsed.get("keys", [])
-            return f"{action}:{'+'.join(keys) if isinstance(keys, list) else keys}".lower()
-        if action == "press_key":
-            return f"{action}:{parsed.get('key', '')}".lower()
         if action == "open_url":
             return f"{action}:{parsed.get('url', '')}".lower()
+        if action == "type_text":
+            return f"{action}:{parsed.get('text', '')}".lower()
         if action in ("play_music", "stop_music"):
             return f"{action}:{parsed.get('application', '')}".lower()
-        if action in ("done", "stuck", "wait", "wait_for_change", "wait_for_text",
-                       "screenshot", "scroll", "set_volume"):
-            # These are OK to repeat
+        # click_text, click_icon, click_at, press_key, press_hotkey, scroll
+        # are context-dependent — clicking "YouTube" in a tab bar vs in search
+        # results are different actions. These should NOT be blocked by the
+        # completed-actions dedup list.  The consecutive-dupe tracker handles
+        # truly repeated actions.
+        if action in ("click_text", "click_icon", "click_at",
+                       "press_key", "press_hotkey",
+                       "done", "stuck", "wait", "wait_for_change",
+                       "wait_for_text", "screenshot", "scroll", "set_volume"):
             return ""
         return f"{action}".lower()
+
+    @staticmethod
+    def _detailed_action_key(parsed: Dict[str, Any]) -> str:
+        """
+        Create a detailed key for consecutive-duplicate detection.
+
+        Unlike _action_key (used for the completed-actions dedup list),
+        this includes ALL distinguishing parameters so we can detect
+        truly identical repeated actions while allowing legitimately
+        different actions that share a type (e.g. click_text on different text).
+        """
+        action = parsed.get("action", "")
+        if not action:
+            return ""
+        if action in ("done", "stuck", "wait", "wait_for_change",
+                       "screenshot"):
+            return ""  # these are always OK to repeat
+        # Build key from action + all non-empty params
+        parts = [action]
+        for k, v in sorted(parsed.items()):
+            if k == "action" or not v:
+                continue
+            if isinstance(v, list):
+                parts.append(f"{k}={'+'.join(str(i) for i in v)}")
+            else:
+                parts.append(f"{k}={v}")
+        return "|".join(parts).lower()
 
     def _build_dedup_warning(self) -> str:
         """
         Build a warning string to inject into the LLM prompt, listing
-        actions that have already succeeded and must NOT be repeated.
+        actions that have already succeeded and must NOT be repeated,
+        plus actions that failed so the LLM tries alternatives.
         """
-        if not self._completed_actions:
-            return ""
-        # Deduplicate and format
-        unique = list(dict.fromkeys(self._completed_actions))
-        lines = ["⚠️ ALREADY COMPLETED — DO NOT REPEAT THESE ACTIONS:"]
-        for key in unique:
-            lines.append(f"  ✓ {key}")
-        lines.append("If you need the app in the foreground, use focus_app. Otherwise, move to the NEXT step.")
+        lines: List[str] = []
+
+        if self._completed_actions:
+            unique = list(dict.fromkeys(self._completed_actions))
+            lines.append("⚠️ ALREADY COMPLETED — DO NOT REPEAT THESE ACTIONS:")
+            for key in unique:
+                lines.append(f"  ✓ {key}")
+            lines.append("If you need the app in the foreground, use focus_app. Otherwise, move to the NEXT step.")
+
+        if self._failed_actions:
+            lines.append("")
+            lines.append("❌ THESE ACTIONS FAILED — TRY A DIFFERENT APPROACH:")
+            for desc in self._failed_actions[-5:]:  # last 5 failures
+                lines.append(f"  ✗ {desc}")
+            lines.append("Use keyboard shortcuts, click_at with coordinates, or a different strategy instead.")
+
         return "\n".join(lines)
 
     # ------------------------------------------------------------------
@@ -1034,7 +1346,7 @@ class TaskAgent:
         if not steps:
             return ""
         lines: List[str] = []
-        for step in steps[-8:]:  # last 8 steps for better context
+        for step in steps[-10:]:  # last 10 steps for better context
             action_desc = "unknown"
             if step.parsed_action:
                 action_desc = step.parsed_action.get("action", "unknown")
@@ -1044,8 +1356,9 @@ class TaskAgent:
                     action_desc += f" {json.dumps(params)}"
             status = "✓" if step.success else "✗"
             result_short = (step.action_result or "")[:200]
+            screen_ctx = step.screen_state_summary or ""
             lines.append(
-                f"  Step {step.iteration}: [{status}] {action_desc} → {result_short}"
+                f"  Step {step.iteration} {screen_ctx}: [{status}] {action_desc} → {result_short}"
             )
         return "\n".join(lines)
 
@@ -1100,6 +1413,138 @@ class TaskAgent:
                 self._emit(event_type, data)
             except Exception:
                 pass
+
+    # ------------------------------------------------------------------
+    # Helpers: target app lock, repair loop, semantic relevance, grounding
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _known_apps() -> Tuple[str, ...]:
+        return (
+            "spotify", "safari", "google chrome", "chrome", "firefox",
+            "finder", "mail", "photos", "messages", "slack", "teams",
+            "notes", "calendar", "xcode", "terminal", "vscode", "visual studio code",
+            "youtube",
+        )
+
+    def _extract_primary_app(self, goal: str) -> str:
+        g = (goal or "").lower()
+        best = ""
+        for app in self._known_apps():
+            if app in g:
+                best = app
+                break
+        # Normalize common aliases
+        if best == "chrome":
+            return "Google Chrome"
+        if best == "vscode" or best == "visual studio code":
+            return "Visual Studio Code"
+        return best.title() if best else ""
+
+    def _violates_target_app_lock(self, parsed: Dict[str, Any], goal: str) -> bool:
+        if not self._target_app_lock:
+            return False
+        action = parsed.get("action", "")
+        if action in ("open_app", "focus_app", "close_app", "wait_for_app", "assert_app", "play_music", "stop_music"):
+            app = parsed.get("application") or parsed.get("app") or ""
+            if app and app.lower() != self._target_app_lock.lower():
+                # Allow exception if goal explicitly mentions the other app
+                if app.lower() in (goal or "").lower():
+                    return False
+                return True
+        # Opening a URL implicitly targets a browser; treat as violation if lock is a non-browser app
+        if action == "open_url" and self._target_app_lock and self._target_app_lock.lower() not in ("safari", "google chrome", "chrome", "firefox"):
+            return True
+        return False
+
+    def _attempt_repair_and_retry(self, prev_response: str, goal: str, history: str, screen_state_text: str) -> Optional[Dict[str, Any]]:
+        for _ in range(REPAIR_MAX_ATTEMPTS):
+            repair_prompt = (
+                "Your previous response violated the strict JSON action schema.\n"
+                f"Valid action types are: {sorted(ALLOWED_ACTIONS_SET)}\n"
+                'Return ONLY a single JSON object with an "action" field and required parameters. No markdown.\n'
+                f"Previous invalid response:\n{prev_response}\n"
+                "Reissue a corrected JSON now."
+            )
+            try:
+                candidate = self._call_llm(repair_prompt)
+            except Exception:
+                candidate = ""
+            parsed = self._parse_action(candidate)
+            if parsed is not None and parsed.get("action") in ALLOWED_ACTIONS_SET:
+                return parsed
+            prev_response = candidate
+        return None
+
+    def _request_reconsideration(self, reason: str, goal: str, history: str, screen_state_text: str) -> Optional[Dict[str, Any]]:
+        prompt = (
+            f"{reason}\n"
+            f"Goal: {goal}\n"
+            f"Context:\n{screen_state_text}\n"
+            f"History:\n{history}\n"
+            f"Valid action types: {sorted(ALLOWED_ACTIONS_SET)}\n"
+            'Return ONLY a JSON object with an "action" and required parameters.'
+        )
+        try:
+            resp = self._call_llm(prompt)
+        except Exception:
+            resp = ""
+        parsed = self._parse_action(resp)
+        if parsed is not None and parsed.get("action") in ALLOWED_ACTIONS_SET:
+            return parsed
+        return None
+
+    def _is_action_semantically_relevant(self, goal: str, parsed: Dict[str, Any]) -> bool:
+        try:
+            score = self._relevance_score(goal, parsed)
+            # Basic app mismatch heuristic
+            g = (goal or "").lower()
+            txt = json.dumps(parsed).lower()
+            if ("youtube" in txt and "spotify" in g) or ("spotify" in txt and "youtube" in g):
+                return False
+            return score >= SEMANTIC_MIN_SCORE
+        except Exception:
+            return True
+
+    @staticmethod
+    def _relevance_score(goal: str, parsed: Dict[str, Any]) -> float:
+        goal_tokens = set(re.findall(r"[a-z0-9]+", (goal or "").lower()))
+        action_desc = parsed.get("action", "")
+        for k, v in parsed.items():
+            if k == "action":
+                continue
+            action_desc += f" {str(v)}"
+        act_tokens = set(re.findall(r"[a-z0-9]+", action_desc.lower()))
+        if not goal_tokens or not act_tokens:
+            return 0.0
+        intersect = len(goal_tokens & act_tokens)
+        union = len(goal_tokens | act_tokens)
+        return intersect / max(union, 1)
+
+    def _ground_parameters(self, parsed: Dict[str, Any], state: ScreenState, goal: str) -> Dict[str, Any]:
+        action = parsed.get("action", "")
+        if action == "click_text":
+            target = str(parsed.get("text", "")).strip()
+            if state.visible_text and all(target != t for t in state.visible_text):
+                candidates = difflib.get_close_matches(target, state.visible_text, n=1, cutoff=0.6)
+                if candidates:
+                    parsed["text"] = candidates[0]
+        if action in ("open_app", "focus_app") and self._target_app_lock:
+            app = parsed.get("application", "")
+            if app and app.lower() in (self._target_app_lock.lower(), self._target_app_lock.lower().replace("google ", "")):
+                parsed["application"] = self._target_app_lock
+        return parsed
+
+    @staticmethod
+    def _screen_change_confidence(prev: ScreenState, new: ScreenState) -> float:
+        prev_set = set(prev.visible_text or [])
+        new_set = set(new.visible_text or [])
+        if not prev_set and not new_set:
+            return 0.0
+        diff = prev_set ^ new_set
+        union = prev_set | new_set
+        change_ratio = len(diff) / max(len(union), 1)
+        return change_ratio
 
     # ------------------------------------------------------------------
     # Phase 4 & 5: Procedure memory integration
@@ -1169,6 +1614,129 @@ class TaskAgent:
         })
         return None
 
+    def _try_deterministic_shortcut(self, goal: str) -> Optional[AgentResult]:
+        g = (goal or "").lower()
+        m = re.search(r"open\s+spotify.*search\s+(.+?)\s+and\s+play", g)
+        if m:
+            query = m.group(1).strip().strip('"')
+            # Normalize common phrasing like "search for X" → "X"
+            if query.startswith("for "):
+                query = query[4:].strip()
+            # Collapse excess whitespace
+            query = re.sub(r"\s+", " ", query)
+            steps: List[AgentStep] = []
+            started = time.time()
+            try:
+                # Step 1: Open Spotify
+                step1_start = time.time()
+                cmd = self._translate_to_dispatcher_command({"action": "open_app", "application": "Spotify"})
+                res1 = self._execute(cmd or {"tool": "open_app", "arguments": {"application": "Spotify"}})
+                step1 = AgentStep(
+                    iteration=0,
+                    screen_state_summary="[Desktop] Opening Spotify",
+                    llm_response='{"action": "open_app", "application": "Spotify"}',
+                    parsed_action={"action": "open_app", "application": "Spotify"},
+                    action_result=str(res1),
+                    success=self._is_success(str(res1)),
+                    time=datetime.now().strftime("%H:%M:%S"),
+                    duration_ms=(time.time() - step1_start) * 1000,
+                )
+                steps.append(step1)
+                
+                if WAIT_CONDITIONS_AVAILABLE:
+                    try:
+                        wait_for_app("Spotify", capture=self._screen_capture, timeout=6.0, interval=0.5)
+                    except Exception:
+                        time.sleep(1.0)
+                        
+                # Step 2: Open search (Cmd+K)
+                step2_start = time.time()
+                cmd = self._translate_to_dispatcher_command({"action": "press_hotkey", "keys": ["command", "k"]})
+                res2 = self._execute(cmd or {"tool": "desktop", "action": "press_hotkey", "params": {"keys": ["command", "k"]}})
+                step2 = AgentStep(
+                    iteration=0,
+                    screen_state_summary="[Spotify] Opening search",
+                    llm_response='{"action": "press_hotkey", "keys": ["command", "k"]}',
+                    parsed_action={"action": "press_hotkey", "keys": ["command", "k"]},
+                    action_result=str(res2),
+                    success=self._is_success(str(res2)),
+                    time=datetime.now().strftime("%H:%M:%S"),
+                    duration_ms=(time.time() - step2_start) * 1000,
+                )
+                steps.append(step2)
+                
+                # Step 3: Type search query
+                step3_start = time.time()
+                cmd = self._translate_to_dispatcher_command({"action": "type_text", "text": query})
+                res3 = self._execute(cmd or {"tool": "desktop", "action": "type_text", "params": {"text": query}})
+                step3 = AgentStep(
+                    iteration=0,
+                    screen_state_summary=f"[Spotify] Searching for '{query}'",
+                    llm_response=f'{{"action": "type_text", "text": "{query}"}}',
+                    parsed_action={"action": "type_text", "text": query},
+                    action_result=str(res3),
+                    success=self._is_success(str(res3)),
+                    time=datetime.now().strftime("%H:%M:%S"),
+                    duration_ms=(time.time() - step3_start) * 1000,
+                )
+                steps.append(step3)
+                
+                # Step 4: Press Enter to search
+                step4_start = time.time()
+                cmd = self._translate_to_dispatcher_command({"action": "press_key", "key": "return"})
+                res4 = self._execute(cmd or {"tool": "desktop", "action": "press_hotkey", "params": {"keys": ["return"]}})
+                step4 = AgentStep(
+                    iteration=0,
+                    screen_state_summary=f"[Spotify] Executing search for '{query}'",
+                    llm_response='{"action": "press_key", "key": "return"}',
+                    parsed_action={"action": "press_key", "key": "return"},
+                    action_result=str(res4),
+                    success=self._is_success(str(res4)),
+                    time=datetime.now().strftime("%H:%M:%S"),
+                    duration_ms=(time.time() - step4_start) * 1000,
+                )
+                steps.append(step4)
+                
+                if WAIT_CONDITIONS_AVAILABLE:
+                    try:
+                        wait_for_change(reference_state=None, capture=self._screen_capture, timeout=4.0, interval=0.5)
+                    except Exception:
+                        time.sleep(1.0)
+                        
+                # Step 5: Start playback with Shift+Enter (plays focused search result)
+                step5_start = time.time()
+                time.sleep(1.0)
+                cmd = self._translate_to_dispatcher_command({"action": "press_hotkey", "keys": ["shift", "return"]})
+                res5 = self._execute(cmd or {"tool": "desktop", "action": "press_hotkey", "params": {"keys": ["shift", "return"]}})
+                
+                step5 = AgentStep(
+                    iteration=0,
+                    screen_state_summary=f"[Spotify] Starting playback for '{query}'",
+                    llm_response='{"action": "press_hotkey", "keys": ["shift", "return"]}',
+                    parsed_action={"action": "press_hotkey", "keys": ["shift", "return"]},
+                    action_result=str(res5),
+                    success=self._is_success(str(res5)),
+                    time=datetime.now().strftime("%H:%M:%S"),
+                    duration_ms=(time.time() - step5_start) * 1000,
+                )
+                steps.append(step5)
+                
+                success = self._is_success(str(res5))
+                if success:
+                    return AgentResult(
+                        success=True,
+                        summary=f"Opened Spotify and started playing: {query}",
+                        steps=steps,
+                        total_iterations=0,
+                        total_duration_ms=(time.time() - started) * 1000,
+                        goal=goal,
+                        learned_procedure=None,
+                    )
+            except Exception:
+                # Fallback to full agent loop
+                return None
+        return None
+
 
 # ---------------------------------------------------------------------------
 # Complexity detection
@@ -1198,7 +1766,10 @@ def is_complex_task(prompt: str) -> bool:
         r"\b(?:open|launch|start)\b.*\b(?:and|then)\b.*\b(?:search|find|go to|navigate|type|click|play)\b",
         r"\b(?:first|step \d|1\.)\b",
         # "open X and <action>" — two distinct actions joined by "and"
-        r"\b(?:open|launch|start)\b\s+.+\s+\band\b\s+(?:take|record|capture|snap|send|write|compose|create|make|play|search|find|type|click|select|download|upload|save|delete|close|enable|disable|set|change|toggle|turn|run|execute|browse|navigate|go)",
+        r"\b(?:open|launch|start)\b\s+.+\s+\band\b\s+(?:take|record|capture|snap|send|write|compose|create|make|play|search|find|type|click|select|download|upload|save|delete|close|enable|disable|set|change|toggle|turn|run|execute|browse|navigate|go|open|enter)",
+        # Multiple "and" connectors suggesting a chain of actions
+        # e.g. "open safari and open a new window and open youtube"
+        r"\band\b.*\band\b",
     ]
     for pattern in multi_step_patterns:
         if re.search(pattern, lower):
@@ -1224,9 +1795,11 @@ def is_complex_task(prompt: str) -> bool:
         "open", "click", "type", "search", "navigate", "go to",
         "select", "play", "find", "enable", "disable", "create",
         "download", "upload", "send", "save", "close", "switch",
+        "enter", "browse", "launch", "start", "visit", "new window",
+        "new tab",
     ]
     verb_count = sum(1 for v in action_verbs if v in lower)
-    if verb_count >= 3:
+    if verb_count >= 2:
         return True
 
     # Mentions of specific in-app content that requires navigation

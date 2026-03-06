@@ -2318,85 +2318,42 @@ class DesktopController:
         numbered = [f"step {i}: {s}" for i, s in enumerate(steps, 1)]
         return "; ".join(numbered)
 
-    def play_music(self, application: Optional[str] = None, playlist: Optional[str] = None, query: Optional[str] = None) -> str:
-        """
-        Start or resume music playback with smart fallbacks:
-        1. AppleScript direct control (Spotify/Music)
-        2. URL scheme activation (spotify:, music:)
-        3. Media key press
-        4. AI vision to find and click play button
-        5. Open app and use AI to locate controls
-        
-        Args:
-            application: Music app to use (Spotify, Music, etc.)
-            playlist: Specific playlist name to play
-            query: Search query for music (song, artist, album, or playlist)
-        """
-        clean_app = str(application or "").strip()
-        clean_playlist = str(playlist or query or "").strip()
-        system_name = platform.system()
-        errors_encountered: List[str] = []
-        
-        try:
-            if system_name == "Darwin":
-                # Strategy 1: Direct AppleScript control (with playlist support)
-                result = self._music_applescript_control(clean_app, action="play", playlist=clean_playlist)
-                if result and not result.startswith("Error"):
-                    return result
-                if result:
-                    errors_encountered.append(result)
-                
-                # Strategy 2: URL scheme (opens app if not running, with playlist/search)
-                result = self._music_url_scheme(clean_app, action="play", query=clean_playlist)
-                if result and not result.startswith("Error"):
-                    return result
-                if result:
-                    errors_encountered.append(result)
-                
-                # Strategy 3: Media key (only if no specific playlist requested)
-                if not clean_playlist:
-                    result = self._music_media_key()
-                    if result and not result.startswith("Error"):
-                        return result
-                    if result:
-                        errors_encountered.append(result)
-                
-                # Strategy 4: AI Vision - find play button on screen
-                if self.SECRETARY_VISION_ENABLED:
-                    result = self._music_ai_vision_control(clean_app, action="play")
-                    if result and not result.startswith("Error"):
-                        return result
-                    if result:
-                        errors_encountered.append(result)
-                
-                # Strategy 5: Open app and try to control via AI
-                if clean_app:
-                    result = self._music_open_and_control(clean_app, action="play")
-                    if result and not result.startswith("Error"):
-                        return result
-                    if result:
-                        errors_encountered.append(result)
-                
-                # All strategies failed
-                if errors_encountered:
-                    return f"Error starting music. Tried multiple methods: {'; '.join(errors_encountered[:3])}"
-                return "Error starting music: no controllable media app was found."
-            
-            # Non-macOS: media key + AI vision fallbacks
-            result = self._music_media_key()
-            if result and not result.startswith("Error"):
-                return result
-            
-            if self.SECRETARY_VISION_ENABLED:
-                result = self._music_ai_vision_control(clean_app, action="play")
-                if result and not result.startswith("Error"):
-                    return result
-            
-            return "Sent media play/pause key."
-            
-        except Exception as e:
-            return f"Error starting music: {e}"
+    def play_music(self, application=None, playlist=None, query=None):
 
+        app = (application or "").lower().strip()
+        q = (playlist or query or "").strip()
+
+        if platform.system() == "Darwin":
+
+            # 1 URL scheme (fastest)
+            result = self._music_url_scheme(app, "play", q)
+            if result: 
+                return result
+
+            # 2 AppleScript
+            result = self._music_applescript_control(app, "play", q)
+            if result:
+                return result
+
+            # 3 Media key
+            if not q:
+                result = self._music_media_key()
+                if result:
+                    return result
+
+            # 4 Open app fallback
+            if app:
+                result = self._music_open_and_control(app, "play")
+                if result:
+                    return result
+
+            # 5 Vision last
+            if self.SECRETARY_VISION_ENABLED:
+                result = self._music_ai_vision_control(app, "play")
+                if result:
+                    return result
+
+        return "Unable to start music."
     def stop_music(self, application: Optional[str] = None) -> str:
         """
         Stop/pause music playback with smart fallbacks:
@@ -2450,6 +2407,44 @@ class DesktopController:
             
         except Exception as e:
             return f"Error stopping music: {e}"
+
+    def verify_music_playing(self, application: Optional[str] = None, playlist: Optional[str] = None, query: Optional[str] = None) -> bool:
+        app = str(application or "").strip().lower()
+        q = str(playlist or query or "").strip()
+        try:
+            if platform.system() != "Darwin":
+                return False
+            if not app or "spotify" in app:
+                if q:
+                    return self._spotify_is_playing_query(q)
+                return self._spotify_is_playing()
+            if "music" in app or "apple music" in app:
+                script = (
+                    'tell application "Music"\n'
+                    '  set pstate to player state as string\n'
+                    '  set tname to name of current track as string\n'
+                    '  return pstate & "|" & tname\n'
+                    'end tell'
+                )
+                result = subprocess.run(
+                    ["osascript", "-e", script],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                )
+                output = (result.stdout or "").strip().lower()
+                if "playing" not in output:
+                    return False
+                if not q:
+                    return True
+                words = [w for w in q.lower().split() if len(w) > 2]
+                if not words:
+                    return True
+                return any(w in output for w in words)
+            return False
+        except Exception:
+            return False
 
     def _music_applescript_control(self, app_hint: str, action: str = "play", playlist: str = "") -> Optional[str]:
         """Control music app via AppleScript. Returns result or None if failed."""
@@ -2628,7 +2623,9 @@ class DesktopController:
                 'tell application "Spotify"\n'
                 '  set pstate to player state as string\n'
                 '  set tname to name of current track as string\n'
-                '  return pstate & "|" & tname\n'
+                '  set talbum to album of current track as string\n'
+                '  set tartist to artist of current track as string\n'
+                '  return pstate & "|" & tname & "|" & talbum & "|" & tartist\n'
                 'end tell'
             )
             result = subprocess.run(

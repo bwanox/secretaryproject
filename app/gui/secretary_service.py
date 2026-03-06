@@ -3642,26 +3642,63 @@ class SecretaryService:
                     commands=quick_sequence,
                     source="quick_sequence",
                 )
-                response_text = ""
-                if tool_payload.get("success"):
-                    response_text = str(tool_payload.get("result", "")) or f"Executed: {tool_payload.get('action_name', 'Command')}."
+                # If quick path fails, escalate to agent loop for robust recovery
+                if not tool_payload.get("success"):
+                    self._append_activity(
+                        "[routing] quick path failed — escalating to agent loop",
+                        level="warning",
+                    )
+                    agent_result = self.run_automation_from_prompt(prompt_for_llm)
+                    steps = agent_result.get("steps") or []
+                    if agent_result.get("success"):
+                        header = f"{agent_result.get('action_name','Action')}: {agent_result.get('result','')}"
+                    else:
+                        header = str(agent_result.get("error") or agent_result.get("result") or "Escalated to agent loop.")
+                    if steps:
+                        lines = []
+                        for s in steps:
+                            t = s.get("time", "")
+                            status = "✓" if s.get("success") else "✗"
+                            action = s.get("action", s.get("command", "?"))
+                            result_text = (s.get("result", "") or "")[:120]
+                            dur = int(s.get("duration_ms", 0))
+                            if t:
+                                lines.append(f"- [{t}] [{status}] {action} → {result_text} ({dur}ms)")
+                            else:
+                                lines.append(f"- [{status}] {action} → {result_text} ({dur}ms)")
+                        response_text = header + "\nSteps:\n" + "\n".join(lines)
+                    else:
+                        response_text = header
+                    elapsed_ms = int((datetime.now() - started).total_seconds() * 1000)
+                    result = {
+                        "request_id": request_id,
+                        "response": response_text,
+                        "elapsed_ms": elapsed_ms,
+                        "chars": len(response_text),
+                        "source": "agent_fallback",
+                        "use_persona": use_persona,
+                        "persona_mode": resolved_persona_mode,
+                        "interrupted": False,
+                        "prompt_used": prompt_for_llm,
+                    }
+                    self._emit("assistant_complete", result)
+                    return result
                 else:
-                    response_text = str(tool_payload.get("error", "Failed."))
-
-                elapsed_ms = int((datetime.now() - started).total_seconds() * 1000)
-                result = {
-                    "request_id": request_id,
-                    "response": response_text,
-                    "elapsed_ms": elapsed_ms,
-                    "chars": len(response_text),
-                    "source": "quick_automation",
-                    "use_persona": use_persona,
-                    "persona_mode": resolved_persona_mode,
-                    "interrupted": False,
-                    "prompt_used": prompt_for_llm,
-                }
-                self._emit("assistant_complete", result)
-                return result
+                    response_text = str(tool_payload.get("result", "")) or f"Executed: {tool_payload.get('action_name', 'Command')}."
+                    elapsed_ms = int((datetime.now() - started).total_seconds() * 1000)
+                    result = {
+                        "request_id": request_id,
+                        "response": response_text,
+                        "elapsed_ms": elapsed_ms,
+                        "chars": len(response_text),
+                        "source": "quick_automation",
+                        "use_persona": use_persona,
+                        "persona_mode": resolved_persona_mode,
+                        "interrupted": False,
+                        "prompt_used": prompt_for_llm,
+                    }
+                    self._emit("assistant_complete", result)
+                    return result
 
             quick_cmd = self._quick_automation_command(prompt_for_llm)
             if quick_cmd:
@@ -3728,7 +3765,23 @@ class SecretaryService:
             tool_payload = self.run_automation_from_prompt(prompt_for_llm)
             response_text = ""
             if tool_payload.get("success"):
-                response_text = f"{tool_payload.get('action_name','Action')}: {tool_payload.get('result','')}"
+                header = f"{tool_payload.get('action_name','Action')}: {tool_payload.get('result','')}"
+                steps = tool_payload.get("steps") or []
+                if steps:
+                    lines = []
+                    for s in steps:
+                        t = s.get("time", "")
+                        status = "✓" if s.get("success") else "✗"
+                        action = s.get("action", s.get("command", "?"))
+                        result_text = (s.get("result", "") or "")[:120]
+                        dur = int(s.get("duration_ms", 0))
+                        if t:
+                            lines.append(f"- [{t}] [{status}] {action} → {result_text} ({dur}ms)")
+                        else:
+                            lines.append(f"- [{status}] {action} → {result_text} ({dur}ms)")
+                    response_text = header + "\nSteps:\n" + "\n".join(lines)
+                else:
+                    response_text = header
             else:
                 clar = tool_payload.get("clarifications") or []
                 if clar:
@@ -4305,6 +4358,25 @@ class SecretaryService:
 
         lowered = result.lower()
         success = "error" not in lowered and "failed" not in lowered and "denied" not in lowered and "unknown" not in lowered
+        try:
+            tool = str(command.get("tool", "") or "desktop").strip()
+            action = str(command.get("action", "")).strip()
+            params = command.get("params")
+            if params is None:
+                params = command.get("arguments", {}) or {}
+            if success and tool == "desktop" and action == "play_music":
+                ok = dispatcher.desktop.verify_music_playing(
+                    application=params.get("application"),
+                    playlist=params.get("playlist"),
+                    query=params.get("query"),
+                )
+                if ok:
+                    result = (result or "").rstrip() + " Verified."
+                else:
+                    result = (result or "").rstrip() + " Verification failed."
+                    success = False
+        except Exception:
+            pass
         if success:
             self._append_activity(f"{action_name}: {result}", level="success")
         else:
@@ -4569,11 +4641,12 @@ class SecretaryService:
         # --- LLM generator callable ---
         # The TaskAgent expects a callable (prompt_text, system_context) -> str.
         # We collect the streaming chunks from Ollama into a single string.
-        def llm_generator(prompt_text: str, system_context: Optional[str] = None) -> str:
+        def llm_generator(prompt_text: str, system_context: Optional[str] = None, format: Optional[str] = None) -> str:
             chunks: List[str] = []
             for chunk in self.ollama.generate_response(
                 prompt_text,
                 system_context=system_context,
+                format=format,
             ):
                 chunks.append(chunk)
                 # Safety limit: agent prompts should not need huge responses
@@ -4722,6 +4795,10 @@ class SecretaryService:
                 "success": step.success,
                 "result": (step.action_result or "")[:200],
                 "duration_ms": round(step.duration_ms, 1),
+                "time": getattr(step, "time", "") or (
+                    datetime.fromtimestamp(getattr(step, "timestamp", 0)).strftime("%H:%M:%S")
+                    if getattr(step, "timestamp", 0) else ""
+                ),
             })
 
         payload: Dict[str, Any] = {
@@ -5446,6 +5523,40 @@ Return ONLY the JSON, no explanation.'''
         except Exception:
             return None
 
+    def _normalize_prompt_for_automation(self, prompt: str) -> str:
+        """
+        Use the local LLM to normalize a noisy/badly typed command into a concise,
+        imperative instruction suitable for quick-path parsing.
+        """
+        try:
+            if not hasattr(self, "local_llm") or self.local_llm is None:
+                return ""
+            system_context = (
+                "Rewrite the user's command into a concise, imperative desktop-automation instruction.\n"
+                "- Fix typos and grammar, expand abbreviations\n"
+                "- Preserve app/site names and user intent\n"
+                "- Remove filler words and greetings\n"
+                "- Output a single sentence without explanations"
+            )
+            chunks: List[str] = []
+            for chunk in self.local_llm.generate_response(
+                prompt,
+                system_context=system_context,
+                history=None,
+                cancel_event=None,
+            ):
+                chunks.append(chunk)
+                if len("".join(chunks)) > 400:
+                    break
+            text = "".join(chunks).strip()
+            # Strip code fences or quotes if the model added any
+            text = re.sub(r"^```.*?\n|\n```$", "", text, flags=re.DOTALL).strip()
+            if text.startswith(("'", '"')) and text.endswith(("'", '"')) and len(text) > 1:
+                text = text[1:-1].strip()
+            return text
+        except Exception:
+            return ""
+
     @staticmethod
     def _normalize_app_name(name: str) -> str:
         m = {
@@ -5543,6 +5654,15 @@ Return ONLY the JSON, no explanation.'''
             if m_site:
                 site_value = _clean_phrase_tail(str(m_site.group(1) or "").strip().strip('"').strip("'"))
                 site_url = _site_to_url(site_value)
+            # Fallback: handle phrasing like "open a new window and open youtube"
+            # If a known site is mentioned anywhere, prefer navigating explicitly.
+            if not site_url:
+                if re.search(r"\byoutube\b", lowered):
+                    site_url = "https://www.youtube.com/"
+                elif re.search(r"\bgmail\b", lowered):
+                    site_url = "https://mail.google.com/"
+                elif re.search(r"\bgoogle\b", lowered):
+                    site_url = "https://www.google.com/"
 
             query = ""
             m_query = re.search(
@@ -5581,6 +5701,8 @@ Return ONLY the JSON, no explanation.'''
                     ]
                 )
             if wants_first_video:
+                # Ensure we're on YouTube before attempting to click a thumbnail.
+                # If no explicit site was provided but "youtube" was mentioned, the navigation above handles it.
                 sequence.append(
                     {
                         "tool": "desktop",
@@ -5614,6 +5736,19 @@ Return ONLY the JSON, no explanation.'''
         inferred_browser_sequence = _infer_browser_sequence(effective_raw)
         if inferred_browser_sequence:
             return inferred_browser_sequence
+        # Try an LLM-based normalization pass for misspelled/garbled commands.
+        # If normalization produces a different string, switch effective_raw
+        # so the rest of the quick interceptors work on the cleaned command.
+        try:
+            _norm = self._normalize_prompt_for_automation(effective_raw)
+        except Exception:
+            _norm = ""
+        if _norm and _norm != effective_raw:
+            self._append_activity(
+                f"[routing] applying LLM normalization for quick parsing: {_norm[:120]!r}",
+                level="info",
+            )
+            effective_raw = _norm
 
         m_open_and_stop = re.search(
             r"^\s*open\s+(.+?)\s+(?:and|then|,)\s+(?:stop|pause)\s+(?:the\s+)?music\b",
@@ -5730,6 +5865,26 @@ Return ONLY the JSON, no explanation.'''
                     {"tool": "desktop", "action": "press_hotkey", "params": {"keys": ["command", "l"]}},
                     {"tool": "desktop", "action": "type_text", "params": {"text": query}},
                     {"tool": "desktop", "action": "press_hotkey", "params": {"keys": ["enter"]}},
+                ]
+
+        # Music: open spotify/music and search for X playlist/album/song then play it
+        m_music_seq = re.search(
+            r"^\s*open\s+(spotify|apple\s+music|music)\s+(?:and|then|,)\s*"
+            r"(?:search\s+(?:for\s+)?)?(.+?)\s+"
+            r"(playlist|album|song|track|mix|station|radio)"
+            r"(?:\s+(?:and|then|,)\s*(?:play(\s+it)?)?)?\s*$",
+            effective_raw,
+            flags=re.IGNORECASE,
+        )
+        if m_music_seq:
+            app_name = _clean_phrase_tail(str(m_music_seq.group(1) or ""))
+            content = _clean_phrase_tail(str(m_music_seq.group(2) or ""))
+            normalized = self._normalize_app_name(app_name)
+            label = content.strip().strip('"').strip("'")
+            if label:
+                return [
+                    {"tool": "open_app", "arguments": {"application": normalized}},
+                    {"tool": "desktop", "action": "play_music", "params": {"application": normalized, "playlist": label}},
                 ]
         return None
 

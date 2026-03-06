@@ -254,6 +254,7 @@ class OllamaClient:
         system_context: Optional[str] = None,
         history: Optional[List[Dict[str, str]]] = None,
         cancel_event: Optional[threading.Event] = None,
+        format: Optional[str] = None,
     ) -> Generator[str, None, None]:
         url = f"{self.base_url.rstrip('/')}/api/chat"
         messages: List[Dict[str, str]] = []
@@ -273,6 +274,8 @@ class OllamaClient:
             "stream": True,
             "keep_alive": self.keep_alive,
         }
+        if format:
+            payload["format"] = format
         if self.generation_options:
             payload["options"] = self.generation_options
 
