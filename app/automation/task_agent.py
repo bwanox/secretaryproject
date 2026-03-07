@@ -139,6 +139,7 @@ ALLOWED_ACTIONS: Tuple[str, ...] = (
     "screenshot",
     "done",
     "stuck",
+    "run_procedure",
 )
 ALLOWED_ACTIONS_SET = set(ALLOWED_ACTIONS)
 
@@ -160,6 +161,11 @@ TIME ELAPSED SINCE LAST ACTION: {time_since_last_action:.1f} seconds
 TARGET APP LOCK:
 You are currently operating inside: {target_app_context}
 You must NOT switch applications unless explicitly required by the goal.
+
+REASONING FORMAT (ReAct):
+Thought: Briefly explain what you observe on screen and the sub-task you will execute next.
+Action: One short natural-language description of the action you will take.
+Then output ONLY the JSON action object for the next step.
 
 AVAILABLE ACTIONS (use exactly these JSON schemas):
 - Open an app: {{"action": "open_app", "application": "App Name"}}
@@ -183,6 +189,9 @@ AVAILABLE ACTIONS (use exactly these JSON schemas):
 - Stop music: {{"action": "stop_music", "application": "Spotify"}}
 - Set volume: {{"action": "set_volume", "level": 50}}
 - Close an app: {{"action": "close_app", "application": "App Name"}}
+
+LEARNED MACRO TOOLS:
+- Replay a stored successful procedure immediately (skip planning): {{"action": "run_procedure", "goal": "play mind over matter playlist on spotify"}}
 
 SPECIAL RESPONSES:
 - Task completed: {{"action": "done", "summary": "what was accomplished"}}
@@ -1108,10 +1117,22 @@ class TaskAgent:
             if raw.endswith("```"):
                 raw = raw[: -len("```")].rstrip()
 
+        # Primary parse: assume raw is JSON
         try:
             obj = json.loads(raw)
         except json.JSONDecodeError:
-            return None
+            # Fallback: extract the last JSON object from ReAct-style text
+            candidate = ""
+            try:
+                last_open = raw.rfind("{")
+                last_close = raw.rfind("}")
+                if last_open != -1 and last_close != -1 and last_close > last_open:
+                    candidate = raw[last_open:last_close + 1]
+                    obj = json.loads(candidate)
+                else:
+                    return None
+            except json.JSONDecodeError:
+                return None
 
         if not isinstance(obj, dict):
             return None
@@ -1276,6 +1297,24 @@ class TaskAgent:
     def _handle_agent_action(self, parsed: Dict[str, Any]) -> str:
         """Handle actions that don't go through the dispatcher (waits, asserts, screenshots)."""
         action = parsed.get("action", "")
+
+        if action == "run_procedure" and PROCEDURE_MEMORY_AVAILABLE and self._procedure_memory is not None:
+            goal_text = parsed.get("goal", "") or parsed.get("name", "")
+            if not goal_text:
+                return "No goal provided for run_procedure"
+            try:
+                replay_result = self._procedure_memory.generalize_and_replay(
+                    goal=goal_text,
+                    action_executor=self._execute,
+                    event_emitter=self._emit,
+                )
+            except Exception as exc:
+                return f"Error running learned procedure: {exc}"
+            if replay_result is None:
+                return "No learned procedure matched this goal"
+            if replay_result.success:
+                return f"Replayed learned procedure: {replay_result.message}"
+            return f"Learned procedure replay failed: {replay_result.message}"
 
         if action == "wait":
             seconds = float(parsed.get("seconds", 1))

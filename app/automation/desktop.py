@@ -58,6 +58,16 @@ class DesktopController:
     SECRETARY_YOLO_MAX_BOXES = int(os.getenv("SECRETARY_YOLO_MAX_BOXES", "20") or "20")
     SECRETARY_YOLO_RETRY_FRAMES = int(os.getenv("SECRETARY_YOLO_RETRY_FRAMES", "0") or "0")
     SECRETARY_YOLO_RETRY_INTERVAL = float(os.getenv("SECRETARY_YOLO_RETRY_INTERVAL", "0.3") or "0.3")
+    SECRETARY_CLIP_ENABLED = os.getenv("SECRETARY_CLIP_ENABLED", "false").lower() in ("true", "1", "yes", "on")
+    SECRETARY_CLIP_MODEL = os.getenv("SECRETARY_CLIP_MODEL", "ViT-B-32")
+    SECRETARY_CLIP_DEVICE = os.getenv("SECRETARY_CLIP_DEVICE", "").strip()
+
+    def __init__(self):
+        self._clip_model = None
+        self._clip_preprocess = None
+        self._clip_tokenizer = None
+        self._clip_device = None
+        self._clip_cache = {}
     
     def _install_packages(self, packages: List[str]) -> Optional[str]:
         if not packages:
@@ -1016,8 +1026,174 @@ class DesktopController:
         )
         x, y, conf, method = self._ai_locate_point(instruction, corner=corner)
         if x is None or y is None:
+            if self.SECRETARY_CLIP_ENABLED:
+                cx, cy, cconf, cmethod = self._clip_locate_element(str(element_description or ""), corner=corner)
+                return cx, cy, cconf, cmethod
             return x, y, conf, method
         return x, y, conf, "ai_complex"
+
+    def _clip_locate_element(self, description: str, corner: Optional[str] = None) -> tuple:
+        try:
+            import torch  # type: ignore
+            import open_clip  # type: ignore
+            from PIL import Image
+            import hashlib
+            import pytesseract
+            from difflib import SequenceMatcher
+        except Exception:
+            return None, None, 0.0, "clip_unavailable"
+        
+        # 1. Load Model (Cached)
+        if not hasattr(self, "_clip_model") or self._clip_model is None:
+            try:
+                device = (self.SECRETARY_CLIP_DEVICE or "").strip() or ("cuda" if torch.cuda.is_available() else "cpu")
+                # Default to ViT-L-14 if not specified, falling back to ViT-B-32 if L-14 fails or for speed
+                model_name = self.SECRETARY_CLIP_MODEL or "ViT-L-14"
+                try:
+                    self._clip_model, _, self._clip_preprocess = open_clip.create_model_and_transforms(model_name, pretrained="openai", device=device)
+                    self._clip_tokenizer = open_clip.get_tokenizer(model_name)
+                except Exception:
+                    # Fallback to smaller model
+                    model_name = "ViT-B-32"
+                    self._clip_model, _, self._clip_preprocess = open_clip.create_model_and_transforms(model_name, pretrained="openai", device=device)
+                    self._clip_tokenizer = open_clip.get_tokenizer(model_name)
+                
+                self._clip_device = device
+                self._clip_cache = {} # {screen_hash: (candidates, embeddings, texts)}
+            except Exception:
+                return None, None, 0.0, "clip_init_error"
+
+        # 2. Capture & Hash Screen
+        shot = self._capture_screen_image()
+        if shot is None:
+            return None, None, 0.0, "clip_no_screenshot"
+        
+        iw, ih = shot.size
+        # Fast perceptual hash for caching
+        thumb = shot.resize((32, 32)).convert("L")
+        screen_hash = hashlib.md5(thumb.tobytes()).hexdigest()
+
+        candidates = []
+        embeddings = None
+        candidate_texts = []
+
+        # 3. Check Cache
+        if screen_hash in self._clip_cache:
+            candidates, embeddings, candidate_texts = self._clip_cache[screen_hash]
+        else:
+            # 4. Generate Candidates (YOLO + Grid)
+            candidates = []
+            try:
+                yolo_elems = self._detect_ui_elements(shot)
+                for e in yolo_elems[: self.SECRETARY_YOLO_MAX_BOXES]:
+                    x1, y1, x2, y2 = int(e.get("x1", 0)), int(e.get("y1", 0)), int(e.get("x2", 0)), int(e.get("y2", 0))
+                    if x2 > x1 and y2 > y1:
+                        candidates.append((x1, y1, x2, y2))
+            except Exception:
+                pass
+            
+            # Grid fallback
+            tiles = 4
+            tile_w, tile_h = iw // tiles, ih // tiles
+            for ty in range(tiles):
+                for tx in range(tiles):
+                    candidates.append((tx * tile_w, ty * tile_h, min(iw, (tx + 1) * tile_w), min(ih, (ty + 1) * tile_h)))
+            
+            # Limit candidates to avoid OOM
+            candidates = candidates[:64]
+
+            # 5. Run OCR (for Hybrid Scoring)
+            ocr_data = {}
+            try:
+                ocr_data = pytesseract.image_to_data(shot, output_type=pytesseract.Output.DICT)
+            except Exception:
+                pass
+            
+            # Map OCR text to candidates
+            candidate_texts = [""] * len(candidates)
+            if ocr_data and "text" in ocr_data:
+                n_ocr = len(ocr_data["text"])
+                for i, (cx1, cy1, cx2, cy2) in enumerate(candidates):
+                    texts_in_box = []
+                    for j in range(n_ocr):
+                        txt = str(ocr_data["text"][j]).strip()
+                        if not txt: continue
+                        ox, oy, ow, oh = ocr_data["left"][j], ocr_data["top"][j], ocr_data["width"][j], ocr_data["height"][j]
+                        # Simple center inclusion check
+                        if cx1 <= ox + ow/2 <= cx2 and cy1 <= oy + oh/2 <= cy2:
+                            texts_in_box.append(txt)
+                    candidate_texts[i] = " ".join(texts_in_box)
+
+            # 6. Compute Image Embeddings
+            try:
+                images = []
+                for (x1, y1, x2, y2) in candidates:
+                    crop = shot.crop((x1, y1, x2, y2)).convert("RGB")
+                    images.append(self._clip_preprocess(crop))
+                
+                if images:
+                    image_input = torch.stack(images).to(self._clip_device)
+                    with torch.no_grad():
+                        img_features = self._clip_model.encode_image(image_input)
+                        embeddings = torch.nn.functional.normalize(img_features, dim=-1)
+                    
+                    # Update Cache (Limit size to 20 to prevent memory leaks)
+                    if len(self._clip_cache) > 20:
+                        self._clip_cache.clear()
+                    self._clip_cache[screen_hash] = (candidates, embeddings, candidate_texts)
+            except Exception:
+                return None, None, 0.0, "clip_processing_error"
+
+        if not candidates or embeddings is None:
+             return None, None, 0.0, "clip_no_candidates"
+
+        # 7. Compute Scores (Hybrid)
+        try:
+            text_tokens = self._clip_tokenizer([str(description or "")])
+            with torch.no_grad():
+                text_features = self._clip_model.encode_text(text_tokens.to(self._clip_device))
+                text_features = torch.nn.functional.normalize(text_features, dim=-1)
+                
+                # CLIP Similarity (Cosine)
+                clip_scores = (embeddings @ text_features.T).squeeze()
+                if clip_scores.ndim == 0: clip_scores = clip_scores.unsqueeze(0)
+                
+            best_idx = -1
+            best_val = -1.0
+            
+            for i, score in enumerate(clip_scores):
+                clip_sim = float(score.item())
+                
+                # OCR Similarity
+                ocr_sim = 0.0
+                if candidate_texts[i]:
+                    ocr_sim = SequenceMatcher(None, description.lower(), candidate_texts[i].lower()).ratio()
+                
+                # Hybrid Score: 0.6 * CLIP + 0.4 * OCR
+                final_score = 0.6 * clip_sim + 0.4 * ocr_sim
+                
+                # Corner Penalty
+                if corner:
+                     cx, cy = (candidates[i][0] + candidates[i][2]) // 2, (candidates[i][1] + candidates[i][3]) // 2
+                     if not self._within_corner_region(cx, cy, iw, ih, corner):
+                         final_score *= 0.8
+
+                if final_score > best_val:
+                    best_val = final_score
+                    best_idx = i
+            
+            if best_idx >= 0:
+                bx1, by1, bx2, by2 = candidates[best_idx]
+                cx, cy = (bx1 + bx2) // 2, (by1 + by2) // 2
+                sx, sy = self._image_to_screen_coords(cx, cy, (iw, ih))
+                # Map score -1..1 to 0..1 confidence
+                conf = max(0.0, min(1.0, (best_val + 1.0) / 2.0)) if best_val < 0 else best_val
+                return sx, sy, conf, "clip_hybrid"
+
+        except Exception:
+            pass
+            
+        return None, None, 0.0, "clip_no_match"
 
     def _intelligent_text_detection(self, text: str, corner: Optional[str] = None, color: Optional[str] = None) -> tuple:
         """

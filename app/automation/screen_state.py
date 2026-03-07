@@ -159,22 +159,50 @@ class ScreenStateCapture:
         screenshot = self._take_screenshot()
         if screenshot is not None:
             state.screen_size = screenshot.size
-
-            # 3) OCR — extract visible text
-            if self._enable_ocr:
-                state.visible_text = self._extract_text(screenshot)
-
-            # 4) YOLO — detect UI elements
-            if self._enable_yolo:
-                state.ui_elements = self._detect_ui_elements(screenshot)
-
-            # 5) Compressed screenshot for LLM vision
-            if include_screenshot_b64 or self._enable_ai_description:
-                state.screenshot_b64 = self._compress_screenshot(screenshot)
-
-            # 6) AI description of the screen
-            if self._enable_ai_description and state.screenshot_b64:
-                state.ai_description = self._describe_screen(state.screenshot_b64, screenshot.size)
+            # 3-6) Parallel perception: OCR, YOLO, Vision LLM
+            try:
+                from concurrent.futures import ThreadPoolExecutor
+            except Exception:
+                ThreadPoolExecutor = None  # type: ignore
+            
+            if ThreadPoolExecutor is not None:
+                with ThreadPoolExecutor(max_workers=4) as ex:
+                    fut_ocr = ex.submit(self._extract_text, screenshot) if self._enable_ocr else None
+                    fut_yolo = ex.submit(self._detect_ui_elements, screenshot) if self._enable_yolo else None
+                    fut_comp = ex.submit(self._compress_screenshot, screenshot) if (include_screenshot_b64 or self._enable_ai_description) else None
+                    
+                    if fut_ocr is not None:
+                        try:
+                            state.visible_text = fut_ocr.result(timeout=8)
+                        except Exception:
+                            state.visible_text = []
+                    if fut_yolo is not None:
+                        try:
+                            state.ui_elements = fut_yolo.result(timeout=8)
+                        except Exception:
+                            state.ui_elements = []
+                    if fut_comp is not None:
+                        try:
+                            state.screenshot_b64 = fut_comp.result(timeout=6)
+                        except Exception:
+                            state.screenshot_b64 = ""
+                    
+                    if self._enable_ai_description and state.screenshot_b64:
+                        try:
+                            fut_desc = ex.submit(self._describe_screen, state.screenshot_b64, screenshot.size)
+                            state.ai_description = fut_desc.result(timeout=12)
+                        except Exception:
+                            state.ai_description = ""
+            else:
+                # Fallback sequential
+                if self._enable_ocr:
+                    state.visible_text = self._extract_text(screenshot)
+                if self._enable_yolo:
+                    state.ui_elements = self._detect_ui_elements(screenshot)
+                if include_screenshot_b64 or self._enable_ai_description:
+                    state.screenshot_b64 = self._compress_screenshot(screenshot)
+                if self._enable_ai_description and state.screenshot_b64:
+                    state.ai_description = self._describe_screen(state.screenshot_b64, screenshot.size)
 
         return state
 
