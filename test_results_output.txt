@@ -9,5 +9,5 @@ FAIL dedup:
 FAIL phrase_grouping: 'str' object has no attribute 'get'
 PASS dispatcher_translation
 FAIL procedure_extraction: TaskAgent._extract_procedure() takes 1 positional argument but 2 were given
-PASS live_capture app='Safari'
+PASS live_capture app='TRAE'
 TOTAL: 9 passed, 3 failed, 0 skipped

@@ -61,6 +61,11 @@ class DesktopController:
     SECRETARY_CLIP_ENABLED = os.getenv("SECRETARY_CLIP_ENABLED", "false").lower() in ("true", "1", "yes", "on")
     SECRETARY_CLIP_MODEL = os.getenv("SECRETARY_CLIP_MODEL", "ViT-B-32")
     SECRETARY_CLIP_DEVICE = os.getenv("SECRETARY_CLIP_DEVICE", "").strip()
+    SECRETARY_OWL_VIT_ENABLED = os.getenv("SECRETARY_OWL_VIT_ENABLED", "false").lower() in ("true", "1", "yes", "on")
+    SECRETARY_OWL_VIT_MODEL = os.getenv("SECRETARY_OWL_VIT_MODEL", "google/owlvit-base-patch32")
+    SECRETARY_OWL_VIT_DEVICE = os.getenv("SECRETARY_OWL_VIT_DEVICE", "").strip()
+    SECRETARY_OWL_VIT_MIN_SCORE = float(os.getenv("SECRETARY_OWL_VIT_MIN_SCORE", "0.12") or "0.12")
+    SECRETARY_OWL_VIT_RELATIVE_RATIO = float(os.getenv("SECRETARY_OWL_VIT_RELATIVE_RATIO", "0.7") or "0.7")
 
     def __init__(self):
         self._clip_model = None
@@ -68,6 +73,11 @@ class DesktopController:
         self._clip_tokenizer = None
         self._clip_device = None
         self._clip_cache = {}
+        self._owl_model = None
+        self._owl_processor = None
+        self._owl_device = None
+        self._element_memory = {}
+        self._element_memory_screen_hash = None
     
     def _install_packages(self, packages: List[str]) -> Optional[str]:
         if not packages:
@@ -585,6 +595,37 @@ class DesktopController:
         cleaned = re.sub(r"[^a-z0-9# ]+", " ", str(text or "").lower())
         return re.sub(r"\s+", " ", cleaned).strip()
 
+    def _screen_hash_for_image(self, image) -> Optional[str]:
+        try:
+            import hashlib
+            thumb = image.resize((32, 32)).convert("L")
+            return hashlib.md5(thumb.tobytes()).hexdigest()
+        except Exception:
+            return None
+
+    def _element_memory_key(self, description: str, corner: Optional[str]) -> str:
+        c = (corner or "").strip().lower().replace(" ", "_")
+        return f"{self._normalize_text(description)}|{c}"
+
+    def _get_cached_element(self, description: str, corner: Optional[str], screen_hash: Optional[str]) -> Optional[tuple]:
+        if not screen_hash:
+            return None
+        if self._element_memory_screen_hash != screen_hash:
+            self._element_memory_screen_hash = screen_hash
+            self._element_memory = {}
+            return None
+        key = self._element_memory_key(description, corner)
+        return self._element_memory.get(key)
+
+    def _set_cached_element(self, description: str, corner: Optional[str], screen_hash: Optional[str], result: tuple) -> None:
+        if not screen_hash:
+            return
+        if self._element_memory_screen_hash != screen_hash:
+            self._element_memory_screen_hash = screen_hash
+            self._element_memory = {}
+        key = self._element_memory_key(description, corner)
+        self._element_memory[key] = result
+
     def _text_match_score(self, needle: str, candidate: str) -> float:
         n = self._normalize_text(needle)
         c = self._normalize_text(candidate)
@@ -1020,24 +1061,37 @@ class DesktopController:
 
     def _ai_locate_complex_element(self, element_description: str, corner: Optional[str] = None) -> tuple:
         """Use AI to locate complex UI elements like buttons, icons, menus, etc."""
+        shot = self._capture_screen_image()
+        screen_hash = self._screen_hash_for_image(shot) if shot is not None else None
+        cached = self._get_cached_element(str(element_description or ""), corner, screen_hash)
+        if cached:
+            return cached
         instruction = (
             f"the UI element described as {element_description}. "
             "Use UI hierarchy and interaction conventions to infer the best target."
         )
         x, y, conf, method = self._ai_locate_point(instruction, corner=corner)
         if x is None or y is None:
+            if self.SECRETARY_OWL_VIT_ENABLED:
+                ox, oy, oconf, omethod = self._owlvit_locate_element(str(element_description or ""), corner=corner)
+                if ox is not None and oy is not None:
+                    result = (ox, oy, oconf, omethod)
+                    self._set_cached_element(str(element_description or ""), corner, screen_hash, result)
+                    return result
             if self.SECRETARY_CLIP_ENABLED:
                 cx, cy, cconf, cmethod = self._clip_locate_element(str(element_description or ""), corner=corner)
-                return cx, cy, cconf, cmethod
+                result = (cx, cy, cconf, cmethod)
+                self._set_cached_element(str(element_description or ""), corner, screen_hash, result)
+                return result
             return x, y, conf, method
-        return x, y, conf, "ai_complex"
+        result = (x, y, conf, "ai_complex")
+        self._set_cached_element(str(element_description or ""), corner, screen_hash, result)
+        return result
 
     def _clip_locate_element(self, description: str, corner: Optional[str] = None) -> tuple:
         try:
             import torch  # type: ignore
             import open_clip  # type: ignore
-            from PIL import Image
-            import hashlib
             import pytesseract
             from difflib import SequenceMatcher
         except Exception:
@@ -1069,9 +1123,10 @@ class DesktopController:
             return None, None, 0.0, "clip_no_screenshot"
         
         iw, ih = shot.size
-        # Fast perceptual hash for caching
-        thumb = shot.resize((32, 32)).convert("L")
-        screen_hash = hashlib.md5(thumb.tobytes()).hexdigest()
+        screen_hash = self._screen_hash_for_image(shot)
+        cached = self._get_cached_element(str(description or ""), corner, screen_hash)
+        if cached:
+            return cached
 
         candidates = []
         embeddings = None
@@ -1186,14 +1241,80 @@ class DesktopController:
                 bx1, by1, bx2, by2 = candidates[best_idx]
                 cx, cy = (bx1 + bx2) // 2, (by1 + by2) // 2
                 sx, sy = self._image_to_screen_coords(cx, cy, (iw, ih))
-                # Map score -1..1 to 0..1 confidence
                 conf = max(0.0, min(1.0, (best_val + 1.0) / 2.0)) if best_val < 0 else best_val
-                return sx, sy, conf, "clip_hybrid"
+                result = (sx, sy, conf, "clip_hybrid")
+                self._set_cached_element(str(description or ""), corner, screen_hash, result)
+                return result
 
         except Exception:
             pass
             
         return None, None, 0.0, "clip_no_match"
+
+    def _owlvit_locate_element(self, description: str, corner: Optional[str] = None) -> tuple:
+        try:
+            import torch  # type: ignore
+            from transformers import OwlViTProcessor, OwlViTForObjectDetection  # type: ignore
+        except Exception:
+            return None, None, 0.0, "owlvit_unavailable"
+        try:
+            if self._owl_model is None or self._owl_processor is None:
+                device = (self.SECRETARY_OWL_VIT_DEVICE or "").strip() or ("cuda" if torch.cuda.is_available() else "cpu")
+                self._owl_device = device
+                self._owl_processor = OwlViTProcessor.from_pretrained(self.SECRETARY_OWL_VIT_MODEL)
+                self._owl_model = OwlViTForObjectDetection.from_pretrained(self.SECRETARY_OWL_VIT_MODEL).to(device)
+        except Exception:
+            return None, None, 0.0, "owlvit_init_error"
+        shot = self._capture_screen_image()
+        if shot is None:
+            return None, None, 0.0, "owlvit_no_screenshot"
+        iw, ih = shot.size
+        screen_hash = self._screen_hash_for_image(shot)
+        cached = self._get_cached_element(str(description or ""), corner, screen_hash)
+        if cached:
+            return cached
+        try:
+            inputs = self._owl_processor(text=[str(description or "")], images=shot, return_tensors="pt")
+            inputs = {k: v.to(self._owl_device) if hasattr(v, "to") else v for k, v in inputs.items()}
+            with torch.no_grad():
+                outputs = self._owl_model(**inputs)
+            target_sizes = torch.tensor([shot.size[::-1]], device=self._owl_device)
+            results = self._owl_processor.post_process(outputs=outputs, target_sizes=target_sizes)
+            boxes = results[0]["boxes"]
+            scores = results[0]["scores"]
+            best_idx = -1
+            best_score = -1.0
+            max_score = 0.0
+            for i in range(len(scores)):
+                s = float(scores[i].item())
+                x1, y1, x2, y2 = [int(v.item()) for v in boxes[i]]
+                cx = (x1 + x2) // 2
+                cy = (y1 + y2) // 2
+                if corner and not self._within_corner_region(cx, cy, iw, ih, corner):
+                    s *= 0.8
+                if s > max_score:
+                    max_score = s
+                if s > best_score:
+                    best_score = s
+                    best_idx = i
+            accept = False
+            if best_idx >= 0:
+                if best_score >= self.SECRETARY_OWL_VIT_MIN_SCORE:
+                    accept = True
+                elif max_score > 0.0 and best_score >= (self.SECRETARY_OWL_VIT_RELATIVE_RATIO * max_score):
+                    accept = True
+            if best_idx >= 0 and accept:
+                x1, y1, x2, y2 = [int(v.item()) for v in boxes[best_idx]]
+                cx = (x1 + x2) // 2
+                cy = (y1 + y2) // 2
+                sx, sy = self._image_to_screen_coords(cx, cy, (iw, ih))
+                conf = max(0.0, min(1.0, best_score))
+                result = (sx, sy, conf, "owlvit")
+                self._set_cached_element(str(description or ""), corner, screen_hash, result)
+                return result
+            return None, None, 0.0, "owlvit_no_match"
+        except Exception:
+            return None, None, 0.0, "owlvit_error"
 
     def _intelligent_text_detection(self, text: str, corner: Optional[str] = None, color: Optional[str] = None) -> tuple:
         """
