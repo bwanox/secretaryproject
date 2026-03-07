@@ -111,6 +111,9 @@ DEFAULT_FULL_CAPTURE_INTERVAL = int(os.getenv("TASK_AGENT_FULL_CAPTURE_INTERVAL"
 REPAIR_MAX_ATTEMPTS = 2
 SEMANTIC_MIN_SCORE = float(os.getenv("TASK_AGENT_SEMANTIC_MIN_SCORE", "0.12"))
 SCREEN_CHANGE_MIN_DELTA = float(os.getenv("TASK_AGENT_SCREEN_CHANGE_MIN_DELTA", "0.08"))
+DEFAULT_PLANNING_ENABLED = os.getenv("TASK_AGENT_PLANNING_ENABLED", "true").lower() in (
+    "true", "1", "yes", "on",
+)
 
 ALLOWED_ACTIONS: Tuple[str, ...] = (
     "open_app",
@@ -148,6 +151,9 @@ TASK GOAL: {goal}
 
 STEPS COMPLETED SO FAR:
 {history}
+
+TIME ELAPSED SINCE LAST ACTION: {time_since_last_action:.1f} seconds
+(Use this to decide if you need to wait longer for results to load)
 
 {dedup_warning}
 
@@ -207,6 +213,10 @@ CRITICAL RULES — READ CAREFULLY:
    - Use click_icon for buttons/icons instead of their text labels
    - Use press_hotkey for keyboard shortcuts
    - Use a different, more specific text string that uniquely identifies the target
+11. TEMPORAL REASONING:
+   - If you just typed text or clicked a button and the screen hasn't changed much, but less than 2 seconds have passed, consider using wait_for_change to give it time to load.
+   - If results are not loading after a reasonable time, try a different search or refresh (Cmd+R).
+   - Consider the EXPECTED RESULT of your last action. If it hasn't happened yet and time elapsed is short, wait.
 
 COMMON macOS KEYBOARD SHORTCUTS (use press_hotkey):
 - New window: ["command", "n"]
@@ -268,6 +278,39 @@ STRATEGY WHEN STUCK:
 
 Return only the JSON action object:"""
 
+PLAN_SYSTEM_PROMPT = """You are a desktop automation planner. Produce a concise ordered plan of actions to achieve the goal using only the allowed action schemas. Return a pure JSON array of action objects, no extra text.
+
+CURRENT SCREEN STATE:
+{screen_state}
+
+TASK GOAL: {goal}
+
+ALLOWED ACTIONS:
+- {{"action": "open_app", "application": "Spotify"}}
+- {{"action": "focus_app", "application": "Spotify"}}
+- {{"action": "click_text", "text": "Search"}}
+- {{"action": "click_icon", "name": "play button"}}
+- {{"action": "click_at", "x": 100, "y": 200}}
+- {{"action": "type_text", "text": "violin playlist"}}
+- {{"action": "press_key", "key": "return"}}
+- {{"action": "press_hotkey", "keys": ["command", "k"]}}
+- {{"action": "scroll", "amount": -300}}
+- {{"action": "wait_for_app", "app": "Spotify", "timeout": 5}}
+- {{"action": "wait_for_text", "text": "Search", "timeout": 8}}
+- {{"action": "wait_for_change", "timeout": 6}}
+- {{"action": "assert_text", "text": "Playing"}}
+- {{"action": "done", "summary": "what was accomplished"}}
+
+PLANNING RULES:
+- Plan 3-8 steps maximum.
+- Use wait_for_app after open_app.
+- Use a search hotkey when available before type_text.
+- Use press_key 'return' after typing searches.
+- Prefer click_text on exact visible labels for search results or play.
+- End with done when the goal is achieved.
+
+Return only the JSON array."""
+
 
 # ---------------------------------------------------------------------------
 # TaskAgent
@@ -312,6 +355,7 @@ class TaskAgent:
         self._governor = governor
         self._emit = event_emitter
         self._procedure_memory = procedure_memory
+        self._planned_actions: List[Dict[str, Any]] = []
         self._screen_capture = ScreenStateCapture(
             desktop_controller=desktop_controller,
             enable_ocr=True,
@@ -330,6 +374,62 @@ class TaskAgent:
         self._last_action_key: str = ""
         self._stuck_recovery_attempted: bool = False
         self._target_app_lock: str = ""
+        self._last_action_time: float = 0.0
+
+    def _attempt_self_healing(self, parsed: Dict[str, Any], error_msg: str) -> Tuple[bool, str]:
+        """
+        Improvement 4: Self-healing actions.
+        If an action fails, try an alternative strategy immediately.
+        """
+        action = parsed.get("action", "")
+        
+        # Helper for vision fallback
+        def _try_vision(name_to_find):
+            if hasattr(self._desktop, "_ai_locate_complex_element") and hasattr(self._desktop, "click_at"):
+                try:
+                    vx, vy, vconf, method = self._desktop._ai_locate_complex_element(name_to_find)
+                    if vx is not None and vy is not None and float(vconf or 0) >= 0.1:
+                        self._desktop.click_at(vx, vy)
+                        return True, f"Self-healing success: Vision found '{name_to_find}' at ({vx},{vy}) conf={vconf:.2f}."
+                except Exception:
+                    pass
+            return False, ""
+
+        # Strategy 1: click_text failed -> try click_icon -> try vision_target
+        if action == "click_text" and "not found" in error_msg.lower():
+            text = parsed.get("text", "")
+            # Heuristic: if text is short, it might be an icon name
+            if text and len(text) < 20:
+                self._emit_event("task_agent_healing", {"strategy": "click_text -> click_icon", "text": text})
+                # 1. Try click_icon
+                icon_action = {
+                    "tool": "desktop",
+                    "action": "move_to_icon_target",
+                    "params": {"name": text, "click": True}
+                }
+                try:
+                    res = self._execute(icon_action)
+                    if self._is_success(res):
+                        return True, f"Self-healing success: Clicked icon '{text}' instead of text. ({res})"
+                except Exception:
+                    pass
+                
+                # 2. If click_icon failed, try vision_target
+                self._emit_event("task_agent_healing", {"strategy": "click_icon -> vision_target", "name": text})
+                success, msg = _try_vision(text)
+                if success:
+                    return True, msg
+
+        # Strategy 2: click_icon failed -> try vision_target (direct)
+        if action == "click_icon" and "not found" in error_msg.lower():
+            name = parsed.get("name", "")
+            if name:
+                self._emit_event("task_agent_healing", {"strategy": "click_icon -> vision_target", "name": name})
+                success, msg = _try_vision(name)
+                if success:
+                    return True, msg
+
+        return False, error_msg
 
     def run(self, goal: str) -> AgentResult:
         """
@@ -370,6 +470,7 @@ class TaskAgent:
         self._last_action_key = ""
         self._stuck_recovery_attempted = False
         self._target_app_lock = self._extract_primary_app(goal)
+        self._last_action_time = 0.0
 
         self._emit_event("task_agent_started", {"goal": goal})
 
@@ -394,6 +495,15 @@ class TaskAgent:
             else:
                 screen_state = self._observe()
             state_text = screen_state.to_prompt_context()
+
+            if iteration == 1 and DEFAULT_PLANNING_ENABLED and not self._planned_actions:
+                try:
+                    plan = self._generate_plan(goal, state_text)
+                except Exception:
+                    plan = []
+                if plan:
+                    self._planned_actions = plan
+                    self._emit_event("task_agent_plan_generated", {"goal": goal, "steps_count": len(plan)})
 
             # Stuck detection: if screen hasn't changed 3 times in a row
             state_hash = self._hash_state(screen_state)
@@ -471,26 +581,33 @@ class TaskAgent:
                     self._emit_event("task_agent_stuck", {"goal": goal, "iteration": iteration})
                     return result
 
-            # 2) PLAN — ask LLM for next action
             history_text = self._format_history(steps)
             dedup_warning = self._build_dedup_warning()
-            prompt = AGENT_SYSTEM_PROMPT.format(
-                screen_state=state_text,
-                goal=goal,
-                history=history_text or "(none yet)",
-                max_iterations=self._max_iterations,
-                dedup_warning=dedup_warning,
-                target_app_context=self._target_app_lock or "the same application",
-            )
-
+            time_since_last_action = time.time() - self._last_action_time if self._last_action_time > 0 else 0.0
+            
             llm_response = ""
-            try:
-                llm_response = self._call_llm(prompt)
-            except Exception as exc:
-                llm_response = f'{{"action": "stuck", "reason": "LLM error: {exc}"}}'
-
-            # 3) PARSE the LLM response
-            parsed = self._parse_action(llm_response)
+            parsed: Optional[Dict[str, Any]] = None
+            if self._planned_actions:
+                try:
+                    parsed = self._planned_actions.pop(0)
+                    llm_response = json.dumps(parsed)
+                except Exception:
+                    parsed = None
+            if parsed is None:
+                prompt = AGENT_SYSTEM_PROMPT.format(
+                    screen_state=state_text,
+                    goal=goal,
+                    history=history_text or "(none yet)",
+                    max_iterations=self._max_iterations,
+                    dedup_warning=dedup_warning,
+                    target_app_context=self._target_app_lock or "the same application",
+                    time_since_last_action=time_since_last_action,
+                )
+                try:
+                    llm_response = self._call_llm(prompt)
+                except Exception as exc:
+                    llm_response = f'{{"action": "stuck", "reason": "LLM error: {exc}"}}'
+                parsed = self._parse_action(llm_response)
             if parsed is not None and parsed.get("action") not in ALLOWED_ACTIONS_SET:
                 parsed = None
             if parsed is None:
@@ -697,8 +814,14 @@ class TaskAgent:
                     action_result = self._handle_agent_action(parsed)
             except Exception as exc:
                 action_result = f"Error executing action: {exc}"
-
+            
+            self._last_action_time = time.time()
             action_success = self._is_success(action_result)
+            if not action_success:
+                healed, heal_msg = self._attempt_self_healing(parsed, action_result)
+                if healed:
+                    action_success = True
+                    action_result = heal_msg
             try:
                 if action_name in ("open_app", "focus_app", "open_url", "click_text", "click_icon", "click_at", "press_hotkey", "press_key", "scroll", "type_text"):
                     new_state = self._screen_capture.capture_lightweight()
@@ -1225,6 +1348,42 @@ class TaskAgent:
             return f"Unknown wait/assert action: {action}"
 
         return f"Unknown agent action: {action}"
+
+    def _generate_plan(self, goal: str, state_text: str) -> List[Dict[str, Any]]:
+        payload = PLAN_SYSTEM_PROMPT.format(screen_state=state_text, goal=goal)
+        text = self._call_llm(payload)
+        return self._parse_plan(text)
+
+    @staticmethod
+    def _parse_plan(text: str) -> List[Dict[str, Any]]:
+        raw = (text or "").strip()
+        if not raw:
+            return []
+        if raw.startswith("```"):
+            raw = raw.strip()
+            if raw.startswith("```json"):
+                raw = raw[len("```json") :]
+            elif raw.startswith("```"):
+                raw = raw[len("```") :]
+            raw = raw.lstrip()
+            if raw.endswith("```"):
+                raw = raw[: -len("```")].rstrip()
+        try:
+            obj = json.loads(raw)
+        except json.JSONDecodeError:
+            return []
+        if not isinstance(obj, list):
+            return []
+        normalized: List[Dict[str, Any]] = []
+        for item in obj[:8]:
+            if not isinstance(item, dict):
+                continue
+            normalized.append(TaskAgent._normalize_action(dict(item)))
+        try:
+            actions = parse_obj_as(List[AutomationAction], normalized)
+            return [a.dict() for a in actions]
+        except ValidationError:
+            return []
 
     # ------------------------------------------------------------------
     # Stuck detection
