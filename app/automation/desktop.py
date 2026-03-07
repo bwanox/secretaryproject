@@ -77,6 +77,8 @@ class DesktopController:
         self._owl_processor = None
         self._owl_device = None
         self._element_memory = {}
+        # _element_memory_screen_hash is no longer used for global invalidation,
+        # but we keep it for now if needed, or just ignore it.
         self._element_memory_screen_hash = None
     
     def _install_packages(self, packages: List[str]) -> Optional[str]:
@@ -204,6 +206,24 @@ class DesktopController:
                 return None
             except Exception as exc:
                 return f"Error: numpy import failed: {exc}"
+
+    def _ensure_cv2(self) -> Optional[str]:
+        try:
+            import cv2  # type: ignore
+            return None
+        except Exception:
+            error = self._install_packages(["opencv-python-headless"])
+            if error:
+                # Fallback to opencv-python if headless fails
+                error = self._install_packages(["opencv-python"])
+                if error:
+                    return f"Error: opencv install failed: {error}"
+            try:
+                importlib.invalidate_caches()
+                importlib.import_module("cv2")
+                return None
+            except Exception as exc:
+                return f"Error: cv2 import failed: {exc}"
 
     @staticmethod
     def _parse_color_string(color: str) -> Optional["tuple[int,int,int]"]:
@@ -607,24 +627,134 @@ class DesktopController:
         c = (corner or "").strip().lower().replace(" ", "_")
         return f"{self._normalize_text(description)}|{c}"
 
-    def _get_cached_element(self, description: str, corner: Optional[str], screen_hash: Optional[str]) -> Optional[tuple]:
+    def _get_cached_element(self, description: str, corner: Optional[str], screen_hash: Optional[str], screenshot=None) -> Optional[tuple]:
         if not screen_hash:
             return None
-        if self._element_memory_screen_hash != screen_hash:
-            self._element_memory_screen_hash = screen_hash
-            self._element_memory = {}
-            return None
+        
         key = self._element_memory_key(description, corner)
-        return self._element_memory.get(key)
+        entry = self._element_memory.get(key)
+        
+        if not entry:
+            return None
+            
+        # Handle legacy tuple format
+        if isinstance(entry, tuple):
+            if self._element_memory_screen_hash == screen_hash:
+                return entry
+            # Invalid for new screen
+            del self._element_memory[key]
+            return None
 
-    def _set_cached_element(self, description: str, corner: Optional[str], screen_hash: Optional[str], result: tuple) -> None:
+        # New dict format with tracking support
+        cached_hash = entry.get('hash')
+        x, y = entry.get('x'), entry.get('y')
+        conf, method = entry.get('conf'), entry.get('method')
+        patch = entry.get('patch')
+        
+        if cached_hash == screen_hash:
+            return (x, y, conf, method)
+            
+        # Screen changed -> Try tracking with visual patch
+        if screenshot is not None and patch is not None:
+            try:
+                self._ensure_cv2()
+                import cv2
+                import numpy as np
+                
+                # Convert screenshot to BGR for OpenCV
+                if hasattr(screenshot, 'convert'):
+                    screen_arr = np.array(screenshot.convert('RGB'))
+                    screen_bgr = cv2.cvtColor(screen_arr, cv2.COLOR_RGB2BGR)
+                else:
+                    # Assume already numpy array? safer to fail
+                    return None
+
+                patch_arr = patch
+                ph, pw = patch_arr.shape[:2]
+                sh, sw = screen_bgr.shape[:2]
+                
+                # Search region: +/- 60 pixels around last known position
+                margin = 60
+                x1 = max(0, x - margin)
+                y1 = max(0, y - margin)
+                x2 = min(sw, x + pw + margin)
+                y2 = min(sh, y + ph + margin)
+                
+                if x2 <= x1 or y2 <= y1:
+                    del self._element_memory[key]
+                    return None
+                    
+                search_roi = screen_bgr[y1:y2, x1:x2]
+                
+                # Template matching
+                res = cv2.matchTemplate(search_roi, patch_arr, cv2.TM_CCOEFF_NORMED)
+                min_val, max_val, min_loc, max_loc = cv2.minMaxLoc(res)
+                
+                if max_val >= 0.8:
+                    # Found match!
+                    # Location in ROI
+                    loc_x, loc_y = max_loc
+                    # Map back to screen coords (center of patch)
+                    new_x = x1 + loc_x + pw // 2
+                    new_y = y1 + loc_y + ph // 2
+                    
+                    # Update cache entry
+                    entry['x'] = new_x
+                    entry['y'] = new_y
+                    entry['hash'] = screen_hash
+                    # Keep original patch to avoid drift
+                    
+                    return (new_x, new_y, conf, "tracking")
+            except Exception:
+                pass
+        
+        # Tracking failed or no patch available
+        del self._element_memory[key]
+        return None
+
+    def _set_cached_element(self, description: str, corner: Optional[str], screen_hash: Optional[str], result: tuple, screenshot=None) -> None:
         if not screen_hash:
             return
-        if self._element_memory_screen_hash != screen_hash:
-            self._element_memory_screen_hash = screen_hash
-            self._element_memory = {}
+        
+        # Limit cache size
+        if len(self._element_memory) > 100:
+             self._element_memory.clear()
+        
         key = self._element_memory_key(description, corner)
-        self._element_memory[key] = result
+        x, y, conf, method = result
+        
+        patch = None
+        if screenshot:
+            try:
+                self._ensure_cv2()
+                import cv2
+                import numpy as np
+                if hasattr(screenshot, 'convert'):
+                    screen_arr = np.array(screenshot.convert('RGB'))
+                    screen_bgr = cv2.cvtColor(screen_arr, cv2.COLOR_RGB2BGR)
+                    
+                    # Crop 64x64 patch around (x,y)
+                    pw, ph = 64, 64
+                    sh, sw = screen_bgr.shape[:2]
+                    
+                    x1 = max(0, int(x - pw // 2))
+                    y1 = max(0, int(y - ph // 2))
+                    x2 = min(sw, int(x + pw // 2))
+                    y2 = min(sh, int(y + ph // 2))
+                    
+                    if x2 > x1 and y2 > y1:
+                        patch = screen_bgr[y1:y2, x1:x2]
+            except Exception:
+                pass
+        
+        self._element_memory[key] = {
+            'x': int(x),
+            'y': int(y),
+            'conf': float(conf),
+            'method': str(method),
+            'hash': screen_hash,
+            'patch': patch
+        }
 
     def _text_match_score(self, needle: str, candidate: str) -> float:
         n = self._normalize_text(needle)
@@ -1063,7 +1193,7 @@ class DesktopController:
         """Use AI to locate complex UI elements like buttons, icons, menus, etc."""
         shot = self._capture_screen_image()
         screen_hash = self._screen_hash_for_image(shot) if shot is not None else None
-        cached = self._get_cached_element(str(element_description or ""), corner, screen_hash)
+        cached = self._get_cached_element(str(element_description or ""), corner, screen_hash, screenshot=shot)
         if cached:
             return cached
         instruction = (
@@ -1076,16 +1206,16 @@ class DesktopController:
                 ox, oy, oconf, omethod = self._owlvit_locate_element(str(element_description or ""), corner=corner)
                 if ox is not None and oy is not None:
                     result = (ox, oy, oconf, omethod)
-                    self._set_cached_element(str(element_description or ""), corner, screen_hash, result)
+                    self._set_cached_element(str(element_description or ""), corner, screen_hash, result, screenshot=shot)
                     return result
             if self.SECRETARY_CLIP_ENABLED:
                 cx, cy, cconf, cmethod = self._clip_locate_element(str(element_description or ""), corner=corner)
                 result = (cx, cy, cconf, cmethod)
-                self._set_cached_element(str(element_description or ""), corner, screen_hash, result)
+                self._set_cached_element(str(element_description or ""), corner, screen_hash, result, screenshot=shot)
                 return result
             return x, y, conf, method
         result = (x, y, conf, "ai_complex")
-        self._set_cached_element(str(element_description or ""), corner, screen_hash, result)
+        self._set_cached_element(str(element_description or ""), corner, screen_hash, result, screenshot=shot)
         return result
 
     def _clip_locate_element(self, description: str, corner: Optional[str] = None) -> tuple:
@@ -1124,7 +1254,7 @@ class DesktopController:
         
         iw, ih = shot.size
         screen_hash = self._screen_hash_for_image(shot)
-        cached = self._get_cached_element(str(description or ""), corner, screen_hash)
+        cached = self._get_cached_element(str(description or ""), corner, screen_hash, screenshot=shot)
         if cached:
             return cached
 
@@ -1243,7 +1373,7 @@ class DesktopController:
                 sx, sy = self._image_to_screen_coords(cx, cy, (iw, ih))
                 conf = max(0.0, min(1.0, (best_val + 1.0) / 2.0)) if best_val < 0 else best_val
                 result = (sx, sy, conf, "clip_hybrid")
-                self._set_cached_element(str(description or ""), corner, screen_hash, result)
+                self._set_cached_element(str(description or ""), corner, screen_hash, result, screenshot=shot)
                 return result
 
         except Exception:
@@ -1270,7 +1400,7 @@ class DesktopController:
             return None, None, 0.0, "owlvit_no_screenshot"
         iw, ih = shot.size
         screen_hash = self._screen_hash_for_image(shot)
-        cached = self._get_cached_element(str(description or ""), corner, screen_hash)
+        cached = self._get_cached_element(str(description or ""), corner, screen_hash, screenshot=shot)
         if cached:
             return cached
         try:
@@ -1310,7 +1440,7 @@ class DesktopController:
                 sx, sy = self._image_to_screen_coords(cx, cy, (iw, ih))
                 conf = max(0.0, min(1.0, best_score))
                 result = (sx, sy, conf, "owlvit")
-                self._set_cached_element(str(description or ""), corner, screen_hash, result)
+                self._set_cached_element(str(description or ""), corner, screen_hash, result, screenshot=shot)
                 return result
             return None, None, 0.0, "owlvit_no_match"
         except Exception:
