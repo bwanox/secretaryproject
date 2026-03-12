@@ -26,6 +26,7 @@ from app.check_bedrock import check_database, check_llm, check_vector_store
 from app.core.event_bus import EventBus
 from app.database import Log, get_sync_session
 from app.llm_client import AssistantLLM
+from app.gui.secretary_service import SecretaryService
 try:
     from app.perception.audio import DragonEar
     DRAGONEAR_IMPORT_ERROR: Optional[Exception] = None
@@ -81,6 +82,7 @@ class SecretaryControlPanel(tk.Tk):
         self.dispatcher: Optional[ActionDispatcher] = None
         self.event_bus: Optional[EventBus] = None
         self.event_callbacks: Dict[str, Callable[[dict], None]] = {}
+        self.service = SecretaryService(event_emitter=self._handle_service_event)
         self.persona_manager: Optional[PersonaManager] = None
         self.voice_agent: Optional[Any] = None
         self._voice_running = False
@@ -2245,6 +2247,8 @@ class SecretaryControlPanel(tk.Tk):
         self.event_callbacks = {}
         for event_type in self.DEFAULT_EVENT_TYPES:
             self._ensure_event_subscription(event_type)
+        if self.service is not None:
+            self.service.event_bus = self.event_bus
         self.event_bus_status_var.set("Running")
         self._append_activity("Event bus started.", level="success")
 
@@ -2258,6 +2262,8 @@ class SecretaryControlPanel(tk.Tk):
             self._append_activity(f"Event bus stop error: {exc}", level="error")
         self.event_bus = None
         self.event_callbacks = {}
+        if self.service is not None:
+            self.service.event_bus = None
         self.event_bus_status_var.set("Stopped")
         self.last_event_var.set("-")
         self._append_activity("Event bus stopped.")
@@ -2271,6 +2277,12 @@ class SecretaryControlPanel(tk.Tk):
 
         self.event_bus.subscribe(event_type, _callback)
         self.event_callbacks[event_type] = _callback
+
+    def _handle_service_event(self, event_type: str, payload: Dict[str, Any]) -> None:
+        if event_type == "assistant_chunk":
+            chunk = str(payload.get("chunk", "") or "")
+            if chunk:
+                self._ui(self._append_text, self.response_output, chunk)
 
     def _on_event_received(self, event_type: str, payload: dict) -> None:
         self.last_event_var.set(event_type)
@@ -2413,54 +2425,30 @@ class SecretaryControlPanel(tk.Tk):
 
         use_persona = self.use_persona_var.get()
         request_source = "voice" if from_voice else "gui"
-        selected_llm = self._pick_assistant_llm(prompt)
         self._console_trace(
             "ASSISTANT_INPUT",
-            f"source={request_source} model={selected_llm.model} use_persona={use_persona} prompt={prompt}",
+            f"source={request_source} mode=service use_persona={use_persona} prompt={prompt}",
         )
 
         def task() -> Dict[str, Any]:
             start = datetime.now()
-            system_context = None
-            if use_persona:
-                manager = self._get_persona_manager()
-                system_context = manager.get_system_instruction()
             self._console_trace(
                 "LLM_REQUEST",
-                (
-                    f"base_url={selected_llm.base_url} "
-                    f"model={selected_llm.model} "
-                    f"system_chars={len(system_context or '')}"
-                ),
+                "base_url=service model=policy-driven system_chars=managed",
             )
-
-            if self.event_bus is not None:
-                self.event_bus.publish("USER_SPOKE", {"text": prompt, "source": "gui"})
-
-            chunks: List[str] = []
-            chunk_count = 0
-            for chunk in selected_llm.generate_response(prompt, system_context=system_context):
-                chunk_count += 1
-                chunks.append(chunk)
-                self._ui(self._append_text, self.response_output, chunk)
-
-            response_text = "".join(chunks).strip()
-            if not response_text:
-                raise RuntimeError(
-                    "LLM returned an empty response. "
-                    f"Verify LLM service/model (provider={selected_llm.base_url}, model={selected_llm.model})."
-                )
-
-            if self.event_bus is not None:
-                self.event_bus.publish(
-                    "LLM_REPLIED",
-                    {"text": response_text[:2000], "source": "gui"},
-                )
-
+            result = self.service.ask_secretary(
+                prompt=prompt,
+                use_persona=use_persona,
+                persona_mode=None,
+                source=request_source,
+                request_id=None,
+                publish_user_event=True,
+            )
             elapsed_ms = int((datetime.now() - start).total_seconds() * 1000)
+            response_text = str(result.get("response", "") or "")
             self._console_trace(
                 "ASSISTANT_OUTPUT",
-                f"chunks={chunk_count} chars={len(response_text)} text={response_text}",
+                f"chars={len(response_text)} text={response_text}",
             )
             return {"response": response_text, "elapsed_ms": elapsed_ms}
 

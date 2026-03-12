@@ -113,12 +113,22 @@ function MemoryDomain({
           filteredRows.map((row, idx) => (
             <div key={idx} className="memory-card" style={{ backgroundColor: 'var(--void)', padding: '16px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', fontFamily: 'var(--font-mono)', fontSize: '10px', color: 'var(--dim)' }}>
-                <span>{row.timestamp || 'UNKNOWN TIME'}</span>
+                <span>{row.timestamp || row.created_at || row.date_key || 'UNKNOWN TIME'}</span>
                 <span style={{ color: 'var(--amber)' }}>{getSimilarity()}% SIMILARITY</span>
               </div>
               <div style={{ fontFamily: 'var(--font-body)', fontSize: '14px', lineHeight: '1.5', color: 'var(--bright)', overflow: 'hidden', maxHeight: '4.5em' }}>
                 {row.content || row.text || "No content"}
               </div>
+              {(row.first_seen || row.last_seen) && (
+                <div style={{ fontFamily: 'var(--font-mono)', fontSize: '10px', color: 'var(--dim)' }}>
+                  SEEN: {row.first_seen || '—'} → {row.last_seen || '—'}
+                </div>
+              )}
+              {Array.isArray(row.mentioned_dates) && row.mentioned_dates.length > 0 && (
+                <div style={{ fontFamily: 'var(--font-mono)', fontSize: '10px', color: 'var(--dim)' }}>
+                  MENTIONED: {row.mentioned_dates.join(", ")}
+                </div>
+              )}
               <div style={{ fontFamily: 'var(--font-mono)', fontSize: '10px', color: 'var(--dim)', marginTop: 'auto', textTransform: 'uppercase' }}>
                 ID: {(() => {
                   const idVal = row?.id;

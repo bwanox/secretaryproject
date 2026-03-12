@@ -9,7 +9,8 @@ import subprocess
 import tempfile
 import threading
 import time
-from datetime import datetime
+import calendar
+from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from app.automation.dispatcher import ActionDispatcher
@@ -44,7 +45,7 @@ try:
     BEHAVIOR_ANALYZER_IMPORT_ERROR: Optional[Exception] = None
 except Exception as exc:  # pragma: no cover - runtime environment dependent
     BehaviorAnalyzer = None  # type: ignore[assignment]
-    BEHAVIOR_ANALYZER_IMPORT_ERROR = exc
+from app.gui.routing.classifier import classify_intent
 from app.gui.routing.classifier import classify_intent, classify_high_level_intent_lightweight
 from app.gui.routing.capability_engine import compute_capability_scores
 from app.gui.routing.decision_engine import decide_route
@@ -97,6 +98,7 @@ except Exception:
 from app.episodic.manager import create_episode, summarize_entries, list_episodes
 from app.privacy.identity_store import IdentityStore
 from app.privacy.placeholder import map_placeholders
+from app.privacy.sensitivity import compute_privacy
 from app.persona.modes import (
     PERSONA_MODE_DEFAULT,
     get_persona_mode,
@@ -281,6 +283,9 @@ class SecretaryService:
         self._assistant_settings_enabled = False
         self._assistant_memory_unrestricted = True
         self._saved_voice_access_key = ""
+        self._assistant_privacy_mode = str(os.getenv("ASSISTANT_PRIVACY_MODE", "balanced")).strip().lower()
+        if self._assistant_privacy_mode not in ("strict", "balanced", "cloud"):
+            self._assistant_privacy_mode = "balanced"
         self._assistant_context_window = self._env_int(
             "ASSISTANT_CONTEXT_WINDOW",
             self.ASSISTANT_CONTEXT_WINDOW,
@@ -316,6 +321,13 @@ class SecretaryService:
             self.ASSISTANT_FILE_CONTEXT_FILE_MAX_CHARS,
             min_value=200,
             max_value=20000,
+        )
+        self._assistant_auto_continue = self._env_bool("ASSISTANT_AUTO_CONTINUE", True)
+        self._assistant_auto_continue_max = self._env_int(
+            "ASSISTANT_AUTO_CONTINUE_MAX",
+            1,
+            min_value=0,
+            max_value=4,
         )
         self._assistant_memory_cache_limit = self._env_int(
             "ASSISTANT_MEMORY_CACHE_LIMIT",
@@ -505,6 +517,157 @@ class SecretaryService:
         if lowered in ("0", "false", "no", "off"):
             return False
         return bool(default)
+
+    @staticmethod
+    def _env_int_optional(name: str) -> Optional[int]:
+        raw = os.getenv(name, "")
+        if raw is None or not str(raw).strip():
+            return None
+        try:
+            parsed = int(str(raw).strip())
+        except Exception:
+            return None
+        return parsed if parsed > 0 else None
+
+    @staticmethod
+    def _now_local() -> datetime:
+        return datetime.now().astimezone()
+
+    def _current_time_context(self) -> str:
+        now = self._now_local()
+        tz_name = now.tzname() or "local"
+        offset = now.strftime("%z")
+        offset_fmt = offset[:3] + ":" + offset[3:] if offset else ""
+        return f"Current time: {now.strftime('%Y-%m-%d %H:%M')} ({tz_name} {offset_fmt})"
+
+    @staticmethod
+    def _parse_datetime(value: Any) -> Optional[datetime]:
+        if isinstance(value, datetime):
+            return value
+        if isinstance(value, str) and value:
+            raw = value.strip()
+            if raw.endswith("Z"):
+                raw = raw[:-1] + "+00:00"
+            try:
+                return datetime.fromisoformat(raw)
+            except Exception:
+                return None
+        return None
+
+    @staticmethod
+    def _format_datetime(value: Optional[datetime]) -> str:
+        if not value:
+            return ""
+        try:
+            return value.astimezone().strftime("%Y-%m-%d %H:%M")
+        except Exception:
+            return value.strftime("%Y-%m-%d %H:%M")
+
+    @staticmethod
+    def _shift_months(base_date: datetime, delta: int) -> datetime:
+        month = base_date.month - 1 + delta
+        year = base_date.year + month // 12
+        month = month % 12 + 1
+        day = min(base_date.day, calendar.monthrange(year, month)[1])
+        return base_date.replace(year=year, month=month, day=day)
+
+    def _extract_mentioned_dates(self, text: str) -> List[str]:
+        if not text:
+            return []
+        now = self._now_local()
+        lowered = text.lower()
+        dates: List[datetime] = []
+
+        def _add(d: datetime) -> None:
+            dates.append(d)
+
+        if re.search(r"\btoday\b", lowered):
+            _add(now)
+        if re.search(r"\byesterday\b", lowered):
+            _add(now - timedelta(days=1))
+        if re.search(r"\btomorrow\b", lowered):
+            _add(now + timedelta(days=1))
+        if re.search(r"\blast night\b", lowered):
+            _add(now - timedelta(days=1))
+        if re.search(r"\bthis (morning|afternoon|evening)\b", lowered):
+            _add(now)
+        if re.search(r"\btonight\b", lowered):
+            _add(now)
+        if re.search(r"\blast week\b", lowered):
+            _add(now - timedelta(days=7))
+        if re.search(r"\bnext week\b", lowered):
+            _add(now + timedelta(days=7))
+        if re.search(r"\bthis week\b", lowered):
+            _add(now)
+        if re.search(r"\blast month\b", lowered):
+            _add(self._shift_months(now, -1))
+        if re.search(r"\bnext month\b", lowered):
+            _add(self._shift_months(now, 1))
+        if re.search(r"\bthis month\b", lowered):
+            _add(now)
+        if re.search(r"\blast year\b", lowered):
+            try:
+                _add(now.replace(year=now.year - 1))
+            except Exception:
+                _add(now - timedelta(days=365))
+        if re.search(r"\bnext year\b", lowered):
+            try:
+                _add(now.replace(year=now.year + 1))
+            except Exception:
+                _add(now + timedelta(days=365))
+
+        for match in re.finditer(r"\b(20\d{2})-(\d{2})-(\d{2})\b", text):
+            try:
+                y, m, d = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+                _add(datetime(y, m, d, tzinfo=now.tzinfo))
+            except Exception:
+                pass
+
+        for match in re.finditer(r"\b(\d{1,2})/(\d{1,2})/(\d{2,4})\b", text):
+            try:
+                m, d, y = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+                if y < 100:
+                    y += 2000
+                _add(datetime(y, m, d, tzinfo=now.tzinfo))
+            except Exception:
+                pass
+
+        month_map = {
+            "jan": 1, "january": 1,
+            "feb": 2, "february": 2,
+            "mar": 3, "march": 3,
+            "apr": 4, "april": 4,
+            "may": 5,
+            "jun": 6, "june": 6,
+            "jul": 7, "july": 7,
+            "aug": 8, "august": 8,
+            "sep": 9, "sept": 9, "september": 9,
+            "oct": 10, "october": 10,
+            "nov": 11, "november": 11,
+            "dec": 12, "december": 12,
+        }
+        month_pattern = r"\b(" + "|".join(month_map.keys()) + r")\s+(\d{1,2})(?:,?\s*(\d{4}))?\b"
+        for match in re.finditer(month_pattern, lowered):
+            try:
+                month_name = match.group(1)
+                day = int(match.group(2))
+                year = int(match.group(3)) if match.group(3) else now.year
+                month = month_map.get(month_name[:3], month_map.get(month_name, now.month))
+                _add(datetime(year, month, day, tzinfo=now.tzinfo))
+            except Exception:
+                pass
+
+        if not dates:
+            return []
+        seen: set[str] = set()
+        results: List[str] = []
+        for dt in sorted(dates, key=lambda x: x.date()):
+            key = dt.date().isoformat()
+            if key in seen:
+                continue
+            seen.add(key)
+            results.append(key)
+        return results
 
     @classmethod
     def _normalize_memory_kind(cls, value: Any) -> str:
@@ -825,6 +988,9 @@ class SecretaryService:
             "importance": max(0, importance),
             "metadata": metadata,
             "created_at": row.created_at,
+            "timestamp": str(metadata.get("timestamp") or ""),
+            "date_key": str(metadata.get("date_key") or ""),
+            "mentioned_dates": metadata.get("mentioned_dates") if isinstance(metadata.get("mentioned_dates"), list) else [],
         }
 
     def _get_memory_cache_snapshot(self) -> List[Dict[str, Any]]:
@@ -923,6 +1089,15 @@ class SecretaryService:
             "categories": categories,
             "importance": max(0, importance),
         }
+        entry_meta = entry.get("metadata") if isinstance(entry.get("metadata"), dict) else {}
+        if entry_meta.get("timestamp"):
+            metadata["timestamp"] = entry_meta.get("timestamp")
+        if entry_meta.get("date_key"):
+            metadata["date_key"] = entry_meta.get("date_key")
+        if entry_meta.get("timezone"):
+            metadata["timezone"] = entry_meta.get("timezone")
+        if isinstance(entry_meta.get("mentioned_dates"), list):
+            metadata["mentioned_dates"] = entry_meta.get("mentioned_dates")
         if summary_key:
             metadata["summary_key"] = summary_key
         return metadata
@@ -1799,12 +1974,41 @@ class SecretaryService:
                         "content": row_content,
                         "preview": row_content[:220],
                         "created_at": str(row.get("timestamp", "")),
+                        "timestamp": str(row.get("timestamp", "")),
+                        "mentioned_dates": self._extract_mentioned_dates(row_content),
+                        "first_seen": "",
+                        "last_seen": "",
                         "metadata": {"source": row_source, "memory_kind": row_kind, "categories": row_categories},
                     }
                 )
             return {"items": filtered, "count": len(filtered), "persistent": False}
 
-        rows = list(reversed(self._get_memory_cache_snapshot()))
+        snapshot = self._get_memory_cache_snapshot()
+        fact_seen: Dict[str, Dict[str, datetime]] = {}
+        for row in snapshot:
+            row_kind = self._normalize_memory_kind(row.get("memory_kind", "chat"))
+            if row_kind != "fact":
+                continue
+            content = self._collapse_text(str(row.get("content", "")))
+            if not content:
+                continue
+            norm = re.sub(r"\s+", " ", content.lower())
+            ts = self._parse_datetime(row.get("timestamp")) or self._parse_datetime(
+                (row.get("metadata") or {}).get("timestamp")
+                if isinstance(row.get("metadata"), dict)
+                else None
+            )
+            if ts is None:
+                ts = row.get("created_at") if isinstance(row.get("created_at"), datetime) else None
+            if ts is None:
+                continue
+            if norm not in fact_seen:
+                fact_seen[norm] = {"first": ts, "last": ts}
+            else:
+                fact_seen[norm]["first"] = min(fact_seen[norm]["first"], ts)
+                fact_seen[norm]["last"] = max(fact_seen[norm]["last"], ts)
+
+        rows = list(reversed(snapshot))
         items: List[Dict[str, Any]] = []
         for row in rows:
             row_role = str(row.get("role", "")).strip().lower()
@@ -1825,10 +2029,37 @@ class SecretaryService:
             if clean_search and clean_search.lower() not in row_content.lower():
                 continue
             created_at = row.get("created_at")
+            ts = self._parse_datetime(row.get("timestamp")) or self._parse_datetime(
+                (row.get("metadata") or {}).get("timestamp")
+                if isinstance(row.get("metadata"), dict)
+                else None
+            )
+            if ts is None:
+                ts = created_at if isinstance(created_at, datetime) else None
+            timestamp_str = self._format_datetime(ts)
+            mentioned_dates = row.get("mentioned_dates")
+            if not isinstance(mentioned_dates, list):
+                mentioned_dates = (
+                    (row.get("metadata") or {}).get("mentioned_dates")
+                    if isinstance(row.get("metadata"), dict)
+                    else []
+                )
+            if not isinstance(mentioned_dates, list):
+                mentioned_dates = []
+            if not mentioned_dates:
+                mentioned_dates = self._extract_mentioned_dates(row_content)
             try:
                 row_importance = int(row.get("importance", 0) or 0)
             except Exception:
                 row_importance = 0
+            first_seen = ""
+            last_seen = ""
+            if row_kind == "fact":
+                norm = re.sub(r"\s+", " ", row_content.lower())
+                seen = fact_seen.get(norm)
+                if seen:
+                    first_seen = self._format_datetime(seen.get("first"))
+                    last_seen = self._format_datetime(seen.get("last"))
             items.append(
                 {
                     "id": row.get("id"),
@@ -1841,6 +2072,10 @@ class SecretaryService:
                     "content": row_content,
                     "preview": row_content[:220],
                     "created_at": created_at.isoformat() if isinstance(created_at, datetime) else "",
+                    "timestamp": timestamp_str,
+                    "mentioned_dates": mentioned_dates,
+                    "first_seen": first_seen,
+                    "last_seen": last_seen,
                     "metadata": row.get("metadata") if isinstance(row.get("metadata"), dict) else {},
                 }
             )
@@ -2341,6 +2576,26 @@ class SecretaryService:
         )
         return any(pattern in lowered for pattern in deny_patterns)
 
+    def _should_auto_continue_response(
+        self,
+        response_text: str,
+        interrupted: bool,
+        selected_llm: AssistantLLM,
+    ) -> bool:
+        if interrupted or not response_text:
+            return False
+        if not self._assistant_auto_continue or self._assistant_auto_continue_max <= 0:
+            return False
+        if getattr(selected_llm, "provider", "ollama") != "ollama":
+            return False
+        num_predict = self._env_int_optional("OLLAMA_NUM_PREDICT")
+        approx_tokens = float(len(response_text)) / 4.0
+        if num_predict and approx_tokens >= (float(num_predict) * 0.9):
+            return True
+        if len(response_text) >= 320 and not re.search(r"[.!?][\"'\\]\\)]?\\s*$", response_text):
+            return True
+        return False
+
     @staticmethod
     def _extract_memory_lines_from_context(memory_context: str) -> List[str]:
         lines: List[str] = []
@@ -2676,7 +2931,15 @@ class SecretaryService:
             prefix_parts = [memory_kind, role, source]
             if categories:
                 prefix_parts.append(",".join(categories[:2]))
-            prefix = f"[{'/'.join(prefix_parts)}]"
+            date_key = str(row.get("date_key") or "").strip()
+            if not date_key:
+                created_at = row.get("created_at")
+                if isinstance(created_at, datetime):
+                    date_key = created_at.date().isoformat()
+                elif created_at:
+                    date_key = str(created_at)[:10]
+            suffix = f" @ {date_key}" if date_key else ""
+            prefix = f"[{'/'.join(prefix_parts)}{suffix}]"
             clipped = content[:260]
             line = f"- {prefix} {clipped}"
             if total_chars + len(line) > self._assistant_memory_context_char_limit:
@@ -2706,6 +2969,7 @@ class SecretaryService:
         context_parts.append("Prioritize structured facts/summaries first, then raw snippets when needed.")
         context_parts.append("Do not claim you cannot remember the user when these snippets are present.")
         context_parts.append("If memory is incomplete or conflicting, say what you do know and ask a clarifying question.")
+        context_parts.append("If the user uses relative dates (today/yesterday/last week), resolve against the current time above and mention the absolute date.")
         context_parts.append("Long-term memory about the user:")
         context_parts.append("\n".join(lines))
         if episodes_lines:
@@ -2791,6 +3055,7 @@ class SecretaryService:
         categories: Optional[List[str]] = None,
         importance: int = 0,
         summary_key: str = "",
+        extra_metadata: Optional[Dict[str, Any]] = None,
     ) -> None:
         if not self._assistant_memory_enabled:
             return
@@ -2814,12 +3079,37 @@ class SecretaryService:
             "source": clean_source,
             "memory_kind": clean_kind,
         }
+        now = self._now_local()
+        metadata["timestamp"] = now.isoformat()
+        metadata["date_key"] = now.date().isoformat()
+        metadata["time_key"] = now.strftime("%H:%M")
+        metadata["timezone"] = now.tzname() or "local"
         if clean_categories:
             metadata["categories"] = clean_categories
         if clean_importance > 0:
             metadata["importance"] = clean_importance
         if clean_kind == "summary" and clean_summary_key:
             metadata["summary_key"] = clean_summary_key
+
+        if extra_metadata:
+            for key, value in extra_metadata.items():
+                if key == "mentioned_dates":
+                    existing = metadata.get("mentioned_dates", [])
+                    merged = []
+                    if isinstance(existing, list):
+                        merged.extend([str(v) for v in existing if str(v).strip()])
+                    if isinstance(value, list):
+                        merged.extend([str(v) for v in value if str(v).strip()])
+                    if merged:
+                        metadata["mentioned_dates"] = sorted(set(merged))
+                    continue
+                if key not in metadata:
+                    metadata[key] = value
+
+        if "mentioned_dates" not in metadata:
+            extracted_dates = self._extract_mentioned_dates(clean_content)
+            if extracted_dates:
+                metadata["mentioned_dates"] = extracted_dates
 
         session = get_sync_session()
         try:
@@ -3014,6 +3304,7 @@ class SecretaryService:
         self,
         prompt: str,
         prompt_categories: List[str],
+        mentioned_dates: Optional[List[str]] = None,
     ) -> None:
         if not self._assistant_memory_enabled:
             return
@@ -3053,6 +3344,7 @@ class SecretaryService:
                 memory_kind="fact",
                 categories=merged_categories,
                 importance=importance,
+                extra_metadata={"mentioned_dates": mentioned_dates} if mentioned_dates else None,
             )
             existing_fact_keys.add(normalized_fact)
             inserted += 1
@@ -3077,14 +3369,20 @@ class SecretaryService:
                 self._assistant_history = self._assistant_history[-self.ASSISTANT_HISTORY_LIMIT :]
 
         if clean_prompt:
+            mentioned_dates = self._extract_mentioned_dates(clean_prompt)
             self._persist_assistant_memory(
                 role="user",
                 content=clean_prompt,
                 source=clean_source,
                 memory_kind="chat",
                 categories=prompt_categories,
+                extra_metadata={"mentioned_dates": mentioned_dates} if mentioned_dates else None,
             )
-            self._ingest_structured_user_memory(clean_prompt, prompt_categories=prompt_categories)
+            self._ingest_structured_user_memory(
+                clean_prompt,
+                prompt_categories=prompt_categories,
+                mentioned_dates=mentioned_dates,
+            )
         if clean_response:
             self._persist_assistant_memory(
                 role="assistant",
@@ -3601,6 +3899,7 @@ class SecretaryService:
         context_parts: List[str] = []
         if base_system_context:
             context_parts.append(base_system_context)
+        context_parts.append(self._current_time_context())
         mode_overlay = self._compose_persona_mode_overlay(resolved_persona_mode)
         if mode_overlay:
             context_parts.append(mode_overlay)
@@ -3852,10 +4151,15 @@ class SecretaryService:
             level="info",
         )
 
-        prepared_prompt = prompt
+        privacy_mode = self._assistant_privacy_mode
+        if decision.get("route") != "tool":
+            if privacy_mode == "strict":
+                decision["route"] = "local"
+            elif privacy_mode == "cloud":
+                decision["route"] = "cloud" if self.cloud_llm.is_configured() else "local"
+
+        prepared_prompt = prompt_for_llm
         selected_llm = self.local_llm
-        if decision.get("route") == "cloud" and self.cloud_llm.is_configured():
-            selected_llm = self.cloud_llm
         if decision.get("route") == "tool":
             tool_payload = self.run_automation_from_prompt(prompt_for_llm)
             routing_info = None
@@ -3877,24 +4181,32 @@ class SecretaryService:
                 tts_request_id = self._tts_request_id
                 self._drain_tts_queue_locked()
         placeholder_map: Dict[str, str] = {}
-        if selected_llm is self.cloud_llm and decision.get("needs_redaction"):
-            refined, ok, repl = self._refine_prompt_for_cloud(prompt_for_llm)
-            if ok and refined:
-                prepared_prompt = refined
-                placeholder_map = dict(repl or {})
+        cloud_system_context = system_context
+        cloud_history = history
+        if decision.get("route") == "cloud" and self.cloud_llm.is_configured() and privacy_mode != "strict":
+            cloud_payload = self._prepare_cloud_payload(prompt_for_llm, system_context, history)
+            if cloud_payload:
+                prepared_prompt = str(cloud_payload.get("prompt") or "").strip() or prompt_for_llm
+                cloud_system_context = cloud_payload.get("system_context")
+                cloud_history = cloud_payload.get("history")
+                placeholder_map = dict(cloud_payload.get("replacements") or {})
+                selected_llm = self.cloud_llm
             else:
                 selected_llm = self.local_llm
                 prepared_prompt = prompt_for_llm
         else:
+            selected_llm = self.local_llm
             prepared_prompt = prompt_for_llm
         try:
             for chunk in selected_llm.generate_response(
                 prepared_prompt,
-                system_context=system_context,
-                history=history,
+                system_context=cloud_system_context if selected_llm is self.cloud_llm else system_context,
+                history=cloud_history if selected_llm is self.cloud_llm else history,
                 cancel_event=self._assistant_cancel_event,
             ):
                 chunk_count += 1
+                if selected_llm is self.cloud_llm and placeholder_map:
+                    chunk = self._restore_placeholders(chunk, placeholder_map)
                 chunks.append(chunk)
                 self._emit(
                     "assistant_chunk",
@@ -3918,6 +4230,8 @@ class SecretaryService:
             interrupted = True
 
         response_text = "".join(chunks).strip()
+        if selected_llm is self.cloud_llm and placeholder_map:
+            response_text = self._restore_placeholders(response_text, placeholder_map)
         if not interrupted and not response_text:
             raise RuntimeError(
                 "LLM returned an empty response. "
@@ -3940,21 +4254,20 @@ class SecretaryService:
 
         if (
             self._assistant_llm_mode == "hybrid"
+            and self._assistant_privacy_mode == "balanced"
             and selected_llm is self.local_llm
             and self.cloud_llm.is_configured()
-            and not self._is_privacy_risk(prompt_for_llm)
         ):
             confidence = self._estimate_local_confidence(prompt_for_llm, response_text)
             if confidence is not None and confidence < 0.65:
-                refined, ok, repl = self._refine_prompt_for_cloud(prompt_for_llm)
-                if ok and refined:
-                    if repl:
-                        placeholder_map = dict(repl or {})
+                cloud_payload = self._prepare_cloud_payload(prompt_for_llm, system_context, history)
+                if cloud_payload:
+                    placeholder_map = dict(cloud_payload.get("replacements") or {})
                     cloud_chunks: List[str] = []
                     for chunk in self.cloud_llm.generate_response(
-                        refined,
-                        system_context=system_context,
-                        history=history,
+                        str(cloud_payload.get("prompt") or ""),
+                        system_context=cloud_payload.get("system_context"),
+                        history=cloud_payload.get("history"),
                         cancel_event=self._assistant_cancel_event,
                     ):
                         cloud_chunks.append(chunk)
@@ -3965,6 +4278,62 @@ class SecretaryService:
                                 cloud_response = cloud_response.replace(code, entity)
                         response_text = cloud_response
                         selected_llm = self.cloud_llm
+
+        if self._should_auto_continue_response(response_text, interrupted, selected_llm):
+            attempts = 0
+            while attempts < self._assistant_auto_continue_max:
+                if not self._should_auto_continue_response(response_text, interrupted, selected_llm):
+                    break
+                attempts += 1
+                self._append_activity(
+                    "Assistant reply may be truncated; requesting continuation.",
+                    level="info",
+                )
+                if selected_llm is self.cloud_llm:
+                    continuation_history = list(cloud_history or [])
+                    continuation_history.append({"role": "user", "content": prepared_prompt})
+                    redacted_response = self._apply_placeholders(response_text, placeholder_map) if placeholder_map else response_text
+                    continuation_history.append({"role": "assistant", "content": redacted_response})
+                else:
+                    continuation_history = list(history or [])
+                    continuation_history.append({"role": "user", "content": prompt_for_llm})
+                    continuation_history.append({"role": "assistant", "content": response_text})
+                prev_len = len(response_text)
+                try:
+                    for chunk in selected_llm.generate_response(
+                        "Continue from where you left off. Do not repeat earlier text.",
+                        system_context=cloud_system_context if selected_llm is self.cloud_llm else system_context,
+                        history=continuation_history,
+                        cancel_event=self._assistant_cancel_event,
+                    ):
+                        chunk_count += 1
+                        if selected_llm is self.cloud_llm and placeholder_map:
+                            chunk = self._restore_placeholders(chunk, placeholder_map)
+                        chunks.append(chunk)
+                        self._emit(
+                            "assistant_chunk",
+                            {
+                                "request_id": request_id,
+                                "chunk_index": chunk_count,
+                                "chunk": chunk,
+                                "source": source,
+                            },
+                        )
+                        if stream_speech and chunk:
+                            speech_buffer = f"{speech_buffer}{chunk}"
+                            now = time.monotonic()
+                            if now - last_speech_at >= self.TTS_STREAM_MIN_SECONDS:
+                                to_speak, speech_buffer = self._take_speech_chunk(speech_buffer)
+                                if to_speak:
+                                    spoke_any = True
+                                    last_speech_at = now
+                                    self._speak_text_async(to_speak, request_id=tts_request_id)
+                except GenerationInterrupted:
+                    interrupted = True
+                    break
+                response_text = "".join(chunks).strip()
+                if len(response_text) <= prev_len:
+                    break
 
         if self.event_bus is not None and response_text:
             self.event_bus.publish(
@@ -5053,7 +5422,15 @@ class SecretaryService:
 
     def _generate_workaround_sequence_from_gemini(self, client: GeminiClient, prompt: str) -> str:
         system_context = self._automation_workaround_system_context()
-        return client.generate_text(prompt=prompt, system_context=system_context)
+        if self._assistant_privacy_mode == "strict":
+            return ""
+        cloud_payload = self._prepare_cloud_payload(prompt, system_context, None)
+        if not cloud_payload:
+            return ""
+        return client.generate_text(
+            prompt=str(cloud_payload.get("prompt") or ""),
+            system_context=cloud_payload.get("system_context"),
+        )
 
     @staticmethod
     def _parse_automation_sequence_json(text: str) -> Tuple[List[Dict[str, Any]], str]:
@@ -5349,6 +5726,138 @@ class SecretaryService:
         threshold = self._parse_env_int("PRIVACY_RISK_THRESHOLD") or 2
         return score >= threshold
 
+    def _redact_text_for_cloud(
+        self,
+        text: str,
+        store: IdentityStore,
+        replacements: Dict[str, str],
+    ) -> str:
+        if not text:
+            return text
+        redacted, repl = map_placeholders(text, store)
+        if repl:
+            replacements.update(repl)
+        return redacted
+
+    def _redact_history_for_cloud(
+        self,
+        history: Optional[List[Dict[str, str]]],
+        store: IdentityStore,
+        replacements: Dict[str, str],
+    ) -> Optional[List[Dict[str, str]]]:
+        if not history:
+            return history
+        redacted_history: List[Dict[str, str]] = []
+        for item in history:
+            role = str(item.get("role", "")).strip()
+            content = str(item.get("content", "")).strip()
+            if not content:
+                continue
+            redacted = self._redact_text_for_cloud(content, store, replacements)
+            redacted_history.append({"role": role, "content": redacted})
+        return redacted_history or history
+
+    @staticmethod
+    def _restore_placeholders(text: str, replacements: Dict[str, str]) -> str:
+        restored = text or ""
+        for entity, code in replacements.items():
+            if code and entity:
+                try:
+                    restored = re.sub(re.escape(code), entity, restored, flags=re.IGNORECASE)
+                except Exception:
+                    restored = restored.replace(code, entity)
+        return restored
+
+    @staticmethod
+    def _apply_placeholders(text: str, replacements: Dict[str, str]) -> str:
+        redacted = text or ""
+        for entity, code in replacements.items():
+            if code and entity:
+                try:
+                    redacted = re.sub(re.escape(entity), code, redacted, flags=re.IGNORECASE)
+                except Exception:
+                    redacted = redacted.replace(entity, code)
+        return redacted
+
+    def _local_privacy_translate(
+        self,
+        prompt: str,
+        store: Optional[IdentityStore] = None,
+    ) -> Tuple[str, bool, List[str], Dict[str, str]]:
+        store = store or IdentityStore(username=self._assistant_memory_user)
+        base_redacted, replacements = map_placeholders(prompt, store)
+        privacy = compute_privacy(prompt)
+        risk_labels = sorted({m.get("label") for m in privacy.get("matched", []) if m.get("label")})
+        allow_cloud = not self._is_privacy_risk(prompt)
+        if re.search(r"\b(do not|don't|never)\s+(share|send|upload)\b.*\b(cloud|external|remote)\b", (prompt or "").lower()):
+            allow_cloud = False
+        system_context = (
+            "You are a privacy translation layer. Rewrite the request to remove personal or sensitive data. "
+            "Preserve intent and necessary technical details. Keep any existing placeholders (e.g., <<EMAIL_1>>). "
+            "Return ONLY JSON with keys: redacted_prompt (string), allow_cloud (boolean), risk_labels (array). "
+            "If unsure about safety, set allow_cloud=false."
+        )
+        try:
+            chunks: List[str] = []
+            for chunk in self.local_llm.generate_response(
+                base_redacted,
+                system_context=system_context,
+                history=None,
+                cancel_event=None,
+            ):
+                chunks.append(chunk)
+                if len("".join(chunks)) > 2000:
+                    break
+            raw = "".join(chunks).strip()
+            candidate = raw
+            if raw.startswith("```"):
+                candidate = raw.strip()
+                if candidate.startswith("```json"):
+                    candidate = candidate[len("```json") :]
+                elif candidate.startswith("```"):
+                    candidate = candidate[len("```") :]
+                candidate = candidate.lstrip()
+                if candidate.endswith("```"):
+                    candidate = candidate[: -len("```")].rstrip()
+            try:
+                data = json.loads(candidate)
+            except Exception:
+                data = {}
+            if isinstance(data, dict):
+                redacted_prompt = str(data.get("redacted_prompt") or "").strip() or base_redacted
+                allow_cloud = bool(data.get("allow_cloud", allow_cloud))
+                labels = data.get("risk_labels")
+                if isinstance(labels, list):
+                    risk_labels = sorted({str(x) for x in labels if str(x).strip()}) or risk_labels
+                base_redacted = redacted_prompt
+        except Exception:
+            pass
+        if self._is_privacy_risk(prompt):
+            allow_cloud = False
+        return base_redacted, allow_cloud, risk_labels, replacements
+
+    def _prepare_cloud_payload(
+        self,
+        prompt: str,
+        system_context: Optional[str],
+        history: Optional[List[Dict[str, str]]],
+    ) -> Optional[Dict[str, Any]]:
+        store = IdentityStore(username=self._assistant_memory_user)
+        redacted_prompt, allow_cloud, risk_labels, replacements = self._local_privacy_translate(prompt, store)
+        if not allow_cloud or not redacted_prompt:
+            return None
+        redacted_system = system_context
+        if system_context:
+            redacted_system = self._redact_text_for_cloud(system_context, store, replacements)
+        redacted_history = self._redact_history_for_cloud(history, store, replacements)
+        return {
+            "prompt": redacted_prompt,
+            "system_context": redacted_system,
+            "history": redacted_history,
+            "replacements": replacements,
+            "risk_labels": risk_labels,
+        }
+
     def _estimate_local_confidence(self, prompt: str, response: str) -> Optional[float]:
         system_context = (
             "Rate your confidence in the answer from 0 to 1. "
@@ -5442,35 +5951,22 @@ class SecretaryService:
         return 0
 
     def _refine_prompt_for_cloud(self, prompt: str) -> Tuple[str, bool, Dict[str, str]]:
-        store = IdentityStore(username=self._assistant_memory_user)
-        redacted, replacements = map_placeholders(prompt, store)
-        system_context = (
-            "Rewrite the user request to remove personal or sensitive data. "
-            "Keep the intent and required technical details. "
-            "Exclude names, emails, phone numbers, addresses, credentials, account details, and identifiers. "
-            "Return only the rewritten request."
-        )
-        try:
-            chunks: List[str] = []
-            for chunk in self.local_llm.generate_response(
-                redacted,
-                system_context=system_context,
-                history=None,
-                cancel_event=None,
-            ):
-                chunks.append(chunk)
-                if len("".join(chunks)) > 2000:
-                    break
-            rewritten = "".join(chunks).strip()
-            if not rewritten:
-                return "", False, {}
-            return rewritten, True, replacements
-        except Exception:
+        redacted, allow_cloud, _labels, replacements = self._local_privacy_translate(prompt)
+        if not redacted:
             return "", False, {}
+        return redacted, bool(allow_cloud), replacements
 
     def _generate_automation_from_gemini(self, client: GeminiClient, prompt: str) -> str:
         system_context = self._automation_llm_system_context()
-        return client.generate_text(prompt=prompt, system_context=system_context)
+        if self._assistant_privacy_mode == "strict":
+            return ""
+        cloud_payload = self._prepare_cloud_payload(prompt, system_context, None)
+        if not cloud_payload:
+            return ""
+        return client.generate_text(
+            prompt=str(cloud_payload.get("prompt") or ""),
+            system_context=cloud_payload.get("system_context"),
+        )
 
     def _llm_parse_music_command(self, prompt: str) -> Optional[Dict[str, Any]]:
         """
