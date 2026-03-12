@@ -31,10 +31,11 @@ from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
 import difflib
 
-from pydantic import ValidationError, parse_obj_as
+from pydantic import ValidationError, TypeAdapter
 
 from app.automation.actions import AutomationAction
 from app.automation.screen_state import ScreenState, ScreenStateCapture
+from app.automation.semantic_actions import is_semantic_action, expand_semantic_action
 
 try:
     from app.automation.wait_conditions import (
@@ -128,6 +129,11 @@ ALLOWED_ACTIONS: Tuple[str, ...] = (
     "press_hotkey",
     "scroll",
     "open_url",
+    "browser.click_text",
+    "browser.click_selector",
+    "browser.fill_field",
+    "browser.press_key",
+    "browser.set_file_input",
     "play_music",
     "stop_music",
     "set_volume",
@@ -138,6 +144,13 @@ ALLOWED_ACTIONS: Tuple[str, ...] = (
     "assert_text",
     "assert_app",
     "screenshot",
+    "login_to_website",
+    "download_file",
+    "send_email",
+    "post_message",
+    "upload_file",
+    "fill_form",
+    "reset_password",
     "done",
     "stuck",
     "run_procedure",
@@ -148,6 +161,8 @@ AGENT_SYSTEM_PROMPT = """You are an intelligent desktop automation agent. You co
 
 CURRENT SCREEN STATE:
 {screen_state}
+
+NOTE: Screen state includes OCR text, detected UI elements, accessibility snapshots, and (if a browser is active) DOM and accessibility summaries.
 
 TASK GOAL: {goal}
 
@@ -186,10 +201,23 @@ AVAILABLE ACTIONS:
 - Check if an app is active now: {{"action": "assert_app", "app": "Chrome"}}
 - Take a screenshot to observe: {{"action": "screenshot"}}
 - Open a URL: {{"action": "open_url", "url": "https://..."}}
+- Browser click by text: {{"action": "browser.click_text", "text": "Sign in"}}
+- Browser click by selector: {{"action": "browser.click_selector", "selector": "button[type=submit]"}}
+- Browser fill a field: {{"action": "browser.fill_field", "field": "Email", "value": "me@example.com"}}
+- Browser press a key: {{"action": "browser.press_key", "key": "Enter"}}
+- Browser upload a file: {{"action": "browser.set_file_input", "path": "/path/file.pdf", "field": "Upload"}}
 - Resume/toggle music (NO specific content): {{"action": "play_music", "application": "Spotify"}}
 - Stop music: {{"action": "stop_music", "application": "Spotify"}}
 - Set volume: {{"action": "set_volume", "level": 50}}
 - Close an app: {{"action": "close_app", "application": "App Name"}}
+SEMANTIC ACTIONS (preferred when applicable):
+- Log into a site: {{"action": "login_to_website", "url": "https://example.com", "username": "me", "password": "secret"}}
+- Download a file: {{"action": "download_file", "url": "https://example.com/file.pdf", "link_text": "Download"}}
+- Send an email: {{"action": "send_email", "to": "a@b.com", "subject": "Hi", "body": "..." }}
+- Post a message: {{"action": "post_message", "app": "slack", "channel": "#general", "text": "..." }}
+- Upload a file: {{"action": "upload_file", "url": "https://example.com/upload", "path": "/path/file.pdf", "field": "Upload"}}
+- Fill a form: {{"action": "fill_form", "url": "https://example.com/form", "fields": {{"Name": "Ada", "Email": "a@b.com"}}, "submit": true}}
+- Reset a password: {{"action": "reset_password", "url": "https://example.com/login", "email": "a@b.com"}}
 DRIVER ACTIONS (preferred for known apps):
 - Safari: {{"action": "safari.open_url", "url": "https://example.com"}}
 - Chrome: {{"action": "chrome.search", "query": "something"}}
@@ -210,6 +238,11 @@ TOOLS REGISTRY:
 - press_key(key) → single key press
 - scroll(amount) → scroll vertically in pixels
 - open_url(url) → navigate browser to a URL
+- browser.click_text(text) → click text in the browser DOM
+- browser.click_selector(selector) → click a CSS selector in the browser DOM
+- browser.fill_field(field, value) → fill a browser input by label/placeholder
+- browser.press_key(key) → press a key in the browser
+ - browser.set_file_input(path, field|selector) → upload a file via input[type=file]
 Think: map sub-goals to tools explicitly before choosing the next action.
 
 LEARNED MACRO TOOLS:
@@ -326,11 +359,25 @@ ALLOWED ACTIONS:
 - {{"action": "press_key", "key": "return"}}
 - {{"action": "press_hotkey", "keys": ["command", "k"]}}
 - {{"action": "scroll", "amount": -300}}
+- {{"action": "open_url", "url": "https://example.com"}}
+- {{"action": "browser.click_text", "text": "Sign in"}}
+- {{"action": "browser.click_selector", "selector": "button[type=submit]"}}
+- {{"action": "browser.fill_field", "field": "Email", "value": "me@example.com"}}
+- {{"action": "browser.press_key", "key": "Enter"}}
+- {{"action": "browser.set_file_input", "path": "/path/file.pdf", "field": "Upload"}}
 - {{"action": "wait_for_app", "app": "Spotify", "timeout": 5}}
 - {{"action": "wait_for_text", "text": "Search", "timeout": 8}}
 - {{"action": "wait_for_change", "timeout": 6}}
 - {{"action": "assert_text", "text": "Playing"}}
 - {{"action": "done", "summary": "what was accomplished"}}
+SEMANTIC ACTIONS (use when it saves multiple steps):
+- {{"action": "login_to_website", "url": "https://example.com", "username": "me", "password": "secret"}}
+- {{"action": "download_file", "url": "https://example.com/file.pdf", "link_text": "Download"}}
+- {{"action": "send_email", "to": "a@b.com", "subject": "Hi", "body": "..."}}
+- {{"action": "post_message", "app": "slack", "channel": "#general", "text": "..."}}
+- {{"action": "upload_file", "url": "https://example.com/upload", "path": "/path/file.pdf", "field": "Upload"}}
+- {{"action": "fill_form", "url": "https://example.com/form", "fields": {{"Name": "Ada", "Email": "a@b.com"}}, "submit": true}}
+- {{"action": "reset_password", "url": "https://example.com/login", "email": "a@b.com"}}
 DRIVER ACTIONS (use when target app is known to reduce steps):
 - {{"action": "safari.open_url", "url": "https://example.com"}}
 - {{"action": "chrome.search", "query": "something"}}
@@ -1062,6 +1109,7 @@ class TaskAgent:
         max_iterations: int = DEFAULT_MAX_ITERATIONS,
         step_delay: float = DEFAULT_STEP_DELAY,
         enable_vision: bool = DEFAULT_VISION_ENABLED,
+        browser_state_provider: Optional[Callable[[], Dict[str, Any]]] = None,
         governor: Any = None,
         event_emitter: Optional[Callable[[str, Dict[str, Any]], None]] = None,
         procedure_memory: Any = None,
@@ -1074,12 +1122,14 @@ class TaskAgent:
         self._governor = governor
         self._emit = event_emitter
         self._procedure_memory = procedure_memory
+        self._browser_state_provider = browser_state_provider
         self._planned_actions: List[Dict[str, Any]] = []
         self._screen_capture = ScreenStateCapture(
             desktop_controller=desktop_controller,
             enable_ocr=True,
             enable_yolo=bool(desktop_controller),
             enable_ai_description=enable_vision,
+            browser_state_provider=browser_state_provider,
         )
         self._full_capture_interval = max(1, DEFAULT_FULL_CAPTURE_INTERVAL)
         # Track repeated states for stuck detection
@@ -1383,6 +1433,22 @@ class TaskAgent:
                 if parsed is None:
                     parsed = {"action": "stuck", "reason": f"Could not parse LLM response after repair attempts"}
 
+            semantic_origin: Optional[Dict[str, Any]] = None
+            semantic_expansion: List[Dict[str, Any]] = []
+            if parsed is not None and is_semantic_action(parsed.get("action", "")):
+                try:
+                    semantic_origin = dict(parsed)
+                    expanded = expand_semantic_action(parsed, goal=goal, screen_state=screen_state)
+                    if expanded:
+                        parsed = expanded.pop(0)
+                        semantic_expansion = expanded
+                        if semantic_expansion:
+                            self._planned_actions = semantic_expansion + self._planned_actions
+                    else:
+                        parsed = {"action": "stuck", "reason": "Semantic action expansion returned no steps"}
+                except Exception as exc:
+                    parsed = {"action": "stuck", "reason": f"Semantic action expansion failed: {exc}"}
+
             action_name = parsed.get("action", "")
             if self._violates_target_app_lock(parsed, goal):
                 reconsidered = self._request_reconsideration(
@@ -1573,6 +1639,10 @@ class TaskAgent:
                 timeline_snapshots["before_action"] = screen_state.to_dict()
             except Exception:
                 pass
+            if semantic_origin:
+                timeline_snapshots["semantic_origin"] = semantic_origin
+                if semantic_expansion:
+                    timeline_snapshots["semantic_expansion"] = semantic_expansion
             try:
                 parsed = self._ground_parameters(parsed, screen_state, goal)
                 parsed = self._apply_cached_click_override(parsed, screen_state)
@@ -1815,6 +1885,11 @@ class TaskAgent:
         "press_hotkey": "keys",
         "scroll": "amount",
         "open_url": "url",
+        "browser.click_text": "text",
+        "browser.click_selector": "selector",
+        "browser.fill_field": "field",
+        "browser.press_key": "key",
+        "browser.set_file_input": "path",
         "play_music": "application",
         "stop_music": "application",
         "set_volume": "level",
@@ -1826,6 +1901,13 @@ class TaskAgent:
         "assert_app": "app",
         "click_at": "coordinates",
         "screenshot": "",
+        "login_to_website": "url",
+        "download_file": "url",
+        "send_email": "to",
+        "post_message": "text",
+        "upload_file": "path",
+        "fill_form": "fields",
+        "reset_password": "email",
         "done": "summary",
         "stuck": "reason",
     }
@@ -1949,8 +2031,8 @@ class TaskAgent:
         obj = TaskAgent._normalize_action(obj)
 
         try:
-            action_model = parse_obj_as(AutomationAction, obj)
-            return action_model.dict()
+            action_model = TypeAdapter(AutomationAction).validate_python(obj)
+            return action_model.model_dump()
         except ValidationError:
             return None
 
@@ -2054,6 +2136,14 @@ class TaskAgent:
                 "tool": "browser",
                 "action": "open_page",
                 "params": {"url": parsed.get("url", "")},
+            }
+
+        if isinstance(action, str) and action.startswith("browser."):
+            browser_action = action.split(".", 1)[1]
+            return {
+                "tool": "browser",
+                "action": browser_action,
+                "params": {k: v for k, v in parsed.items() if k != "action"},
             }
 
         if action == "play_music":
@@ -2228,8 +2318,8 @@ class TaskAgent:
                 continue
             normalized.append(TaskAgent._normalize_action(dict(item)))
         try:
-            actions = parse_obj_as(List[AutomationAction], normalized)
-            return [a.dict() for a in actions]
+            actions = TypeAdapter(List[AutomationAction]).validate_python(normalized)
+            return [a.model_dump() for a in actions]
         except ValidationError:
             return []
 
@@ -2276,6 +2366,10 @@ class TaskAgent:
             return f"{action}:{parsed.get('app', '') or parsed.get('application', '')}".lower()
         if action == "open_url":
             return f"{action}:{parsed.get('url', '')}".lower()
+        if action == "browser.fill_field":
+            return f"{action}:{parsed.get('field', '')}".lower()
+        if action == "browser.set_file_input":
+            return f"{action}:{parsed.get('field', '') or parsed.get('selector', '')}".lower()
         if action == "type_text":
             return f"{action}:{parsed.get('text', '')}".lower()
         if action in ("play_music", "stop_music"):
@@ -2287,6 +2381,7 @@ class TaskAgent:
         # truly repeated actions.
         if action in ("click_text", "click_icon", "click_at",
                        "press_key", "press_hotkey",
+                       "browser.click_text", "browser.click_selector", "browser.press_key",
                        "done", "stuck", "wait", "wait_for_change",
                        "wait_for_text", "screenshot", "scroll", "set_volume"):
             return ""
@@ -2459,6 +2554,9 @@ class TaskAgent:
         if isinstance(action, str) and "." in action:
             prefix = action.split(".", 1)[0].strip().lower()
             implied = prefix
+            if implied == "browser":
+                if self._target_app_lock.lower() in ("safari", "google chrome", "chrome", "firefox"):
+                    return False
             if implied == "chrome":
                 implied = "google chrome"
             if implied == "settings":

@@ -205,10 +205,41 @@ class ActionDispatcher:
             return self.browser.extract_content(params.get("selector", "body"))
         elif action == "click_selector":
             return self.browser.click_selector(params.get("selector"))
+        elif action == "click_text":
+            return self.browser.click_text(params.get("text"))
+        elif action == "fill_field":
+            return self.browser.fill_field(params.get("field"), params.get("value"))
+        elif action == "press_key":
+            return self.browser.press_key(params.get("key"))
+        elif action == "set_file_input":
+            return self.browser.set_file_input(
+                params.get("path"),
+                field=params.get("field"),
+                selector=params.get("selector"),
+            )
         elif action == "search":
             return self.browser.google_search(params.get("query"))
         else:
             return f"Unknown browser action: {action}"
+
+    def get_browser_state_summary(self) -> Dict[str, Any]:
+        """Return a lightweight DOM + accessibility summary if the browser is active."""
+        if self.browser is None:
+            return {}
+        summary: Dict[str, Any] = {}
+        try:
+            dom = self.browser.get_dom_summary()
+            if dom:
+                summary["dom"] = dom
+        except Exception:
+            pass
+        try:
+            ax = self.browser.get_accessibility_summary()
+            if ax:
+                summary["accessibility"] = ax
+        except Exception:
+            pass
+        return summary
 
     def _handle_desktop(self, action, params):
         """Handle desktop action with smart fallback support."""

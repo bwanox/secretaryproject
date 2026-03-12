@@ -3,4 +3,8 @@ psycopg2-binary
 qdrant-client
 requests
 keyring
-pydantic<2
+pydantic>=2.7,<3
+pydantic-settings==2.6.1
+pypdf
+pillow
+pytesseract

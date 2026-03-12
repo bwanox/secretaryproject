@@ -6,6 +6,8 @@ Combines:
   - Active app / window title (via macOS APIs or ScreenEye)
   - OCR text visible on screen (via pytesseract)
   - YOLO-detected UI element bounding boxes
+  - Accessibility snapshot (macOS System Events)
+  - Browser DOM + accessibility summaries (Playwright)
   - Optional AI vision description
 
 This module gives the LLM "eyes" — it knows what's on screen before
@@ -21,7 +23,7 @@ import platform
 import subprocess
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Callable
 
 try:
     import pyautogui
@@ -42,6 +44,15 @@ try:
     import mss
 except Exception:
     mss = None
+
+DEFAULT_ACCESSIBILITY_ENABLED = str(os.getenv("SECRETARY_ACCESSIBILITY_ENABLED", "true")).strip().lower() in (
+    "true", "1", "yes", "on",
+)
+DEFAULT_DOM_ENABLED = str(os.getenv("SECRETARY_DOM_ENABLED", "true")).strip().lower() in (
+    "true", "1", "yes", "on",
+)
+ACCESSIBILITY_MAX_ITEMS = int(os.getenv("SECRETARY_ACCESSIBILITY_MAX_ITEMS", "30") or "30")
+DOM_MAX_ITEMS = int(os.getenv("SECRETARY_DOM_MAX_ITEMS", "30") or "30")
 
 
 @dataclass
@@ -93,6 +104,9 @@ class ScreenState:
     icons: List[UIIcon] = field(default_factory=list)
     menus: List[UIMenu] = field(default_factory=list)
     windows: List[UIWindow] = field(default_factory=list)
+    accessibility: Dict[str, List[str]] = field(default_factory=dict)
+    dom: Dict[str, Any] = field(default_factory=dict)
+    browser_accessibility: Dict[str, Any] = field(default_factory=dict)
     screen_size: Tuple[int, int] = (0, 0)
     timestamp: float = 0.0
     ai_description: str = ""
@@ -141,6 +155,68 @@ class ScreenState:
                 x, y = elem.get("x", 0), elem.get("y", 0)
                 lines.append(f"  - {label} at ({x},{y}) conf={conf:.0%}")
 
+        ax = self.accessibility or {}
+        dom = self.dom or {}
+        bax = self.browser_accessibility or {}
+
+        structured_buttons = _dedupe_list(
+            [b.text for b in self.buttons]
+            + ax.get("buttons", [])
+            + dom.get("buttons", [])
+            + bax.get("buttons", [])
+        )
+        structured_inputs = _dedupe_list(
+            [i.placeholder for i in self.inputs]
+            + ax.get("inputs", [])
+            + dom.get("inputs", [])
+            + bax.get("inputs", [])
+        )
+        structured_links = _dedupe_list(
+            ax.get("links", []) + dom.get("links", []) + bax.get("links", [])
+        )
+
+        if structured_buttons:
+            lines.append(f"Structured Buttons: {structured_buttons[:12]}")
+        if structured_inputs:
+            lines.append(f"Structured Inputs: {structured_inputs[:12]}")
+        if structured_links:
+            lines.append(f"Structured Links: {structured_links[:12]}")
+
+        if ax:
+            if ax.get("buttons") or ax.get("inputs") or ax.get("links"):
+                lines.append("Accessibility Snapshot:")
+                if ax.get("buttons"):
+                    lines.append(f"  - AX Buttons: {ax.get('buttons', [])[:12]}")
+                if ax.get("inputs"):
+                    lines.append(f"  - AX Inputs: {ax.get('inputs', [])[:12]}")
+                if ax.get("links"):
+                    lines.append(f"  - AX Links: {ax.get('links', [])[:12]}")
+
+        if dom:
+            lines.append("DOM Snapshot:")
+            url = str(dom.get("url", "") or "").strip()
+            title = str(dom.get("title", "") or "").strip()
+            if url:
+                lines.append(f"  - URL: {url}")
+            if title:
+                lines.append(f"  - Title: {title}")
+            if dom.get("buttons"):
+                lines.append(f"  - DOM Buttons: {dom.get('buttons', [])[:12]}")
+            if dom.get("inputs"):
+                lines.append(f"  - DOM Inputs: {dom.get('inputs', [])[:12]}")
+            if dom.get("links"):
+                lines.append(f"  - DOM Links: {dom.get('links', [])[:12]}")
+
+        if bax:
+            if bax.get("buttons") or bax.get("inputs") or bax.get("links"):
+                lines.append("Browser Accessibility Snapshot:")
+                if bax.get("buttons"):
+                    lines.append(f"  - AX Buttons: {bax.get('buttons', [])[:12]}")
+                if bax.get("inputs"):
+                    lines.append(f"  - AX Inputs: {bax.get('inputs', [])[:12]}")
+                if bax.get("links"):
+                    lines.append(f"  - AX Links: {bax.get('links', [])[:12]}")
+
         if self.ai_description:
             lines.append(f"AI Scene Description: {self.ai_description}")
 
@@ -148,6 +224,17 @@ class ScreenState:
         return "\n".join(lines)
 
     def to_dict(self) -> Dict[str, Any]:
+        def _trim_list(val: Any, limit: int = 30) -> Any:
+            if isinstance(val, list):
+                return val[:limit]
+            return val
+
+        def _trim_map(src: Dict[str, Any]) -> Dict[str, Any]:
+            out: Dict[str, Any] = {}
+            for k, v in (src or {}).items():
+                out[str(k)] = _trim_list(v)
+            return out
+
         return {
             "app_name": self.app_name,
             "window_title": self.window_title,
@@ -158,6 +245,9 @@ class ScreenState:
             "icons": [ic.__dict__ for ic in self.icons[:20]],
             "menus": [m.__dict__ for m in self.menus[:20]],
             "windows": [w.__dict__ for w in self.windows[:10]],
+            "accessibility": _trim_map(self.accessibility),
+            "dom": _trim_map(self.dom),
+            "browser_accessibility": _trim_map(self.browser_accessibility),
             "screen_size": list(self.screen_size),
             "timestamp": self.timestamp,
             "ai_description": self.ai_description,
@@ -187,6 +277,21 @@ def _deduplicate_text(items: List[str]) -> List[str]:
     return result
 
 
+def _dedupe_list(items: List[str]) -> List[str]:
+    seen: set = set()
+    result: List[str] = []
+    for item in items or []:
+        text = str(item or "").strip()
+        if not text:
+            continue
+        key = text.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(text)
+    return result
+
+
 class ScreenStateCapture:
     """
     Captures the current screen state using available perception tools.
@@ -207,11 +312,17 @@ class ScreenStateCapture:
         enable_ocr: bool = True,
         enable_yolo: bool = True,
         enable_ai_description: bool = False,
+        enable_accessibility: Optional[bool] = None,
+        enable_dom: Optional[bool] = None,
+        browser_state_provider: Optional[Callable[[], Dict[str, Any]]] = None,
     ) -> None:
         self._desktop = desktop_controller
         self._enable_ocr = enable_ocr
         self._enable_yolo = enable_yolo
         self._enable_ai_description = enable_ai_description
+        self._enable_accessibility = DEFAULT_ACCESSIBILITY_ENABLED if enable_accessibility is None else bool(enable_accessibility)
+        self._enable_dom = DEFAULT_DOM_ENABLED if enable_dom is None else bool(enable_dom)
+        self._browser_state_provider = browser_state_provider
 
     def capture(self, include_screenshot_b64: bool = False) -> ScreenState:
         """Take a full snapshot of the current screen state."""
@@ -271,6 +382,22 @@ class ScreenStateCapture:
                 if self._enable_ai_description and state.screenshot_b64:
                     state.ai_description = self._describe_screen(state.screenshot_b64, screenshot.size)
 
+        if self._enable_accessibility:
+            try:
+                state.accessibility = self._extract_accessibility_snapshot()
+            except Exception:
+                state.accessibility = {}
+
+        if self._enable_dom and self._browser_state_provider:
+            try:
+                browser_state = self._browser_state_provider()
+                if isinstance(browser_state, dict):
+                    state.dom = browser_state.get("dom", {}) or {}
+                    state.browser_accessibility = browser_state.get("accessibility", {}) or {}
+            except Exception:
+                state.dom = {}
+                state.browser_accessibility = {}
+
         self._populate_ui_model(state)
         return state
 
@@ -285,6 +412,20 @@ class ScreenStateCapture:
             state.screen_size = screenshot.size
             if self._enable_ocr:
                 state.visible_text = self._extract_text(screenshot)
+        if self._enable_accessibility:
+            try:
+                state.accessibility = self._extract_accessibility_snapshot()
+            except Exception:
+                state.accessibility = {}
+        if self._enable_dom and self._browser_state_provider:
+            try:
+                browser_state = self._browser_state_provider()
+                if isinstance(browser_state, dict):
+                    state.dom = browser_state.get("dom", {}) or {}
+                    state.browser_accessibility = browser_state.get("accessibility", {}) or {}
+            except Exception:
+                state.dom = {}
+                state.browser_accessibility = {}
         return state
 
     # ------------------------------------------------------------------
@@ -364,6 +505,106 @@ class ScreenStateCapture:
                 return {"app_name": app_name, "window_title": "Unknown"}
             except Exception:
                 return {"app_name": "Unknown", "window_title": "Unknown"}
+
+    @staticmethod
+    def _extract_accessibility_snapshot() -> Dict[str, List[str]]:
+        if platform.system() != "Darwin":
+            return {}
+        try:
+            max_items = max(5, int(ACCESSIBILITY_MAX_ITEMS or 30))
+            script = f"""
+tell application \"System Events\"
+  set frontApp to first application process whose frontmost is true
+
+  set btnNames to {{}}
+  set btns to buttons of frontApp
+  set btnCount to count of btns
+  repeat with i from 1 to btnCount
+    if i > {max_items} then exit repeat
+    try
+      set end of btnNames to name of item i of btns
+    end try
+  end repeat
+
+  set tfNames to {{}}
+  set tfs to text fields of frontApp
+  set tfCount to count of tfs
+  repeat with i from 1 to tfCount
+    if i > {max_items} then exit repeat
+    try
+      set v to value of item i of tfs
+      if v is not missing value then
+        set end of tfNames to v as string
+      else
+        set end of tfNames to name of item i of tfs
+      end if
+    end try
+  end repeat
+
+  set taNames to {{}}
+  set tas to text areas of frontApp
+  set taCount to count of tas
+  repeat with i from 1 to taCount
+    if i > {max_items} then exit repeat
+    try
+      set end of taNames to name of item i of tas
+    end try
+  end repeat
+
+  set linkNames to {{}}
+  try
+    set links to links of frontApp
+    set linkCount to count of links
+    repeat with i from 1 to linkCount
+      if i > {max_items} then exit repeat
+      try
+        set end of linkNames to name of item i of links
+      end try
+    end repeat
+  end try
+
+  return \"BUTTONS=\" & (btnNames as string) & \"\\nINPUTS=\" & (tfNames as string) & \"\\nTEXTAREAS=\" & (taNames as string) & \"\\nLINKS=\" & (linkNames as string)
+end tell
+"""
+            result = subprocess.run(
+                ["osascript", "-e", script],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            output = (result.stdout or "").strip()
+            if not output:
+                return {}
+
+            def _parse_list(raw: str) -> List[str]:
+                raw = raw.strip()
+                if not raw:
+                    return []
+                parts = []
+                for p in raw.split(","):
+                    p = p.strip().strip('"').strip("'")
+                    if p:
+                        parts.append(p)
+                return _dedupe_list(parts)[:max_items]
+
+            parsed: Dict[str, List[str]] = {}
+            for line in output.splitlines():
+                if "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                key = key.strip().lower()
+                value = value.strip()
+                if key == "buttons":
+                    parsed["buttons"] = _parse_list(value)
+                elif key == "inputs":
+                    parsed["inputs"] = _parse_list(value)
+                elif key == "textareas":
+                    parsed["inputs"] = _parse_list(value) if not parsed.get("inputs") else _dedupe_list(parsed.get("inputs", []) + _parse_list(value))[:max_items]
+                elif key == "links":
+                    parsed["links"] = _parse_list(value)
+            return parsed
+        except Exception:
+            return {}
 
     @staticmethod
     def _take_screenshot() -> Optional[Any]:

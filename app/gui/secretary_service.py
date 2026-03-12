@@ -45,7 +45,7 @@ try:
 except Exception as exc:  # pragma: no cover - runtime environment dependent
     BehaviorAnalyzer = None  # type: ignore[assignment]
     BEHAVIOR_ANALYZER_IMPORT_ERROR = exc
-from app.gui.routing.classifier import classify_intent
+from app.gui.routing.classifier import classify_intent, classify_high_level_intent_lightweight
 from app.gui.routing.capability_engine import compute_capability_scores
 from app.gui.routing.decision_engine import decide_route
 
@@ -86,6 +86,13 @@ except Exception:
     ProcedureMemory = None  # type: ignore[assignment,misc]
     ReplayResult = None  # type: ignore[assignment,misc]
     PROCEDURE_MEMORY_AVAILABLE = False
+
+try:
+    from app.documents.document_analysis import analyze_pdfs
+    DOCUMENT_ANALYSIS_AVAILABLE = True
+except Exception:
+    analyze_pdfs = None  # type: ignore[assignment]
+    DOCUMENT_ANALYSIS_AVAILABLE = False
 
 from app.episodic.manager import create_episode, summarize_entries, list_episodes
 from app.privacy.identity_store import IdentityStore
@@ -3606,14 +3613,102 @@ class SecretaryService:
         if memory_context:
             context_parts.append(memory_context)
 
+        if publish_user_event and self.event_bus is not None:
+            self.event_bus.publish("USER_SPOKE", {"text": prompt, "source": source})
+
+        def _respond_with_tool_payload(
+            tool_payload: Dict[str, Any],
+            source_override: Optional[str] = None,
+            routing_info: Optional[Dict[str, Any]] = None,
+        ) -> Dict[str, Any]:
+            response_text = ""
+            if tool_payload.get("success"):
+                header = f"{tool_payload.get('action_name','Action')}: {tool_payload.get('result','')}"
+                steps = tool_payload.get("steps") or []
+                if steps:
+                    lines = []
+                    for s in steps:
+                        t = s.get("time", "")
+                        status = "✓" if s.get("success") else "✗"
+                        action = s.get("action", s.get("command", "?"))
+                        result_text = (s.get("result", "") or "")[:120]
+                        dur = int(s.get("duration_ms", 0))
+                        if t:
+                            lines.append(f"- [{t}] [{status}] {action} → {result_text} ({dur}ms)")
+                        else:
+                            lines.append(f"- [{status}] {action} → {result_text} ({dur}ms)")
+                    response_text = header + "\nSteps:\n" + "\n".join(lines)
+                else:
+                    response_text = header
+            else:
+                clar = tool_payload.get("clarifications") or []
+                if clar:
+                    response_text = "Clarifications needed: " + "; ".join(clar)
+                else:
+                    error_msg = tool_payload.get("error") or tool_payload.get("result") or ""
+                    steps = tool_payload.get("steps") or []
+                    if steps:
+                        step_descriptions = []
+                        for s in steps:
+                            action = s.get("action", s.get("command", "?"))
+                            status = "✓" if s.get("success") else "✗"
+                            result_text = (s.get("result", "") or "")[:120]
+                            step_descriptions.append(f"  [{status}] {action}: {result_text}")
+                        response_text = str(error_msg or "Automation failed.") + "\nSteps:\n" + "\n".join(step_descriptions)
+                    else:
+                        response_text = str(error_msg or "Unable to execute automation.")
+            elapsed_ms = int((datetime.now() - started).total_seconds() * 1000)
+            result = {
+                "request_id": request_id,
+                "response": response_text,
+                "elapsed_ms": elapsed_ms,
+                "chars": len(response_text),
+                "source": source_override or source,
+                "use_persona": use_persona,
+                "persona_mode": resolved_persona_mode,
+                "interrupted": False,
+                "prompt_used": prompt_for_llm,
+            }
+            if self._assistant_routing_debug and routing_info:
+                result["routing"] = routing_info
+            self._emit("assistant_complete", result)
+            return result
+
+        intent_hint = classify_high_level_intent_lightweight(prompt_for_llm, file_refs)
+        intent_min_conf = self._env_float("SECRETARY_INTENT_ROUTE_MIN_CONF", 0.7)
+        if intent_hint and float(intent_hint.get("confidence", 0.0)) >= intent_min_conf:
+            route = str(intent_hint.get("route", "") or "").strip().lower()
+            self._append_activity(
+                f"[routing] intent_classifier route={route!r} conf={intent_hint.get('confidence')}",
+                level="info",
+            )
+            routing_debug = {"intent": intent_hint} if self._assistant_routing_debug else None
+            if route == "document_analysis":
+                tool_payload = self._run_document_analysis(prompt_for_llm, file_refs)
+                return _respond_with_tool_payload(tool_payload, source_override="document_analysis", routing_info=routing_debug)
+            if route == "web_search":
+                tool_payload = self._run_web_search(prompt_for_llm)
+                return _respond_with_tool_payload(tool_payload, source_override="web_search", routing_info=routing_debug)
+            if route == "system_control":
+                tool_payload = self._run_system_control(prompt_for_llm)
+                return _respond_with_tool_payload(tool_payload, source_override="system_control", routing_info=routing_debug)
+            if route == "task_agent":
+                if TASK_AGENT_AVAILABLE:
+                    agent_payload = self._run_task_agent(prompt_for_llm)
+                    if agent_payload is None:
+                        agent_payload = self.run_automation_from_prompt(prompt_for_llm)
+                else:
+                    agent_payload = self.run_automation_from_prompt(prompt_for_llm)
+                return _respond_with_tool_payload(agent_payload, source_override="task_agent", routing_info=routing_debug)
+            if route == "automation":
+                tool_payload = self.run_automation_from_prompt(prompt_for_llm)
+                return _respond_with_tool_payload(tool_payload, source_override="automation", routing_info=routing_debug)
+
         file_context = self._build_file_context(file_refs)
         if file_context:
             context_parts.append(file_context)
 
         system_context = "\n\n".join(part for part in context_parts if part) or None
-
-        if publish_user_event and self.event_bus is not None:
-            self.event_bus.publish("USER_SPOKE", {"text": prompt, "source": source})
 
         history = self._get_assistant_history_snapshot()
         chunks: List[str] = []
@@ -3763,45 +3858,6 @@ class SecretaryService:
             selected_llm = self.cloud_llm
         if decision.get("route") == "tool":
             tool_payload = self.run_automation_from_prompt(prompt_for_llm)
-            response_text = ""
-            if tool_payload.get("success"):
-                header = f"{tool_payload.get('action_name','Action')}: {tool_payload.get('result','')}"
-                steps = tool_payload.get("steps") or []
-                if steps:
-                    lines = []
-                    for s in steps:
-                        t = s.get("time", "")
-                        status = "✓" if s.get("success") else "✗"
-                        action = s.get("action", s.get("command", "?"))
-                        result_text = (s.get("result", "") or "")[:120]
-                        dur = int(s.get("duration_ms", 0))
-                        if t:
-                            lines.append(f"- [{t}] [{status}] {action} → {result_text} ({dur}ms)")
-                        else:
-                            lines.append(f"- [{status}] {action} → {result_text} ({dur}ms)")
-                    response_text = header + "\nSteps:\n" + "\n".join(lines)
-                else:
-                    response_text = header
-            else:
-                clar = tool_payload.get("clarifications") or []
-                if clar:
-                    response_text = "Clarifications needed: " + "; ".join(clar)
-                else:
-                    # Try "error" first, then fall back to "result" (task agent puts
-                    # the failure summary in "result")
-                    error_msg = tool_payload.get("error") or tool_payload.get("result") or ""
-                    steps = tool_payload.get("steps") or []
-                    if steps:
-                        step_descriptions = []
-                        for s in steps:
-                            action = s.get("action", s.get("command", "?"))
-                            status = "✓" if s.get("success") else "✗"
-                            result_text = (s.get("result", "") or "")[:120]
-                            step_descriptions.append(f"  [{status}] {action}: {result_text}")
-                        response_text = str(error_msg or "Automation failed.") + "\nSteps:\n" + "\n".join(step_descriptions)
-                    else:
-                        response_text = str(error_msg or "Unable to execute automation.")
-            elapsed_ms = int((datetime.now() - started).total_seconds() * 1000)
             routing_info = None
             if self._assistant_routing_debug:
                 routing_info = {
@@ -3809,21 +3865,7 @@ class SecretaryService:
                     "scores": scores,
                     "decision": decision,
                 }
-            result = {
-                "request_id": request_id,
-                "response": response_text,
-                "elapsed_ms": elapsed_ms,
-                "chars": len(response_text),
-                "source": source,
-                "use_persona": use_persona,
-                "persona_mode": resolved_persona_mode,
-                "interrupted": False,
-                "prompt_used": prompt_for_llm,
-            }
-            if routing_info:
-                result["routing"] = routing_info
-            self._emit("assistant_complete", result)
-            return result
+            return _respond_with_tool_payload(tool_payload, routing_info=routing_info)
         stream_speech = bool(self._voice_speak_reply)
         speech_buffer = ""
         last_speech_at = 0.0
@@ -4739,6 +4781,9 @@ class SecretaryService:
         # --- Get the desktop controller from the dispatcher ---
         dispatcher = self._get_dispatcher()
         desktop_controller = getattr(dispatcher, "desktop", None)
+        browser_state_provider = None
+        if dispatcher is not None and hasattr(dispatcher, "get_browser_state_summary"):
+            browser_state_provider = dispatcher.get_browser_state_summary
 
         # --- Phase 4/5: Procedure memory for learning & replay ---
         proc_memory = None
@@ -4757,6 +4802,7 @@ class SecretaryService:
                 step_delay=float(os.getenv("TASK_AGENT_STEP_DELAY", "1.0")),
                 enable_vision=os.getenv("SECRETARY_VISION_ENABLED", "false").lower()
                 in ("true", "1", "yes", "on"),
+                browser_state_provider=browser_state_provider,
                 governor=getattr(dispatcher, "governor", None),
                 event_emitter=agent_event_emitter,
                 procedure_memory=proc_memory,
@@ -6661,6 +6707,170 @@ Return ONLY the JSON, no explanation.'''
                         corner = "top_left"
                     command = {"tool": "desktop", "action": "move_to_icon_target", "params": {"name": "picture in picture video", "corner": corner, "click": click}}
         return command
+
+    def _extract_search_query(self, prompt: str) -> str:
+        text = str(prompt or "").strip()
+        if not text:
+            return ""
+        match = re.search(
+            r"(?:search(?: the web)? for|search for|look up|find online|google)\s+(?P<q>.+)$",
+            text,
+            flags=re.IGNORECASE,
+        )
+        if match:
+            return str(match.group("q") or "").strip().strip("\"'., ")
+        if text.lower().startswith("search "):
+            return text[7:].strip().strip("\"'., ")
+        return ""
+
+    def _run_web_search(self, prompt: str) -> Dict[str, Any]:
+        query = self._extract_search_query(prompt)
+        if not query:
+            return {
+                "success": False,
+                "action_name": "Web search",
+                "clarifications": ["What should I search for?"],
+                "source": "web_search",
+            }
+        command = {"tool": "browser", "action": "search", "params": {"query": query}}
+        result = self.run_automation(action_name="Web search", command=command)
+        result["source"] = "web_search"
+        return result
+
+    def _run_system_control(self, prompt: str) -> Dict[str, Any]:
+        quick_cmd = self._quick_automation_command(prompt)
+        if quick_cmd:
+            result = self.run_automation(action_name="System control", command=quick_cmd)
+            result["source"] = "system_control"
+            return result
+        quick_seq = self._quick_automation_sequence(prompt)
+        if quick_seq:
+            result = self._execute_automation_sequence(
+                action_name="System control sequence",
+                commands=quick_seq,
+                source="system_control_sequence",
+            )
+            result["source"] = "system_control"
+            return result
+        fallback = self.run_automation_from_prompt(prompt)
+        fallback["source"] = "system_control"
+        return fallback
+
+    def _run_document_analysis(self, prompt: str, file_refs: List[str]) -> Dict[str, Any]:
+        if not DOCUMENT_ANALYSIS_AVAILABLE or analyze_pdfs is None:
+            return {
+                "success": False,
+                "action_name": "Document analysis",
+                "error": "Document analysis is unavailable (missing PDF parser).",
+                "clarifications": ["Install pypdf to enable document analysis."],
+                "source": "document_analysis",
+            }
+
+        candidates: List[str] = []
+        seen: set = set()
+        for raw in file_refs or []:
+            if not str(raw or "").lower().endswith(".pdf"):
+                continue
+            resolved = self._resolve_context_path(str(raw))
+            if resolved and not resolved[1]:
+                path = resolved[0]
+                if path not in seen:
+                    candidates.append(path)
+                    seen.add(path)
+
+        for match in re.findall(r"([\\w\\-./~]+\\.pdf)", prompt or ""):
+            resolved = self._resolve_context_path(match)
+            if resolved and not resolved[1]:
+                path = resolved[0]
+                if path not in seen:
+                    candidates.append(path)
+                    seen.add(path)
+
+        if not candidates:
+            return {
+                "success": False,
+                "action_name": "Document analysis",
+                "clarifications": ["Provide a PDF path via @file(path/to/file.pdf)."],
+                "source": "document_analysis",
+            }
+
+        max_files = self._env_int("DOCUMENT_ANALYSIS_MAX_FILES", 3, 1, 20)
+        candidates = candidates[:max_files]
+        max_pages = self._env_int("DOCUMENT_ANALYSIS_MAX_PAGES", 6, 1, 50)
+        max_chars = self._env_int("DOCUMENT_ANALYSIS_MAX_CHARS", 12000, 1000, 50000)
+        max_sentences = self._env_int("DOCUMENT_ANALYSIS_MAX_SENTENCES", 6, 2, 20)
+        max_highlights = self._env_int("DOCUMENT_ANALYSIS_MAX_HIGHLIGHTS", 6, 2, 20)
+        max_keywords = self._env_int("DOCUMENT_ANALYSIS_MAX_KEYWORDS", 10, 3, 30)
+        max_output = self._env_int("DOCUMENT_ANALYSIS_MAX_OUTPUT_CHARS", 6000, 1000, 20000)
+        ocr_enabled = self._env_bool("DOCUMENT_ANALYSIS_OCR_ENABLED", False)
+        ocr_max_pages = self._env_int("DOCUMENT_ANALYSIS_OCR_MAX_PAGES", 2, 1, 20)
+        ocr_max_images = self._env_int("DOCUMENT_ANALYSIS_OCR_MAX_IMAGES", 2, 1, 20)
+        ocr_min_chars = self._env_int("DOCUMENT_ANALYSIS_OCR_MIN_TEXT_CHARS", 200, 0, 5000)
+
+        results, errors = analyze_pdfs(
+            candidates,
+            max_pages=max_pages,
+            max_chars=max_chars,
+            max_sentences=max_sentences,
+            max_highlights=max_highlights,
+            max_keywords=max_keywords,
+            ocr_enabled=ocr_enabled,
+            ocr_max_pages=ocr_max_pages,
+            ocr_max_images=ocr_max_images,
+            ocr_min_text_chars=ocr_min_chars,
+        )
+        if not results:
+            return {
+                "success": False,
+                "action_name": "Document analysis",
+                "error": "Failed to analyze PDFs.",
+                "metadata": {"errors": errors},
+                "source": "document_analysis",
+            }
+
+        lines: List[str] = []
+        for res in results:
+            file_path = str(res.get("file", "") or "")
+            if file_path.startswith(self._project_root):
+                file_path = os.path.relpath(file_path, self._project_root)
+            lines.append(f"File: {file_path}")
+            summary_text = str(res.get("summary", "") or "").strip()
+            if summary_text:
+                lines.append(f"Summary: {summary_text}")
+            headings = res.get("headings") or []
+            if headings:
+                lines.append("Headings: " + "; ".join(str(h) for h in headings[:8]))
+            highlights = res.get("highlights") or []
+            if highlights:
+                lines.append("Highlights: " + "; ".join(str(h) for h in highlights[:max_highlights]))
+            keywords = res.get("keywords") or []
+            if keywords:
+                lines.append("Keywords: " + ", ".join(str(k) for k in keywords[:max_keywords]))
+            if res.get("ocr_used"):
+                lines.append("OCR: used")
+            pages = res.get("page_count")
+            chars = res.get("chars")
+            if pages is not None or chars is not None:
+                lines.append(f"Pages: {pages}, Chars: {chars}")
+            lines.append("")
+
+        if errors:
+            failed_parts = [f"{os.path.basename(k)}: {v}" for k, v in errors.items()]
+            lines.append("Failed files: " + "; ".join(failed_parts))
+
+        result_text = "\n".join(lines).strip()
+        if len(result_text) > max_output:
+            result_text = result_text[:max_output].rstrip() + "..."
+        return {
+            "success": True,
+            "action_name": "Document analysis",
+            "result": result_text,
+            "metadata": {
+                "files": [r.get("file") for r in results],
+                "errors": errors,
+            },
+            "source": "document_analysis",
+        }
 
     @staticmethod
     def _automation_clarifications(command: Optional[Dict[str, Any]]) -> List[str]:

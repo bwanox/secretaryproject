@@ -1,4 +1,4 @@
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 import json
 import re
 from app.llm_client import OllamaClient
@@ -144,3 +144,59 @@ def classify_intent(prompt: str) -> Dict[str, Any]:
         return _fallback_classify(prompt)
     finally:
         router.generation_options = original_options
+
+
+def classify_high_level_intent_lightweight(prompt: str, file_refs: Optional[List[str]] = None) -> Dict[str, Any]:
+    text = (prompt or "").strip()
+    lower = text.lower()
+    refs = file_refs or []
+    has_pdf_ref = any(str(p or "").strip().lower().endswith(".pdf") for p in refs) or ".pdf" in lower
+    wants_doc_summary = any(k in lower for k in ("summarize", "summarise", "summary", "tl;dr", "tldr", "extract"))
+    if has_pdf_ref and wants_doc_summary:
+        return {"route": "document_analysis", "confidence": 0.9}
+    if wants_doc_summary and "pdf" in lower:
+        return {"route": "document_analysis", "confidence": 0.75}
+
+    if re.search(r"\b(search the web|web search|google|look up|find online)\b", lower):
+        return {"route": "web_search", "confidence": 0.75}
+    if re.search(r"\bsearch\s+for\b", lower) and not re.search(r"\bopen\s+\w+", lower):
+        return {"route": "web_search", "confidence": 0.7}
+
+    if re.search(
+        r"\b(volume|mute|unmute|brightness|wifi|wi-fi|bluetooth|screenshot|screen shot|take a screenshot|lock screen|sleep|airplane mode)\b",
+        lower,
+    ):
+        return {"route": "system_control", "confidence": 0.7}
+
+    automation_signals = (
+        "open ",
+        "launch ",
+        "start ",
+        "close ",
+        "quit ",
+        "click",
+        "type ",
+        "press ",
+        "scroll",
+        "play ",
+        "stop ",
+        "upload ",
+        "log in",
+        "login",
+        "sign in",
+        "reset password",
+        "fill form",
+        "send email",
+        "post message",
+    )
+    if any(sig in lower for sig in automation_signals):
+        multi_step = bool(
+            re.search(r"\b(and then|after that|afterwards|next|then)\b", lower)
+            or re.search(r"\band\b.*\band\b", lower)
+        )
+        verb_hits = sum(1 for sig in automation_signals if sig in lower)
+        if multi_step or verb_hits >= 2:
+            return {"route": "task_agent", "confidence": 0.75}
+        return {"route": "automation", "confidence": 0.7}
+
+    return {"route": "chat", "confidence": 0.6}

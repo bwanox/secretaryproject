@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ConfigDict
 from sqlalchemy import Column, Float, Integer, String
 from sqlalchemy.ext.declarative import declarative_base
 
@@ -28,5 +28,4 @@ class UserProfileModel(BaseModel):
     tone: float = Field(0.5, ge=0.0, le=1.0)
     risk_tolerance: float = Field(0.5, ge=0.0, le=1.0)
 
-    class Config:
-        orm_mode = True
+    model_config = ConfigDict(from_attributes=True)
