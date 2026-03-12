@@ -84,6 +84,7 @@ class AgentStep:
     success: bool = False
     time: str = ""  # formatted time string (HH:MM:SS)
     duration_ms: float = 0.0
+    timeline: Dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -167,7 +168,7 @@ Thought: Briefly explain what you observe on screen and the sub-task you will ex
 Action: One short natural-language description of the action you will take.
 Then output ONLY the JSON action object for the next step.
 
-AVAILABLE ACTIONS (use exactly these JSON schemas):
+AVAILABLE ACTIONS:
 - Open an app: {{"action": "open_app", "application": "App Name"}}
 - Bring an app to the foreground: {{"action": "focus_app", "application": "App Name"}}
 - Click on visible text: {{"action": "click_text", "text": "exact label to click"}}
@@ -189,6 +190,27 @@ AVAILABLE ACTIONS (use exactly these JSON schemas):
 - Stop music: {{"action": "stop_music", "application": "Spotify"}}
 - Set volume: {{"action": "set_volume", "level": 50}}
 - Close an app: {{"action": "close_app", "application": "App Name"}}
+DRIVER ACTIONS (preferred for known apps):
+- Safari: {{"action": "safari.open_url", "url": "https://example.com"}}
+- Chrome: {{"action": "chrome.search", "query": "something"}}
+- Finder: {{"action": "finder.open_path", "path": "~/Downloads"}}
+- Notes: {{"action": "notes.create_note", "text": "..." }}
+- Calendar: {{"action": "calendar.create_event", "title": "Meeting", "date": "tomorrow", "time": "3pm"}}
+- Mail: {{"action": "mail.compose", "to": "a@b.com", "subject": "Hi", "body": "...", "send": false}}
+- Messages: {{"action": "messages.send", "to": "Name", "text": "..."}}
+
+TOOLS REGISTRY:
+- open_app(app) → start target app
+- focus_app(app) → foreground running app
+- click_text(text) → click exact visible label
+- click_icon(name) → click icon by description
+- click_at(x,y) → click coordinates
+- type_text(text) → type into focused input
+- press_hotkey(keys) → send shortcut
+- press_key(key) → single key press
+- scroll(amount) → scroll vertically in pixels
+- open_url(url) → navigate browser to a URL
+Think: map sub-goals to tools explicitly before choosing the next action.
 
 LEARNED MACRO TOOLS:
 - Replay a stored successful procedure immediately (skip planning): {{"action": "run_procedure", "goal": "play mind over matter playlist on spotify"}}
@@ -287,7 +309,7 @@ STRATEGY WHEN STUCK:
 
 Return only the JSON action object:"""
 
-PLAN_SYSTEM_PROMPT = """You are a desktop automation planner. Produce a concise ordered plan of actions to achieve the goal using only the allowed action schemas. Return a pure JSON array of action objects, no extra text.
+PLAN_SYSTEM_PROMPT = """You are a desktop automation planner. Produce a concise ordered plan of actions to achieve the goal. Return a pure JSON array of action objects, no extra text.
 
 CURRENT SCREEN STATE:
 {screen_state}
@@ -309,6 +331,13 @@ ALLOWED ACTIONS:
 - {{"action": "wait_for_change", "timeout": 6}}
 - {{"action": "assert_text", "text": "Playing"}}
 - {{"action": "done", "summary": "what was accomplished"}}
+DRIVER ACTIONS (use when target app is known to reduce steps):
+- {{"action": "safari.open_url", "url": "https://example.com"}}
+- {{"action": "chrome.search", "query": "something"}}
+- {{"action": "finder.open_path", "path": "~/Downloads"}}
+- {{"action": "notes.create_note", "text": "..." }}
+- {{"action": "calendar.create_event", "title": "Meeting", "date": "tomorrow", "time": "3pm"}}
+- {{"action": "mail.compose", "to": "a@b.com", "subject": "Hi", "body": "...", "send": false}}
 
 PLANNING RULES:
 - Plan 3-8 steps maximum.
@@ -324,6 +353,687 @@ Return only the JSON array."""
 # ---------------------------------------------------------------------------
 # TaskAgent
 # ---------------------------------------------------------------------------
+
+class PlannerAgent:
+    def __init__(self, parent: "TaskAgent") -> None:
+        self._p = parent
+    def generate_plan(self, goal: str, state_text: str) -> List[Dict[str, Any]]:
+        return self._p._generate_plan(goal, state_text)
+
+class AppDriver:
+    app_name: str = ""
+    def __init__(self, parent: "TaskAgent") -> None:
+        self._p = parent
+    def supported_actions(self) -> Tuple[str, ...]:
+        return tuple()
+    def can_handle(self, action: Dict[str, Any], goal: str, app_lock: str) -> bool:
+        return False
+    def execute(self, action: Dict[str, Any]) -> str:
+        return ""
+    def _do(self, parsed: Dict[str, Any]) -> str:
+        cmd = self._p._translate_to_dispatcher_command(parsed)
+        if cmd is not None:
+            return self._p._execute(cmd)
+        return self._p._handle_agent_action(parsed)
+    def _ensure_app(self, name: str) -> None:
+        _ = self._do({"action": "open_app", "application": name})
+        if WAIT_CONDITIONS_AVAILABLE:
+            try:
+                wait_for_app(name, capture=self._p._screen_capture, timeout=6.0, interval=0.5)
+            except Exception:
+                pass
+    def _hotkey(self, keys: List[str]) -> None:
+        _ = self._do({"action": "press_hotkey", "keys": keys})
+    def _type(self, text: str) -> None:
+        _ = self._do({"action": "type_text", "text": text})
+    def _key(self, key: str) -> None:
+        _ = self._do({"action": "press_key", "key": key})
+
+class SpotifyDriver(AppDriver):
+    app_name = "Spotify"
+    def supported_actions(self) -> Tuple[str, ...]:
+        return ("spotify.play_playlist", "spotify.search", "spotify.play", "spotify.pause", "spotify.next_track")
+    def can_handle(self, action: Dict[str, Any], goal: str, app_lock: str) -> bool:
+        a = str(action.get("action", "")).strip().lower()
+        g = (goal or "").lower()
+        lock = (app_lock or "").lower()
+        if a in ("spotify.play_playlist", "spotify.search", "spotify.play", "spotify.pause", "spotify.next_track", "play_music"):
+            return True
+        if "spotify" in g or lock == "spotify":
+            return a in ("open_app", "focus_app", "press_hotkey", "type_text", "press_key")
+        return False
+    def execute(self, action: Dict[str, Any]) -> str:
+        a = str(action.get("action", "")).strip().lower()
+        if a == "spotify.play_playlist" or a == "spotify.search" or a == "play_music":
+            query = str(action.get("query") or action.get("playlist") or "").strip()
+            self._ensure_app("Spotify")
+            self._hotkey(["command", "k"])
+            if query:
+                self._type(query)
+                self._key("return")
+            return "Driver executed: Spotify search/play"
+        if a == "spotify.play":
+            self._ensure_app("Spotify")
+            self._key("space")
+            return "Driver executed: Spotify play/pause"
+        if a == "spotify.pause":
+            self._ensure_app("Spotify")
+            self._key("space")
+            return "Driver executed: Spotify play/pause"
+        if a == "spotify.next_track":
+            self._ensure_app("Spotify")
+            self._hotkey(["command", "right"])
+            return "Driver executed: Spotify next track"
+        return "Driver executed: Spotify"
+
+class SafariDriver(AppDriver):
+    app_name = "Safari"
+    def supported_actions(self) -> Tuple[str, ...]:
+        return ("safari.open_url", "safari.search", "safari.new_tab", "safari.close_tab", "safari.reload")
+    def can_handle(self, action: Dict[str, Any], goal: str, app_lock: str) -> bool:
+        a = str(action.get("action", "")).strip().lower()
+        g = (goal or "").lower()
+        lock = (app_lock or "").lower()
+        if a.startswith("safari."):
+            return True
+        if "safari" in g or lock == "safari":
+            return a in ("open_url", "press_hotkey", "type_text", "press_key")
+        return False
+    def execute(self, action: Dict[str, Any]) -> str:
+        a = str(action.get("action", "")).strip().lower()
+        self._ensure_app("Safari")
+        if a == "safari.open_url":
+            url = str(action.get("url") or "").strip()
+            self._hotkey(["command", "l"])
+            self._type(url)
+            self._key("return")
+            return "Driver executed: Safari open_url"
+        if a == "safari.search":
+            q = str(action.get("query") or "").strip()
+            self._hotkey(["command", "l"])
+            self._type(q)
+            self._key("return")
+            return "Driver executed: Safari search"
+        if a == "safari.new_tab":
+            self._hotkey(["command", "t"])
+            return "Driver executed: Safari new_tab"
+        if a == "safari.close_tab":
+            self._hotkey(["command", "w"])
+            return "Driver executed: Safari close_tab"
+        if a == "safari.reload":
+            self._hotkey(["command", "r"])
+            return "Driver executed: Safari reload"
+        return "Driver executed: Safari"
+
+class ChromeDriver(AppDriver):
+    app_name = "Google Chrome"
+    def supported_actions(self) -> Tuple[str, ...]:
+        return ("chrome.open_url", "chrome.search", "chrome.new_tab", "chrome.close_tab", "chrome.reload")
+    def can_handle(self, action: Dict[str, Any], goal: str, app_lock: str) -> bool:
+        a = str(action.get("action", "")).strip().lower()
+        g = (goal or "").lower()
+        lock = (app_lock or "").lower()
+        if a.startswith("chrome."):
+            return True
+        if "chrome" in g or lock in ("chrome", "google chrome"):
+            return a in ("open_url", "press_hotkey", "type_text", "press_key")
+        return False
+    def execute(self, action: Dict[str, Any]) -> str:
+        a = str(action.get("action", "")).strip().lower()
+        self._ensure_app("Google Chrome")
+        if a == "chrome.open_url":
+            url = str(action.get("url") or "").strip()
+            self._hotkey(["command", "l"])
+            self._type(url)
+            self._key("return")
+            return "Driver executed: Chrome open_url"
+        if a == "chrome.search":
+            q = str(action.get("query") or "").strip()
+            self._hotkey(["command", "l"])
+            self._type(q)
+            self._key("return")
+            return "Driver executed: Chrome search"
+        if a == "chrome.new_tab":
+            self._hotkey(["command", "t"])
+            return "Driver executed: Chrome new_tab"
+        if a == "chrome.close_tab":
+            self._hotkey(["command", "w"])
+            return "Driver executed: Chrome close_tab"
+        if a == "chrome.reload":
+            self._hotkey(["command", "r"])
+            return "Driver executed: Chrome reload"
+        return "Driver executed: Chrome"
+
+class FinderDriver(AppDriver):
+    app_name = "Finder"
+    def supported_actions(self) -> Tuple[str, ...]:
+        return ("finder.open_path", "finder.search", "finder.new_window", "finder.reveal_file")
+    def can_handle(self, action: Dict[str, Any], goal: str, app_lock: str) -> bool:
+        a = str(action.get("action", "")).strip().lower()
+        g = (goal or "").lower()
+        lock = (app_lock or "").lower()
+        if a.startswith("finder."):
+            return True
+        if "finder" in g or lock == "finder":
+            return a in ("open_file", "press_hotkey", "type_text", "press_key")
+        return False
+    def execute(self, action: Dict[str, Any]) -> str:
+        a = str(action.get("action", "")).strip().lower()
+        self._ensure_app("Finder")
+        if a == "finder.open_path":
+            path = str(action.get("path") or "").strip()
+            self._hotkey(["command", "shift", "g"])
+            self._type(path)
+            self._key("return")
+            return "Driver executed: Finder open_path"
+        if a == "finder.search":
+            q = str(action.get("query") or "").strip()
+            self._hotkey(["command", "f"])
+            self._type(q)
+            self._key("return")
+            return "Driver executed: Finder search"
+        if a == "finder.new_window":
+            self._hotkey(["command", "n"])
+            return "Driver executed: Finder new_window"
+        if a == "finder.reveal_file":
+            path = str(action.get("path") or "").strip()
+            if path:
+                _ = self._do({"action": "open_file", "path": path})
+            return "Driver executed: Finder reveal_file"
+        return "Driver executed: Finder"
+
+class NotesDriver(AppDriver):
+    app_name = "Notes"
+    def supported_actions(self) -> Tuple[str, ...]:
+        return ("notes.create_note", "notes.search_notes", "notes.append_note")
+    def can_handle(self, action: Dict[str, Any], goal: str, app_lock: str) -> bool:
+        a = str(action.get("action", "")).strip().lower()
+        g = (goal or "").lower()
+        lock = (app_lock or "").lower()
+        if a.startswith("notes."):
+            return True
+        if "notes" in g or lock == "notes":
+            return a in ("press_hotkey", "type_text", "press_key")
+        return False
+    def execute(self, action: Dict[str, Any]) -> str:
+        a = str(action.get("action", "")).strip().lower()
+        self._ensure_app("Notes")
+        if a == "notes.create_note":
+            text = str(action.get("text") or "").strip()
+            self._hotkey(["command", "n"])
+            if text:
+                self._type(text)
+            return "Driver executed: Notes create_note"
+        if a == "notes.search_notes":
+            q = str(action.get("query") or "").strip()
+            self._hotkey(["command", "f"])
+            self._type(q)
+            self._key("return")
+            return "Driver executed: Notes search_notes"
+        if a == "notes.append_note":
+            text = str(action.get("text") or "").strip()
+            if text:
+                self._type(text)
+            return "Driver executed: Notes append_note"
+        return "Driver executed: Notes"
+
+class CalendarDriver(AppDriver):
+    app_name = "Calendar"
+    def supported_actions(self) -> Tuple[str, ...]:
+        return ("calendar.create_event",)
+    def can_handle(self, action: Dict[str, Any], goal: str, app_lock: str) -> bool:
+        a = str(action.get("action", "")).strip().lower()
+        g = (goal or "").lower()
+        lock = (app_lock or "").lower()
+        if a.startswith("calendar."):
+            return True
+        if "calendar" in g or lock == "calendar":
+            return a in ("press_hotkey", "type_text", "press_key")
+        return False
+    def execute(self, action: Dict[str, Any]) -> str:
+        self._ensure_app("Calendar")
+        a = str(action.get("action", "")).strip().lower()
+        if a == "calendar.create_event":
+            title = str(action.get("title") or "").strip()
+            date = str(action.get("date") or "").strip()
+            time_str = str(action.get("time") or "").strip()
+            self._hotkey(["command", "n"])
+            text = title
+            if date or time_str:
+                text = f"{title} {date} {time_str}".strip()
+            if text:
+                self._type(text)
+                self._key("return")
+            return "Driver executed: Calendar create_event"
+        return "Driver executed: Calendar"
+
+class RemindersDriver(AppDriver):
+    app_name = "Reminders"
+    def supported_actions(self) -> Tuple[str, ...]:
+        return ("reminders.add_reminder",)
+    def can_handle(self, action: Dict[str, Any], goal: str, app_lock: str) -> bool:
+        a = str(action.get("action", "")).strip().lower()
+        g = (goal or "").lower()
+        lock = (app_lock or "").lower()
+        if a.startswith("reminders."):
+            return True
+        if "reminders" in g or lock == "reminders":
+            return a in ("press_hotkey", "type_text", "press_key")
+        return False
+    def execute(self, action: Dict[str, Any]) -> str:
+        self._ensure_app("Reminders")
+        a = str(action.get("action", "")).strip().lower()
+        if a == "reminders.add_reminder":
+            text = str(action.get("text") or action.get("title") or "").strip()
+            self._hotkey(["command", "n"])
+            if text:
+                self._type(text)
+                self._key("return")
+            return "Driver executed: Reminders add_reminder"
+        return "Driver executed: Reminders"
+
+class MailDriver(AppDriver):
+    app_name = "Mail"
+    def supported_actions(self) -> Tuple[str, ...]:
+        return ("mail.compose",)
+    def can_handle(self, action: Dict[str, Any], goal: str, app_lock: str) -> bool:
+        a = str(action.get("action", "")).strip().lower()
+        g = (goal or "").lower()
+        lock = (app_lock or "").lower()
+        if a.startswith("mail."):
+            return True
+        if "mail" in g or lock == "mail":
+            return a in ("press_hotkey", "type_text", "press_key")
+        return False
+    def execute(self, action: Dict[str, Any]) -> str:
+        self._ensure_app("Mail")
+        a = str(action.get("action", "")).strip().lower()
+        if a == "mail.compose":
+            to = str(action.get("to") or "").strip()
+            subject = str(action.get("subject") or "").strip()
+            body = str(action.get("body") or "").strip()
+            self._hotkey(["command", "n"])
+            if to:
+                self._type(to)
+            self._key("tab")
+            if subject:
+                self._type(subject)
+            self._key("tab")
+            if body:
+                self._type(body)
+            if bool(action.get("send")):
+                self._hotkey(["command", "shift", "d"])
+            return "Driver executed: Mail compose"
+        return "Driver executed: Mail"
+
+class MessagesDriver(AppDriver):
+    app_name = "Messages"
+    def supported_actions(self) -> Tuple[str, ...]:
+        return ("messages.send",)
+    def can_handle(self, action: Dict[str, Any], goal: str, app_lock: str) -> bool:
+        a = str(action.get("action", "")).strip().lower()
+        g = (goal or "").lower()
+        lock = (app_lock or "").lower()
+        if a.startswith("messages."):
+            return True
+        if "messages" in g or lock == "messages":
+            return a in ("press_hotkey", "type_text", "press_key")
+        return False
+    def execute(self, action: Dict[str, Any]) -> str:
+        self._ensure_app("Messages")
+        a = str(action.get("action", "")).strip().lower()
+        if a == "messages.send":
+            to = str(action.get("to") or "").strip()
+            text = str(action.get("text") or "").strip()
+            self._hotkey(["command", "n"])
+            if to:
+                self._type(to)
+                self._key("return")
+            self._key("tab")
+            if text:
+                self._type(text)
+                self._key("return")
+            return "Driver executed: Messages send"
+        return "Driver executed: Messages"
+
+class TerminalDriver(AppDriver):
+    app_name = "Terminal"
+    def supported_actions(self) -> Tuple[str, ...]:
+        return ("terminal.run",)
+    def can_handle(self, action: Dict[str, Any], goal: str, app_lock: str) -> bool:
+        a = str(action.get("action", "")).strip().lower()
+        g = (goal or "").lower()
+        lock = (app_lock or "").lower()
+        if a.startswith("terminal."):
+            return True
+        if "terminal" in g or lock == "terminal":
+            return a in ("press_hotkey", "type_text", "press_key")
+        return False
+    def execute(self, action: Dict[str, Any]) -> str:
+        self._ensure_app("Terminal")
+        a = str(action.get("action", "")).strip().lower()
+        if a == "terminal.run":
+            cmd_text = str(action.get("command") or "").strip()
+            if cmd_text:
+                self._type(cmd_text)
+                self._key("return")
+            return "Driver executed: Terminal run"
+        return "Driver executed: Terminal"
+
+class SystemSettingsDriver(AppDriver):
+    app_name = "System Settings"
+    def supported_actions(self) -> Tuple[str, ...]:
+        return ("settings.open", "settings.search")
+    def can_handle(self, action: Dict[str, Any], goal: str, app_lock: str) -> bool:
+        a = str(action.get("action", "")).strip().lower()
+        g = (goal or "").lower()
+        lock = (app_lock or "").lower()
+        if a.startswith("settings."):
+            return True
+        if "system settings" in g or "settings" in g or lock in ("system settings", "settings"):
+            return a in ("press_hotkey", "type_text", "press_key")
+        return False
+    def execute(self, action: Dict[str, Any]) -> str:
+        self._ensure_app("System Settings")
+        a = str(action.get("action", "")).strip().lower()
+        if a in ("settings.open", "settings.search"):
+            q = str(action.get("query") or action.get("name") or "").strip()
+            if q:
+                self._hotkey(["command", "f"])
+                self._type(q)
+                self._key("return")
+            return "Driver executed: System Settings search"
+        return "Driver executed: System Settings"
+
+class PreviewDriver(AppDriver):
+    app_name = "Preview"
+    def supported_actions(self) -> Tuple[str, ...]:
+        return ("preview.open_file",)
+    def can_handle(self, action: Dict[str, Any], goal: str, app_lock: str) -> bool:
+        a = str(action.get("action", "")).strip().lower()
+        if a.startswith("preview."):
+            return True
+        return False
+    def execute(self, action: Dict[str, Any]) -> str:
+        a = str(action.get("action", "")).strip().lower()
+        if a == "preview.open_file":
+            path = str(action.get("path") or "").strip()
+            if path:
+                _ = self._do({"action": "open_file", "path": path})
+            return "Driver executed: Preview open_file"
+        return "Driver executed: Preview"
+
+class PhotosDriver(AppDriver):
+    app_name = "Photos"
+    def supported_actions(self) -> Tuple[str, ...]:
+        return ("photos.search",)
+    def can_handle(self, action: Dict[str, Any], goal: str, app_lock: str) -> bool:
+        a = str(action.get("action", "")).strip().lower()
+        g = (goal or "").lower()
+        lock = (app_lock or "").lower()
+        if a.startswith("photos."):
+            return True
+        if "photos" in g or lock == "photos":
+            return a in ("press_hotkey", "type_text", "press_key")
+        return False
+    def execute(self, action: Dict[str, Any]) -> str:
+        self._ensure_app("Photos")
+        a = str(action.get("action", "")).strip().lower()
+        if a == "photos.search":
+            q = str(action.get("query") or "").strip()
+            if q:
+                self._hotkey(["command", "f"])
+                self._type(q)
+                self._key("return")
+            return "Driver executed: Photos search"
+        return "Driver executed: Photos"
+
+class VSCodeDriver(AppDriver):
+    app_name = "Visual Studio Code"
+    def supported_actions(self) -> Tuple[str, ...]:
+        return ("vscode.quick_open", "vscode.search", "vscode.new_file")
+    def can_handle(self, action: Dict[str, Any], goal: str, app_lock: str) -> bool:
+        a = str(action.get("action", "")).strip().lower()
+        g = (goal or "").lower()
+        lock = (app_lock or "").lower()
+        if a.startswith("vscode."):
+            return True
+        if "vscode" in g or "visual studio code" in g or lock in ("vscode", "visual studio code"):
+            return a in ("press_hotkey", "type_text", "press_key")
+        return False
+    def execute(self, action: Dict[str, Any]) -> str:
+        self._ensure_app("Visual Studio Code")
+        a = str(action.get("action", "")).strip().lower()
+        if a == "vscode.quick_open":
+            q = str(action.get("query") or "").strip()
+            self._hotkey(["command", "p"])
+            if q:
+                self._type(q)
+                self._key("return")
+            return "Driver executed: VSCode quick_open"
+        if a == "vscode.search":
+            q = str(action.get("query") or "").strip()
+            self._hotkey(["command", "shift", "f"])
+            if q:
+                self._type(q)
+                self._key("return")
+            return "Driver executed: VSCode search"
+        if a == "vscode.new_file":
+            self._hotkey(["command", "n"])
+            return "Driver executed: VSCode new_file"
+        return "Driver executed: VSCode"
+
+class XcodeDriver(AppDriver):
+    app_name = "Xcode"
+    def supported_actions(self) -> Tuple[str, ...]:
+        return ("xcode.search",)
+    def can_handle(self, action: Dict[str, Any], goal: str, app_lock: str) -> bool:
+        a = str(action.get("action", "")).strip().lower()
+        g = (goal or "").lower()
+        lock = (app_lock or "").lower()
+        if a.startswith("xcode."):
+            return True
+        if "xcode" in g or lock == "xcode":
+            return a in ("press_hotkey", "type_text", "press_key")
+        return False
+    def execute(self, action: Dict[str, Any]) -> str:
+        self._ensure_app("Xcode")
+        a = str(action.get("action", "")).strip().lower()
+        if a == "xcode.search":
+            q = str(action.get("query") or "").strip()
+            self._hotkey(["command", "shift", "f"])
+            if q:
+                self._type(q)
+                self._key("return")
+            return "Driver executed: Xcode search"
+        return "Driver executed: Xcode"
+
+class SlackDriver(AppDriver):
+    app_name = "Slack"
+    def supported_actions(self) -> Tuple[str, ...]:
+        return ("slack.search", "slack.message")
+    def can_handle(self, action: Dict[str, Any], goal: str, app_lock: str) -> bool:
+        a = str(action.get("action", "")).strip().lower()
+        g = (goal or "").lower()
+        lock = (app_lock or "").lower()
+        if a.startswith("slack."):
+            return True
+        if "slack" in g or lock == "slack":
+            return a in ("press_hotkey", "type_text", "press_key")
+        return False
+    def execute(self, action: Dict[str, Any]) -> str:
+        self._ensure_app("Slack")
+        a = str(action.get("action", "")).strip().lower()
+        if a == "slack.search":
+            q = str(action.get("query") or "").strip()
+            self._hotkey(["command", "k"])
+            if q:
+                self._type(q)
+                self._key("return")
+            return "Driver executed: Slack search"
+        if a == "slack.message":
+            to = str(action.get("to") or "").strip()
+            text = str(action.get("text") or "").strip()
+            self._hotkey(["command", "k"])
+            if to:
+                self._type(to)
+                self._key("return")
+            if text:
+                self._type(text)
+                self._key("return")
+            return "Driver executed: Slack message"
+        return "Driver executed: Slack"
+
+class TeamsDriver(AppDriver):
+    app_name = "Microsoft Teams"
+    def supported_actions(self) -> Tuple[str, ...]:
+        return ("teams.search", "teams.message")
+    def can_handle(self, action: Dict[str, Any], goal: str, app_lock: str) -> bool:
+        a = str(action.get("action", "")).strip().lower()
+        g = (goal or "").lower()
+        lock = (app_lock or "").lower()
+        if a.startswith("teams."):
+            return True
+        if "teams" in g or lock == "teams":
+            return a in ("press_hotkey", "type_text", "press_key")
+        return False
+    def execute(self, action: Dict[str, Any]) -> str:
+        self._ensure_app("Microsoft Teams")
+        a = str(action.get("action", "")).strip().lower()
+        if a == "teams.search":
+            q = str(action.get("query") or "").strip()
+            self._hotkey(["command", "k"])
+            if q:
+                self._type(q)
+                self._key("return")
+            return "Driver executed: Teams search"
+        if a == "teams.message":
+            to = str(action.get("to") or "").strip()
+            text = str(action.get("text") or "").strip()
+            self._hotkey(["command", "k"])
+            if to:
+                self._type(to)
+                self._key("return")
+            if text:
+                self._type(text)
+                self._key("return")
+            return "Driver executed: Teams message"
+        return "Driver executed: Teams"
+
+class ContactsDriver(AppDriver):
+    app_name = "Contacts"
+    def supported_actions(self) -> Tuple[str, ...]:
+        return ("contacts.search",)
+    def can_handle(self, action: Dict[str, Any], goal: str, app_lock: str) -> bool:
+        a = str(action.get("action", "")).strip().lower()
+        g = (goal or "").lower()
+        lock = (app_lock or "").lower()
+        if a.startswith("contacts."):
+            return True
+        if "contacts" in g or lock == "contacts":
+            return a in ("press_hotkey", "type_text", "press_key")
+        return False
+    def execute(self, action: Dict[str, Any]) -> str:
+        self._ensure_app("Contacts")
+        a = str(action.get("action", "")).strip().lower()
+        if a == "contacts.search":
+            q = str(action.get("query") or "").strip()
+            self._hotkey(["command", "f"])
+            if q:
+                self._type(q)
+                self._key("return")
+            return "Driver executed: Contacts search"
+        return "Driver executed: Contacts"
+
+class DriverRouter:
+    def __init__(self, parent: "TaskAgent") -> None:
+        self._p = parent
+        self._drivers: List[AppDriver] = [
+            FinderDriver(parent),
+            SafariDriver(parent),
+            ChromeDriver(parent),
+            VSCodeDriver(parent),
+            XcodeDriver(parent),
+            MailDriver(parent),
+            MessagesDriver(parent),
+            CalendarDriver(parent),
+            NotesDriver(parent),
+            RemindersDriver(parent),
+            ContactsDriver(parent),
+            PhotosDriver(parent),
+            PreviewDriver(parent),
+            SystemSettingsDriver(parent),
+            TerminalDriver(parent),
+            SpotifyDriver(parent),
+        ]
+    def list_actions(self) -> List[str]:
+        actions: List[str] = []
+        for d in self._drivers:
+            try:
+                actions.extend(list(d.supported_actions()))
+            except Exception:
+                pass
+        return sorted(set(a for a in actions if a))
+    def supports(self, action: Dict[str, Any], goal: str, app_lock: str) -> bool:
+        for d in self._drivers:
+            if d.can_handle(action, goal, app_lock):
+                return True
+        return False
+    def execute(self, action: Dict[str, Any], goal: str, app_lock: str) -> str:
+        for d in self._drivers:
+            if d.can_handle(action, goal, app_lock):
+                return d.execute(action)
+        cmd = self._p._translate_to_dispatcher_command(action)
+        if cmd is not None:
+            return self._p._execute(cmd)
+        return self._p._handle_agent_action(action)
+
+class ExecutionAgent:
+    def __init__(self, parent: "TaskAgent") -> None:
+        self._p = parent
+    def execute(self, parsed: Dict[str, Any]) -> Tuple[str, Optional[Dict[str, Any]]]:
+        goal = getattr(self._p, "_current_goal", "")
+        lock = getattr(self._p, "_target_app_lock", "")
+        if self._p._driver_router.supports(parsed, goal, lock):
+            res = self._p._driver_router.execute(parsed, goal, lock)
+            return res, None
+        cmd = self._p._translate_to_dispatcher_command(parsed)
+        if cmd is not None:
+            res = self._p._execute(cmd)
+            return res, cmd
+        res = self._p._handle_agent_action(parsed)
+        return res, None
+
+class VerifierAgent:
+    def __init__(self, parent: "TaskAgent") -> None:
+        self._p = parent
+    def verify(self, prev_state: ScreenState, parsed: Dict[str, Any], action_result: str, dispatcher_cmd: Optional[Dict[str, Any]]) -> Tuple[bool, str, Optional[ScreenState], float]:
+        try:
+            new_state = self._p._screen_capture.capture_lightweight()
+        except Exception:
+            new_state = None
+        if new_state is None:
+            return False, action_result, None, 0.0
+        delta = self._p._screen_change_confidence(prev_state, new_state)
+        conf = self._p._compute_action_confidence(prev_state, new_state, parsed, action_result, delta)
+        if conf < 0.5:
+            if WAIT_CONDITIONS_AVAILABLE and dispatcher_cmd is not None:
+                try:
+                    retry_res = retry_action(lambda: self._p._execute(dispatcher_cmd), attempts=1, delay=0.6)
+                except Exception:
+                    retry_res = action_result
+                try:
+                    new_state2 = self._p._screen_capture.capture_lightweight()
+                    delta2 = self._p._screen_change_confidence(prev_state, new_state2)
+                    conf2 = self._p._compute_action_confidence(prev_state, new_state2, parsed, str(retry_res), delta2)
+                    if conf2 >= 0.5:
+                        self._p._update_ui_cache_from_state(parsed, new_state2)
+                        return True, str(retry_res), new_state2, conf2
+                except Exception:
+                    pass
+            return False, f"{action_result} (Low confidence={conf:.2f})", new_state, conf
+        self._p._update_ui_cache_from_state(parsed, new_state)
+        return True, action_result, new_state, conf
 
 class TaskAgent:
     """
@@ -480,10 +1190,16 @@ class TaskAgent:
         self._stuck_recovery_attempted = False
         self._target_app_lock = self._extract_primary_app(goal)
         self._last_action_time = 0.0
+        self._ui_cache: Dict[str, Dict[str, Tuple[int, int, float]]] = {}
 
         self._emit_event("task_agent_started", {"goal": goal})
 
         action_success = False  # initialize before loop to avoid reference-before-assignment
+        planner_agent = PlannerAgent(self)
+        exec_agent = ExecutionAgent(self)
+        verifier_agent = VerifierAgent(self)
+        self._driver_router = DriverRouter(self)
+        self._current_goal = goal
 
         for iteration in range(1, self._max_iterations + 1):
             step_start = time.time()
@@ -505,9 +1221,23 @@ class TaskAgent:
                 screen_state = self._observe()
             state_text = screen_state.to_prompt_context()
 
-            if iteration == 1 and DEFAULT_PLANNING_ENABLED and not self._planned_actions:
+            if (
+                iteration == 1
+                and self._target_app_lock
+                and (screen_state.app_name or "").strip().lower() in ("electron", "unknown", "")
+                and re.search(r"\bopen\s+" + re.escape(self._target_app_lock.lower()) + r"\b", (goal or "").lower())
+                and not self._planned_actions
+                and not self._completed_actions
+            ):
+                self._planned_actions = [
+                    {"action": "open_app", "application": self._target_app_lock},
+                    {"action": "wait_for_app", "app": self._target_app_lock, "timeout": 10},
+                    {"action": "screenshot"},
+                ]
+
+            if iteration == 1 and not self._planned_actions:
                 try:
-                    plan = self._generate_plan(goal, state_text)
+                    plan = planner_agent.generate_plan(goal, state_text)
                 except Exception:
                     plan = []
                 if plan:
@@ -531,6 +1261,8 @@ class TaskAgent:
                                 if nm:
                                     target_app = nm
                                     break
+                        if not target_app:
+                            target_app = self._target_app_lock or ""
                         if target_app:
                             try:
                                 focus_cmd = self._translate_to_dispatcher_command(
@@ -543,7 +1275,25 @@ class TaskAgent:
                                         wait_for_app(
                                             target_app,
                                             capture=self._screen_capture,
-                                            timeout=3.0,
+                                    timeout=8.0,
+                                            interval=0.5,
+                                        )
+                                    except Exception:
+                                        pass
+                            except Exception:
+                                pass
+                            try:
+                                open_cmd = self._translate_to_dispatcher_command(
+                                    {"action": "open_app", "application": target_app}
+                                )
+                                if open_cmd is not None:
+                                    self._execute(open_cmd)
+                                if WAIT_CONDITIONS_AVAILABLE:
+                                    try:
+                                        wait_for_app(
+                                            target_app,
+                                            capture=self._screen_capture,
+                                            timeout=8.0,
                                             interval=0.5,
                                         )
                                     except Exception:
@@ -618,7 +1368,11 @@ class TaskAgent:
                     llm_response = f'{{"action": "stuck", "reason": "LLM error: {exc}"}}'
                 parsed = self._parse_action(llm_response)
             if parsed is not None and parsed.get("action") not in ALLOWED_ACTIONS_SET:
-                parsed = None
+                try:
+                    if not self._driver_router.supports(parsed, goal, self._target_app_lock):
+                        parsed = None
+                except Exception:
+                    parsed = None
             if parsed is None:
                 parsed = self._attempt_repair_and_retry(
                     prev_response=llm_response,
@@ -737,6 +1491,16 @@ class TaskAgent:
                 )
                 # Phase 4: Store learned procedure for future replay
                 self._store_procedure(goal, result)
+                try:
+                    if PROCEDURE_MEMORY_AVAILABLE and self._procedure_memory is not None:
+                        self._procedure_memory.record_episode(
+                            goal=goal,
+                            steps_count=len([s for s in steps if s.success]),
+                            duration_ms=result.total_duration_ms,
+                            success=True,
+                        )
+                except Exception:
+                    pass
                 self._emit_event("task_agent_done", {"goal": goal, "summary": summary, "iterations": iteration})
                 return result
 
@@ -788,7 +1552,7 @@ class TaskAgent:
                                 wait_for_app(
                                     target_app_hint,
                                     capture=self._screen_capture,
-                                    timeout=6.0,
+                                    timeout=8.0,
                                     interval=0.5,
                                 )
                             except Exception:
@@ -803,8 +1567,15 @@ class TaskAgent:
             })
 
             action_result = ""
+            dispatcher_cmd: Optional[Dict[str, Any]] = None
+            timeline_snapshots: Dict[str, Any] = {}
+            try:
+                timeline_snapshots["before_action"] = screen_state.to_dict()
+            except Exception:
+                pass
             try:
                 parsed = self._ground_parameters(parsed, screen_state, goal)
+                parsed = self._apply_cached_click_override(parsed, screen_state)
                 if not self._is_action_semantically_relevant(goal, parsed):
                     reconsidered = self._request_reconsideration(
                         reason="The proposed action seems semantically unrelated to the goal. Reconsider.",
@@ -815,12 +1586,7 @@ class TaskAgent:
                     if reconsidered is not None:
                         parsed = reconsidered
                         action_name = parsed.get("action", action_name)
-                dispatcher_cmd = self._translate_to_dispatcher_command(parsed)
-                if dispatcher_cmd is not None:
-                    action_result = self._execute(dispatcher_cmd)
-                else:
-                    # Handle agent-specific actions (wait, screenshot)
-                    action_result = self._handle_agent_action(parsed)
+                action_result, dispatcher_cmd = exec_agent.execute(parsed)
             except Exception as exc:
                 action_result = f"Error executing action: {exc}"
             
@@ -833,11 +1599,15 @@ class TaskAgent:
                     action_result = heal_msg
             try:
                 if action_name in ("open_app", "focus_app", "open_url", "click_text", "click_icon", "click_at", "press_hotkey", "press_key", "scroll", "type_text"):
-                    new_state = self._screen_capture.capture_lightweight()
-                    conf_delta = self._screen_change_confidence(screen_state, new_state)
-                    if conf_delta < SCREEN_CHANGE_MIN_DELTA and action_success:
-                        action_success = False
-                        action_result = f"{action_result} (No meaningful screen change; conf_delta={conf_delta:.2f})"
+                    ok, result_text, verified_state, _conf = verifier_agent.verify(screen_state, parsed, action_result, dispatcher_cmd)
+                    action_success = ok
+                    action_result = result_text
+                    try:
+                        if verified_state is not None:
+                            key = "after_click" if action_name in ("click_text", "click_icon", "click_at") else "after_action"
+                            timeline_snapshots[key] = verified_state.to_dict()
+                    except Exception:
+                        pass
             except Exception:
                 pass
 
@@ -866,6 +1636,16 @@ class TaskAgent:
                         )
                         if focus_cmd is not None:
                             self._execute(focus_cmd)
+                        if WAIT_CONDITIONS_AVAILABLE:
+                            try:
+                                wait_for_app(
+                                    app_to_focus,
+                                    capture=self._screen_capture,
+                                    timeout=8.0,
+                                    interval=0.5,
+                                )
+                            except Exception:
+                                time.sleep(0.6)
                         # Also record focus_app as completed
                         focus_key = self._action_key({"action": "focus_app", "application": app_to_focus})
                         if focus_key:
@@ -907,6 +1687,7 @@ class TaskAgent:
                 success=action_success,
                 time=datetime.now().strftime("%H:%M:%S"),
                 duration_ms=(time.time() - step_start) * 1000,
+                timeline=timeline_snapshots,
             )
             steps.append(step)
 
@@ -949,9 +1730,27 @@ class TaskAgent:
                             )
                         except Exception:
                             time.sleep(1.2)
+                try:
+                    after_load_state = self._screen_capture.capture_lightweight()
+                    key = "after_load"
+                    try:
+                        steps[-1].timeline[key] = after_load_state.to_dict()
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
             else:
                 # Fallback: simple delay
                 time.sleep(self._step_delay)
+            
+            if not action_success and iteration < self._max_iterations:
+                try:
+                    replan = self._generate_plan(goal, state_text)
+                except Exception:
+                    replan = []
+                if replan:
+                    self._planned_actions = replan
+                    self._emit_event("task_agent_plan_regenerated", {"goal": goal, "steps_count": len(replan)})
 
         # Max iterations reached
         result = AgentResult(
@@ -963,6 +1762,16 @@ class TaskAgent:
             goal=goal,
         )
         self._emit_event("task_agent_max_iterations", {"goal": goal})
+        try:
+            if PROCEDURE_MEMORY_AVAILABLE and self._procedure_memory is not None:
+                self._procedure_memory.record_episode(
+                    goal=goal,
+                    steps_count=len([s for s in steps]),
+                    duration_ms=result.total_duration_ms,
+                    success=False,
+                )
+        except Exception:
+            pass
         return result
 
     # ------------------------------------------------------------------
@@ -1570,9 +2379,12 @@ class TaskAgent:
         if not result:
             return False
         lower = result.lower()
+        if "[✗]" in result:
+            return False
         fail_words = [
             "error", "failed", "denied", "not found", "unavailable",
             "couldn't", "could not", "unable", "unknown",
+            "timeout", "timed out",
         ]
         return not any(w in lower for w in fail_words)
 
@@ -1621,7 +2433,8 @@ class TaskAgent:
         return (
             "spotify", "safari", "google chrome", "chrome", "firefox",
             "finder", "mail", "photos", "messages", "slack", "teams",
-            "notes", "calendar", "xcode", "terminal", "vscode", "visual studio code",
+            "notes", "calendar", "reminders", "contacts", "system settings", "preview",
+            "xcode", "terminal", "vscode", "visual studio code",
             "youtube",
         )
 
@@ -1643,6 +2456,17 @@ class TaskAgent:
         if not self._target_app_lock:
             return False
         action = parsed.get("action", "")
+        if isinstance(action, str) and "." in action:
+            prefix = action.split(".", 1)[0].strip().lower()
+            implied = prefix
+            if implied == "chrome":
+                implied = "google chrome"
+            if implied == "settings":
+                implied = "system settings"
+            if implied and implied != self._target_app_lock.lower():
+                if implied in (goal or "").lower():
+                    return False
+                return True
         if action in ("open_app", "focus_app", "close_app", "wait_for_app", "assert_app", "play_music", "stop_music"):
             app = parsed.get("application") or parsed.get("app") or ""
             if app and app.lower() != self._target_app_lock.lower():
@@ -1657,9 +2481,15 @@ class TaskAgent:
 
     def _attempt_repair_and_retry(self, prev_response: str, goal: str, history: str, screen_state_text: str) -> Optional[Dict[str, Any]]:
         for _ in range(REPAIR_MAX_ATTEMPTS):
+            driver_actions: List[str] = []
+            try:
+                driver_actions = self._driver_router.list_actions()
+            except Exception:
+                driver_actions = []
             repair_prompt = (
                 "Your previous response violated the strict JSON action schema.\n"
                 f"Valid action types are: {sorted(ALLOWED_ACTIONS_SET)}\n"
+                f"Driver action types are also allowed: {driver_actions[:30]}\n"
                 'Return ONLY a single JSON object with an "action" field and required parameters. No markdown.\n'
                 f"Previous invalid response:\n{prev_response}\n"
                 "Reissue a corrected JSON now."
@@ -1669,18 +2499,30 @@ class TaskAgent:
             except Exception:
                 candidate = ""
             parsed = self._parse_action(candidate)
-            if parsed is not None and parsed.get("action") in ALLOWED_ACTIONS_SET:
-                return parsed
+            if parsed is not None:
+                if parsed.get("action") in ALLOWED_ACTIONS_SET:
+                    return parsed
+                try:
+                    if self._driver_router.supports(parsed, goal, self._target_app_lock):
+                        return parsed
+                except Exception:
+                    pass
             prev_response = candidate
         return None
 
     def _request_reconsideration(self, reason: str, goal: str, history: str, screen_state_text: str) -> Optional[Dict[str, Any]]:
+        driver_actions: List[str] = []
+        try:
+            driver_actions = self._driver_router.list_actions()
+        except Exception:
+            driver_actions = []
         prompt = (
             f"{reason}\n"
             f"Goal: {goal}\n"
             f"Context:\n{screen_state_text}\n"
             f"History:\n{history}\n"
             f"Valid action types: {sorted(ALLOWED_ACTIONS_SET)}\n"
+            f"Driver action types also allowed: {driver_actions[:30]}\n"
             'Return ONLY a JSON object with an "action" and required parameters.'
         )
         try:
@@ -1688,8 +2530,14 @@ class TaskAgent:
         except Exception:
             resp = ""
         parsed = self._parse_action(resp)
-        if parsed is not None and parsed.get("action") in ALLOWED_ACTIONS_SET:
-            return parsed
+        if parsed is not None:
+            if parsed.get("action") in ALLOWED_ACTIONS_SET:
+                return parsed
+            try:
+                if self._driver_router.supports(parsed, goal, self._target_app_lock):
+                    return parsed
+            except Exception:
+                pass
         return None
 
     def _is_action_semantically_relevant(self, goal: str, parsed: Dict[str, Any]) -> bool:
@@ -1733,6 +2581,24 @@ class TaskAgent:
                 parsed["application"] = self._target_app_lock
         return parsed
 
+    def _apply_cached_click_override(self, parsed: Dict[str, Any], state: ScreenState) -> Dict[str, Any]:
+        action = parsed.get("action", "")
+        app = (state.app_name or "").strip().lower()
+        if not app or app in ("electron", "unknown", ""):
+            return parsed
+        if action == "click_text":
+            key = str(parsed.get("text", "")).strip().lower()
+        elif action == "click_icon":
+            key = str(parsed.get("name", "")).strip().lower()
+        else:
+            return parsed
+        cache = self._ui_cache.get(app) or {}
+        if key and key in cache:
+            x, y, conf = cache[key]
+            if conf >= 0.2:
+                return {"action": "click_at", "x": int(x), "y": int(y)}
+        return parsed
+
     @staticmethod
     def _screen_change_confidence(prev: ScreenState, new: ScreenState) -> float:
         prev_set = set(prev.visible_text or [])
@@ -1743,6 +2609,63 @@ class TaskAgent:
         union = prev_set | new_set
         change_ratio = len(diff) / max(len(union), 1)
         return change_ratio
+
+    def _compute_action_confidence(self, prev: ScreenState, new: ScreenState, parsed: Dict[str, Any], action_result: str, change_delta: float) -> float:
+        score = 0.0
+        score += 0.4 * max(0.0, min(1.0, change_delta))
+        txt = ""
+        if parsed.get("action") == "click_text":
+            txt = str(parsed.get("text", "")).strip()
+        if txt:
+            ocr_match = 1.0 if any(t == txt for t in new.visible_text or []) else 0.0
+            score += 0.3 * ocr_match
+        expected = 0.0
+        act = parsed.get("action", "")
+        if act in ("open_app", "focus_app"):
+            app = str(parsed.get("application", "")).strip()
+            if app and app.lower() == (new.app_name or "").strip().lower():
+                expected = 1.0
+        score += 0.2 * expected
+        score += 0.1 * (1.0 if self._is_success(action_result) else 0.0)
+        return score
+
+    def _update_ui_cache_from_state(self, parsed: Dict[str, Any], state: ScreenState) -> None:
+        app = (state.app_name or "").strip().lower()
+        if not app:
+            return
+        action = parsed.get("action", "")
+        if action == "click_text":
+            key = str(parsed.get("text", "")).strip().lower()
+            if not key:
+                return
+            for elem in state.ui_elements or []:
+                tx = str(elem.get("text", "") or "").strip().lower()
+                if tx == key:
+                    x = int(elem.get("x", 0))
+                    y = int(elem.get("y", 0))
+                    conf = float(elem.get("confidence", 0.0))
+                    self._ui_cache.setdefault(app, {})[key] = (x, y, conf)
+                    return
+            for b in state.buttons or []:
+                if (b.text or "").strip().lower() == key:
+                    self._ui_cache.setdefault(app, {})[key] = (b.x, b.y, b.confidence)
+                    return
+        if action == "click_icon":
+            key = str(parsed.get("name", "")).strip().lower()
+            if not key:
+                return
+            for elem in state.ui_elements or []:
+                cls = str(elem.get("class") or elem.get("label") or "").strip().lower()
+                if cls == key:
+                    x = int(elem.get("x", 0))
+                    y = int(elem.get("y", 0))
+                    conf = float(elem.get("confidence", 0.0))
+                    self._ui_cache.setdefault(app, {})[key] = (x, y, conf)
+                    return
+            for ic in state.icons or []:
+                if (ic.name or "").strip().lower() == key:
+                    self._ui_cache.setdefault(app, {})[key] = (ic.x, ic.y, ic.confidence)
+                    return
 
     # ------------------------------------------------------------------
     # Phase 4 & 5: Procedure memory integration

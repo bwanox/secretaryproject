@@ -45,12 +45,54 @@ except Exception:
 
 
 @dataclass
+class UIButton:
+    text: str = ""
+    x: int = 0
+    y: int = 0
+    confidence: float = 0.0
+
+@dataclass
+class UIInput:
+    placeholder: str = ""
+    x: int = 0
+    y: int = 0
+    confidence: float = 0.0
+
+@dataclass
+class UIIcon:
+    name: str = ""
+    x: int = 0
+    y: int = 0
+    confidence: float = 0.0
+
+@dataclass
+class UIMenu:
+    label: str = ""
+    x: int = 0
+    y: int = 0
+    confidence: float = 0.0
+
+@dataclass
+class UIWindow:
+    title: str = ""
+    app: str = ""
+    x: int = 0
+    y: int = 0
+    width: int = 0
+    height: int = 0
+
+@dataclass
 class ScreenState:
     """Snapshot of the current screen state."""
     app_name: str = ""
     window_title: str = ""
     visible_text: List[str] = field(default_factory=list)
     ui_elements: List[Dict[str, Any]] = field(default_factory=list)
+    buttons: List[UIButton] = field(default_factory=list)
+    inputs: List[UIInput] = field(default_factory=list)
+    icons: List[UIIcon] = field(default_factory=list)
+    menus: List[UIMenu] = field(default_factory=list)
+    windows: List[UIWindow] = field(default_factory=list)
     screen_size: Tuple[int, int] = (0, 0)
     timestamp: float = 0.0
     ai_description: str = ""
@@ -71,7 +113,27 @@ class ScreenState:
             for t in truncated:
                 lines.append(f"  - \"{t}\"")
 
-        if self.ui_elements:
+        if self.buttons:
+            lines.append(f"Buttons ({len(self.buttons)}):")
+            for b in self.buttons[:12]:
+                lines.append(f"  - {b.text or '(unnamed)'} at ({b.x},{b.y}) conf={b.confidence:.0%}")
+        if self.inputs:
+            lines.append(f"Inputs ({len(self.inputs)}):")
+            for i in self.inputs[:12]:
+                lines.append(f"  - {i.placeholder or '(input)'} at ({i.x},{i.y}) conf={i.confidence:.0%}")
+        if self.icons:
+            lines.append(f"Icons ({len(self.icons)}):")
+            for ic in self.icons[:12]:
+                lines.append(f"  - {ic.name or '(icon)'} at ({ic.x},{ic.y}) conf={ic.confidence:.0%}")
+        if self.menus:
+            lines.append(f"Menus ({len(self.menus)}):")
+            for m in self.menus[:12]:
+                lines.append(f"  - {m.label or '(menu)'} at ({m.x},{m.y}) conf={m.confidence:.0%}")
+        if self.windows:
+            lines.append(f"Windows ({len(self.windows)}):")
+            for w in self.windows[:6]:
+                lines.append(f"  - {w.app or 'App'}: {w.title or '(untitled)'} size={w.width}x{w.height}")
+        elif self.ui_elements:
             lines.append(f"Detected UI Elements ({len(self.ui_elements)}):")
             for elem in self.ui_elements[:15]:
                 label = elem.get("label", elem.get("class", "element"))
@@ -91,6 +153,11 @@ class ScreenState:
             "window_title": self.window_title,
             "visible_text": self.visible_text[:50],
             "ui_elements": self.ui_elements[:20],
+            "buttons": [b.__dict__ for b in self.buttons[:20]],
+            "inputs": [i.__dict__ for i in self.inputs[:20]],
+            "icons": [ic.__dict__ for ic in self.icons[:20]],
+            "menus": [m.__dict__ for m in self.menus[:20]],
+            "windows": [w.__dict__ for w in self.windows[:10]],
             "screen_size": list(self.screen_size),
             "timestamp": self.timestamp,
             "ai_description": self.ai_description,
@@ -204,6 +271,7 @@ class ScreenStateCapture:
                 if self._enable_ai_description and state.screenshot_b64:
                     state.ai_description = self._describe_screen(state.screenshot_b64, screenshot.size)
 
+        self._populate_ui_model(state)
         return state
 
     def capture_lightweight(self) -> ScreenState:
@@ -378,9 +446,10 @@ class ScreenStateCapture:
                 cy = (y1 + y2) // 2
                 c = float(confs[idx]) if idx < len(confs) else 0.0
                 cls_id = int(cls_ids[idx]) if idx < len(cls_ids) else -1
-                label = names.get(cls_id, f"class_{cls_id}")
+                nm = str(names.get(cls_id, "element"))
                 elem: Dict[str, Any] = {
-                    "label": label,
+                    "class": nm,
+                    "label": nm,
                     "x": cx,
                     "y": cy,
                     "x1": x1,
@@ -406,6 +475,35 @@ class ScreenStateCapture:
             return elements
         except Exception:
             return []
+
+    def _populate_ui_model(self, state: ScreenState) -> None:
+        buttons: List[UIButton] = []
+        inputs: List[UIInput] = []
+        icons: List[UIIcon] = []
+        menus: List[UIMenu] = []
+        windows: List[UIWindow] = []
+        if state.app_name or state.window_title:
+            w = UIWindow(title=state.window_title, app=state.app_name, x=0, y=0, width=state.screen_size[0], height=state.screen_size[1])
+            windows.append(w)
+        for elem in state.ui_elements or []:
+            cls = str(elem.get("class") or elem.get("label") or "").lower()
+            tx = str(elem.get("text", "") or "").strip()
+            x = int(elem.get("x", 0))
+            y = int(elem.get("y", 0))
+            conf = float(elem.get("confidence", 0.0))
+            if "button" in cls or (tx and tx.lower() in ("play", "pause", "stop", "next", "previous")):
+                buttons.append(UIButton(text=tx or cls, x=x, y=y, confidence=conf))
+            elif "input" in cls or "textbox" in cls or "search" in cls or (tx and "search" in tx.lower()):
+                inputs.append(UIInput(placeholder=tx or cls, x=x, y=y, confidence=conf))
+            elif "menu" in cls:
+                menus.append(UIMenu(label=tx or cls, x=x, y=y, confidence=conf))
+            elif "icon" in cls or ("button" not in cls and tx == "" and cls):
+                icons.append(UIIcon(name=cls, x=x, y=y, confidence=conf))
+        state.buttons = buttons
+        state.inputs = inputs
+        state.icons = icons
+        state.menus = menus
+        state.windows = windows
 
     def _compress_screenshot(self, screenshot: Any) -> str:
         """Compress screenshot to base64 JPEG for LLM vision."""

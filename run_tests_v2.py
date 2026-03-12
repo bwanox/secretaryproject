@@ -41,8 +41,8 @@ try:
     
     # Step 7: procedure extraction 
     steps = [AgentStep(i+1, 's', 'r', parsed_action={'action':'click','target':'x'}, action_result='ok', success=True) for i in range(3)]
-    p = a._extract_procedure(steps, 'test')
-    results.append(f"PASS: procedure_extraction => {len(p['steps'])} steps")
+    p = a._extract_procedure(steps)
+    results.append(f"PASS: procedure_extraction => {len(p)} steps")
 
     # Step 8: service source check
     with open('app/gui/secretary_service.py') as f:

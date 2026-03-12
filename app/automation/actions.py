@@ -1,4 +1,4 @@
-from typing import List, Literal, Optional, Union
+from typing import Any, Dict, List, Literal, Optional, Union
 from pydantic import BaseModel, Field
 
 class BaseAction(BaseModel):
@@ -100,9 +100,14 @@ class Stuck(BaseAction):
     action: Literal["stuck"]
     reason: str = Field(..., description="Reason why the task cannot be completed")
 
+class DriverAction(BaseModel):
+    action: str
+    class Config:
+        extra = "allow"
+
 AutomationAction = Union[
     OpenApp, FocusApp, CloseApp, ClickText, ClickIcon, TypeText,
     PressKey, PressHotkey, Scroll, OpenUrl, PlayMusic, StopMusic,
     SetVolume, Wait, WaitForText, WaitForApp, WaitForChange,
-    AssertText, AssertApp, ClickAt, Screenshot, Done, Stuck
+    AssertText, AssertApp, ClickAt, Screenshot, Done, Stuck, DriverAction
 ]

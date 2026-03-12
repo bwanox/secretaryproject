@@ -44,16 +44,21 @@ except Exception as e:
 
 # Test 5: dedup
 try:
-    r = _deduplicate_text('Hello world Hello world')
-    assert 'Hello world' in r
+    r = _deduplicate_text(['Hello world', 'Hello world'])
+    assert 'Hello world' in r and len(r) == 1
     out.append("PASS dedup")
 except Exception as e:
     out.append(f"FAIL dedup: {e}")
 
 # Test 6: phrase grouping
 try:
-    r = _group_ocr_words_into_phrases('File Edit View')
-    assert isinstance(r, str)
+    r = _group_ocr_words_into_phrases({
+        "text": ["File", "Edit", "View"],
+        "conf": [90, 90, 90],
+        "line_num": [1, 1, 1],
+        "block_num": [1, 1, 1],
+    })
+    assert isinstance(r, list) and any("File" in p for p in r)
     out.append("PASS phrase_grouping")
 except Exception as e:
     out.append(f"FAIL phrase_grouping: {e}")
@@ -71,8 +76,8 @@ except Exception as e:
 try:
     a2 = TaskAgent.__new__(TaskAgent)
     steps = [AgentStep(i+1, 's', 'r', parsed_action={'action':'click','target':'x'}, action_result='ok', success=True) for i in range(3)]
-    p = a2._extract_procedure(steps, 'test goal')
-    assert p and len(p['steps']) == 3
+    p = a2._extract_procedure(steps)
+    assert p and len(p) == 3
     out.append("PASS procedure_extraction")
 except Exception as e:
     out.append(f"FAIL procedure_extraction: {e}")

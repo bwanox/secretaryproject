@@ -419,12 +419,35 @@ def extract_tags(goal: str) -> List[str]:
 
     return sorted(set(tags))
 
+def _embed_tokens(text: str) -> Dict[str, float]:
+    norm = normalize_goal(text)
+    toks = [t for t in norm.split() if t]
+    if not toks:
+        return {}
+    counts: Dict[str, float] = {}
+    for t in toks:
+        counts[t] = counts.get(t, 0.0) + 1.0
+    n = float(len(toks))
+    for k in list(counts.keys()):
+        counts[k] = counts[k] / n
+    return counts
+
+def _cosine_dict(a: Dict[str, float], b: Dict[str, float]) -> float:
+    if not a or not b:
+        return 0.0
+    inter = set(a.keys()) & set(b.keys())
+    num = sum(a[k] * b[k] for k in inter)
+    da = sum(v * v for v in a.values())
+    db = sum(v * v for v in b.values())
+    if da <= 0.0 or db <= 0.0:
+        return 0.0
+    return num / ((da ** 0.5) * (db ** 0.5))
+
 
 # ---------------------------------------------------------------------------
 # ProcedureMemory — Storage & Retrieval
 # ---------------------------------------------------------------------------
 
-class ProcedureMemory:
     """
     Persistent storage for learned automation procedures.
 
@@ -555,11 +578,13 @@ class ProcedureMemory:
 
         # Update index
         index = self._load_index()
+        embedding = _embed_tokens(proc.goal)
         index["procedures"][proc_id] = {
             "goal": proc.goal,
             "template": template,
             "tags": tags,
             "reliability": proc.reliability,
+            "embedding": embedding,
         }
         self._prune_index(index)
         self._save_index()
@@ -578,6 +603,24 @@ class ProcedureMemory:
             if proc_id in index.get("procedures", {}):
                 index["procedures"][proc_id]["reliability"] = proc.reliability
                 self._save_index()
+
+    def record_episode(self, goal: str, steps_count: int, duration_ms: float, success: bool) -> float:
+        index = self._load_index()
+        episodes = index.setdefault("episodes", [])
+        reward = (1.0 if success else 0.0) + max(0.0, 1.0 / (1.0 + (duration_ms / 10000.0))) + max(0.0, 1.0 / (1.0 + float(max(steps_count, 1))))
+        episodes.append({
+            "ts": datetime.utcnow().isoformat(),
+            "goal": normalize_goal(goal),
+            "raw_goal": goal,
+            "steps": int(steps_count),
+            "duration_ms": float(duration_ms),
+            "success": bool(success),
+            "reward": float(reward),
+        })
+        if len(episodes) > 300:
+            del episodes[: len(episodes) - 300]
+        self._save_index()
+        return reward
 
     # ------------------------------------------------------------------
     # Recall (Phase 4 — exact/fuzzy match)
@@ -609,13 +652,17 @@ class ProcedureMemory:
         best_match: Optional[RecallResult] = None
         best_sim = 0.0
 
+        query_emb = _embed_tokens(goal)
         for pid, meta in index.get("procedures", {}).items():
             stored_goal = meta.get("goal", "")
             reliability = float(meta.get("reliability", 0.5))
             if reliability < 0.3:
                 continue  # skip unreliable procedures
 
-            sim = goal_similarity(goal, stored_goal)
+            sim_text = goal_similarity(goal, stored_goal)
+            stored_emb = meta.get("embedding") or {}
+            sim_emb = _cosine_dict(query_emb, {str(k): float(v) for k, v in (stored_emb.items() if isinstance(stored_emb, dict) else {})})
+            sim = 0.6 * sim_emb + 0.4 * sim_text
 
             # Boost similarity if tags overlap
             stored_tags = set(meta.get("tags", []))
