@@ -2465,6 +2465,367 @@ class DesktopController:
         except Exception as e:
             return f"Error closing application '{clean_app}': {e}"
 
+    @staticmethod
+    def _parse_time_components(text: str) -> Tuple[int, int, bool]:
+        s = (text or "").strip()
+        m_ampm = re.search(r"\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b", s, flags=re.IGNORECASE)
+        if m_ampm:
+            hh = int(m_ampm.group(1))
+            mm = int(m_ampm.group(2) or "0")
+            ap = m_ampm.group(3).lower()
+            if hh == 12:
+                hh = 0
+            if ap == "pm":
+                hh += 12
+            return hh, mm, True
+        m_24 = re.search(r"\b(\d{1,2}):(\d{2})\b", s)
+        if m_24:
+            return int(m_24.group(1)), int(m_24.group(2)), True
+        m_hour = re.search(r"\bat\s+(\d{1,2})\b", s, flags=re.IGNORECASE)
+        if m_hour:
+            return int(m_hour.group(1)) % 24, 0, True
+        return 9, 0, False
+
+    @staticmethod
+    def _weekday_index(name: str) -> Optional[int]:
+        w = {
+            "monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3,
+            "friday": 4, "saturday": 5, "sunday": 6,
+            "mon": 0, "tue": 1, "tues": 1, "wed": 2, "thu": 3, "thur": 3, "thurs": 3,
+            "fri": 4, "sat": 5, "sun": 6,
+        }
+        key = (name or "").strip().lower()
+        return w.get(key)
+
+    @staticmethod
+    def _month_index(name: str) -> Optional[int]:
+        m = {
+            "january": 1, "february": 2, "march": 3, "april": 4, "may": 5, "june": 6,
+            "july": 7, "august": 8, "september": 9, "october": 10, "november": 11, "december": 12,
+            "jan": 1, "feb": 2, "mar": 3, "apr": 4, "jun": 6, "jul": 7, "aug": 8, "sep": 9, "sept": 9, "oct": 10, "nov": 11, "dec": 12,
+        }
+        key = (name or "").strip().lower()
+        return m.get(key)
+
+    @staticmethod
+    def _strip_ordinals(s: str) -> str:
+        return re.sub(r"\b(\d{1,2})(st|nd|rd|th)\b", r"\1", s, flags=re.IGNORECASE)
+
+    @classmethod
+    def _nlp_datetime_from_text(cls, text: str) -> Optional[datetime.datetime]:
+        now = datetime.datetime.now()
+        s = cls._strip_ordinals(text or "")
+        m_rel = re.search(r"\bin\s+(\d+)\s*(minute|minutes|hour|hours|day|days|week|weeks)\b", s, flags=re.IGNORECASE)
+        if m_rel:
+            n = int(m_rel.group(1))
+            unit = m_rel.group(2).lower()
+            if "minute" in unit:
+                return now + datetime.timedelta(minutes=n)
+            if "hour" in unit:
+                return now + datetime.timedelta(hours=n)
+            if "day" in unit:
+                return now + datetime.timedelta(days=n)
+            if "week" in unit:
+                return now + datetime.timedelta(weeks=n)
+        if re.search(r"\btoday\b", s, flags=re.IGNORECASE):
+            hh, mm, have = cls._parse_time_components(s)
+            base = datetime.datetime(now.year, now.month, now.day, hh, mm, 0)
+            if not have:
+                if base < now:
+                    base = base + datetime.timedelta(hours=1)
+            return base
+        if re.search(r"\btomorrow\b", s, flags=re.IGNORECASE):
+            hh, mm, _ = cls._parse_time_components(s)
+            base = now + datetime.timedelta(days=1)
+            return datetime.datetime(base.year, base.month, base.day, hh, mm, 0)
+        m_daft = re.search(r"\bday after tomorrow\b", s, flags=re.IGNORECASE)
+        if m_daft:
+            hh, mm, _ = cls._parse_time_components(s)
+            base = now + datetime.timedelta(days=2)
+            return datetime.datetime(base.year, base.month, base.day, hh, mm, 0)
+        m_wd = re.search(r"\b(next\s+)?(monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)\b", s, flags=re.IGNORECASE)
+        if m_wd:
+            next_flag = bool(m_wd.group(1))
+            wd = cls._weekday_index(m_wd.group(2))
+            if wd is not None:
+                hh, mm, _ = cls._parse_time_components(s)
+                days_ahead = wd - now.weekday()
+                if days_ahead <= 0 or next_flag:
+                    days_ahead += 7
+                base = now + datetime.timedelta(days=days_ahead)
+                return datetime.datetime(base.year, base.month, base.day, hh, mm, 0)
+        m_iso = re.search(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b", s)
+        if m_iso:
+            y = int(m_iso.group(1))
+            mo = int(m_iso.group(2))
+            d = int(m_iso.group(3))
+            hh, mm, _ = cls._parse_time_components(s)
+            try:
+                dt = datetime.datetime(y, mo, d, hh, mm, 0)
+                if dt < now:
+                    return dt
+                return dt
+            except Exception:
+                return None
+        m_slash = re.search(r"\b(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?\b", s)
+        if m_slash:
+            a = int(m_slash.group(1))
+            b = int(m_slash.group(2))
+            y = int(m_slash.group(3)) if m_slash.group(3) else now.year
+            mo = a
+            d = b
+            hh, mm, _ = cls._parse_time_components(s)
+            try:
+                dt = datetime.datetime(y, mo, d, hh, mm, 0)
+                if dt < now and not m_slash.group(3):
+                    dt = datetime.datetime(y + 1, mo, d, hh, mm, 0)
+                return dt
+            except Exception:
+                return None
+        m_month = re.search(r"\b([A-Za-z]{3,9})\s+(\d{1,2})(?:,\s*(\d{4}))?\b", s)
+        if m_month:
+            mo = cls._month_index(m_month.group(1))
+            d = int(m_month.group(2))
+            y = int(m_month.group(3)) if m_month.group(3) else now.year
+            if mo:
+                hh, mm, _ = cls._parse_time_components(s)
+                try:
+                    dt = datetime.datetime(y, mo, d, hh, mm, 0)
+                    if dt < now and not m_month.group(3):
+                        dt = datetime.datetime(y + 1, mo, d, hh, mm, 0)
+                    return dt
+                except Exception:
+                    return None
+        m_rev = re.search(r"\b(\d{1,2})\s+([A-Za-z]{3,9})(?:,\s*(\d{4}))?\b", s)
+        if m_rev:
+            d = int(m_rev.group(1))
+            mo = cls._month_index(m_rev.group(2))
+            y = int(m_rev.group(3)) if m_rev.group(3) else now.year
+            if mo:
+                hh, mm, _ = cls._parse_time_components(s)
+                try:
+                    dt = datetime.datetime(y, mo, d, hh, mm, 0)
+                    if dt < now and not m_rev.group(3):
+                        dt = datetime.datetime(y + 1, mo, d, hh, mm, 0)
+                    return dt
+                except Exception:
+                    return None
+        hh, mm, have = cls._parse_time_components(s)
+        if have:
+            base = datetime.datetime(now.year, now.month, now.day, hh, mm, 0)
+            if base < now:
+                base = base + datetime.timedelta(days=1)
+            return base
+        return None
+
+    def create_reminder(self, text: Optional[str]) -> str:
+        try:
+            if platform.system() != "Darwin":
+                return "Error: create_reminder is only supported on macOS."
+            t = (text or "").strip()
+            recurring_daily = bool(re.search(r"\b(daily|every\s+day|each\s+day|everyday)\b", t, flags=re.IGNORECASE))
+            m_weekly = re.search(
+                r"\bevery\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)\b",
+                t,
+                flags=re.IGNORECASE,
+            )
+            recurring_weekly = bool(m_weekly)
+            if (recurring_daily or recurring_weekly) and shutil.which("shortcuts"):
+                sc_name = "Create Recurring Reminder"
+                r = subprocess.run(["shortcuts", "run", sc_name, "-i", t], capture_output=True, text=True)
+                if r.returncode == 0:
+                    out = (r.stdout or "").strip()
+                    return out or "Recurring reminder created."
+            dt = self._nlp_datetime_from_text(t)
+            esc_name = t.replace('"', '\\"')
+            if dt:
+                datestr = dt.strftime("%B %d, %Y %I:%M:%S %p")
+                script = (
+                    'tell application "Reminders" '
+                    f'to make new reminder with properties {{name:"{esc_name}", due date:date "{datestr}"}}'
+                )
+            else:
+                script = f'tell application "Reminders" to make new reminder with properties {{name:"{esc_name}"}}'
+            r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+            if r.returncode == 0:
+                if recurring_daily or recurring_weekly:
+                    return "Reminder created (non-recurring: Shortcuts unavailable)."
+                return "Reminder created."
+            msg = (r.stderr or r.stdout or "").strip() or "unknown error"
+            return f"Error creating reminder: {msg}"
+        except Exception as e:
+            return f"Error creating reminder: {e}"
+
+    def create_calendar_event(self, text: Optional[str]) -> str:
+        try:
+            if platform.system() != "Darwin":
+                return "Error: create_calendar_event is only supported on macOS."
+            t = (text or "").strip()
+            recurring_daily = bool(re.search(r"\b(daily|every\s+day|each\s+day|everyday)\b", t, flags=re.IGNORECASE))
+            m_weekly = re.search(
+                r"\bevery\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)\b",
+                t,
+                flags=re.IGNORECASE,
+            )
+            target_weekday = self._weekday_index(m_weekly.group(1)) if m_weekly else None
+            weekdays_flag = bool(re.search(r"\b(every\s+weekday|weekdays|business\s+days)\b", t, flags=re.IGNORECASE))
+            m_monthly = re.search(r"\b(monthly|every\s+month|each\s+month)(?:\s+on\s+the\s+(\d{1,2})(?:st|nd|rd|th)?)?\b", t, flags=re.IGNORECASE)
+            monthly_flag = bool(m_monthly)
+            monthly_dom = int(m_monthly.group(2)) if (m_monthly and m_monthly.group(2)) else None
+            dt = self._nlp_datetime_from_text(t)
+            if target_weekday is not None and dt is not None:
+                delta = target_weekday - dt.weekday()
+                if delta <= 0:
+                    delta += 7
+                dt = dt + datetime.timedelta(days=delta)
+            if monthly_dom is not None:
+                now = datetime.datetime.now()
+                hh = dt.hour if dt else 9
+                mm = dt.minute if dt else 0
+                y, mo = now.year, now.month
+                import calendar as _cal
+                dim = _cal.monthrange(y, mo)[1]
+                dom = min(monthly_dom, dim)
+                candidate = datetime.datetime(y, mo, dom, hh, mm, 0)
+                if candidate <= now:
+                    if mo == 12:
+                        y += 1
+                        mo = 1
+                    else:
+                        mo += 1
+                    dim = _cal.monthrange(y, mo)[1]
+                    dom = min(monthly_dom, dim)
+                    candidate = datetime.datetime(y, mo, dom, hh, mm, 0)
+                dt = candidate
+            alert_seconds = None
+            m_alert = re.search(r"\b(\d+)\s*(minute|minutes|hour|hours)\s+before\b", t, flags=re.IGNORECASE)
+            if m_alert:
+                n = int(m_alert.group(1))
+                unit = m_alert.group(2).lower()
+                if "hour" in unit:
+                    alert_seconds = -(n * 3600)
+                else:
+                    alert_seconds = -(n * 60)
+            location = None
+            m_loc = re.search(r"(?:,\s*|\s+)at\s+([A-Za-z0-9 ,.'\-]+)$", t)
+            if m_loc:
+                tail = m_loc.group(1).strip()
+                if not re.search(r"\b(\d{1,2})(?::\d{2})?\s*(am|pm)?\b", tail, flags=re.IGNORECASE):
+                    location = tail
+            esc_summary = t.replace('"', '\\"')
+            if weekdays_flag:
+                now = datetime.datetime.now()
+                base_dt = dt or datetime.datetime(now.year, now.month, now.day, 9, 0, 0)
+                created = 0
+                errors = []
+                for wd in range(0, 5):
+                    delta = wd - base_dt.weekday()
+                    if delta <= 0:
+                        delta += 7
+                    start_dt = base_dt + datetime.timedelta(days=delta)
+                    start = start_dt.strftime("%B %d, %Y %I:%M:%S %p")
+                    end_dt = start_dt + datetime.timedelta(hours=1)
+                    ending = end_dt.strftime("%B %d, %Y %I:%M:%S %p")
+                    lines = [
+                        'tell application "Calendar"',
+                        'set cal to first calendar whose writable is true',
+                    ]
+                    prop_parts = [f'summary:"{esc_summary}"', f'start date:date "{start}"', f'end date:date "{ending}"']
+                    if location:
+                        esc_loc = location.replace('"', '\\"')
+                        prop_parts.append(f'location:"{esc_loc}"')
+                    props_str = "{ " + ", ".join(prop_parts) + " }"
+                    lines.append('set theEvent to make new event at end of events of cal with properties ' + props_str)
+                    lines.append('tell theEvent to make new recurrence rule at end of recurrence rules with properties {frequency:weekly, interval:1}')
+                    if alert_seconds is not None:
+                        lines.append(f'tell theEvent to make new display alarm at end of display alarms with properties {{trigger interval:{alert_seconds}}}')
+                    lines.append('end tell')
+                    script = "\n".join(lines)
+                    r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+                    if r.returncode == 0:
+                        created += 1
+                    else:
+                        errors.append((wd, (r.stderr or r.stdout or "").strip()))
+                if created == 5:
+                    return "Calendar weekday recurring events created."
+                if created > 0:
+                    return f"Calendar weekday events partially created ({created}/5)."
+                err = errors[0][1] if errors else "unknown error"
+                return f"Error creating weekday events: {err}"
+            if dt:
+                start = dt.strftime("%B %d, %Y %I:%M:%S %p")
+                end_dt = dt + datetime.timedelta(hours=1)
+                ending = end_dt.strftime("%B %d, %Y %I:%M:%S %p")
+                lines = [
+                    'tell application "Calendar"',
+                    'set cal to first calendar whose writable is true',
+                ]
+                prop_parts = [f'summary:"{esc_summary}"', f'start date:date "{start}"', f'end date:date "{ending}"']
+                if location:
+                    esc_loc = location.replace('"', '\\"')
+                    prop_parts.append(f'location:"{esc_loc}"')
+                props_str = "{ " + ", ".join(prop_parts) + " }"
+                lines.append('set theEvent to make new event at end of events of cal with properties ' + props_str)
+                if recurring_daily:
+                    lines.append('tell theEvent to make new recurrence rule at end of recurrence rules with properties {frequency:daily, interval:1}')
+                elif target_weekday is not None:
+                    lines.append('tell theEvent to make new recurrence rule at end of recurrence rules with properties {frequency:weekly, interval:1}')
+                elif monthly_flag:
+                    lines.append('tell theEvent to make new recurrence rule at end of recurrence rules with properties {frequency:monthly, interval:1}')
+                if alert_seconds is not None:
+                    lines.append(f'tell theEvent to make new display alarm at end of display alarms with properties {{trigger interval:{alert_seconds}}}')
+                lines.append('end tell')
+                script = "\n".join(lines)
+            else:
+                script = (
+                    'tell application "Calendar"\n'
+                    'set cal to first calendar whose writable is true\n'
+                    f'make new event at end of events of cal with properties {{summary:"{esc_summary}", start date:(current date) + 900, end date:(current date) + 4500}}\n'
+                    "end tell"
+                )
+            r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+            if r.returncode == 0:
+                if recurring_daily or target_weekday is not None:
+                    return "Calendar recurring event created."
+                return "Calendar event created."
+            msg = (r.stderr or r.stdout or "").strip() or "unknown error"
+            return f"Error creating calendar event: {msg}"
+        except Exception as e:
+            return f"Error creating calendar event: {e}"
+
+    def start_timer(self, duration: Optional[str]) -> str:
+        try:
+            if platform.system() != "Darwin":
+                return "Error: start_timer is only supported on macOS."
+            d = (duration or "").strip()
+            if not shutil.which("shortcuts"):
+                return "Error: Shortcuts CLI not found."
+            r = subprocess.run(["shortcuts", "run", "Start Timer", "-i", d], capture_output=True, text=True)
+            if r.returncode == 0:
+                out = (r.stdout or "").strip()
+                return out or "Timer started."
+            msg = (r.stderr or r.stdout or "").strip() or "unknown error"
+            return f"Error starting timer: {msg}"
+        except Exception as e:
+            return f"Error starting timer: {e}"
+
+    def get_weather(self, location: Optional[str]) -> str:
+        try:
+            if platform.system() != "Darwin":
+                return "Error: get_weather is only supported on macOS."
+            loc = (location or "").strip()
+            if not shutil.which("shortcuts"):
+                return "Error: Shortcuts CLI not found."
+            arg = loc if loc else "current location"
+            r = subprocess.run(["shortcuts", "run", "Get Weather", "-i", arg], capture_output=True, text=True)
+            if r.returncode == 0:
+                out = (r.stdout or "").strip()
+                return out or "Weather retrieved."
+            msg = (r.stderr or r.stdout or "").strip() or "unknown error"
+            return f"Error getting weather: {msg}"
+        except Exception as e:
+            return f"Error getting weather: {e}"
+
     def open_file(self, path: str) -> str:
         clean_path = str(path or "").strip()
         if not clean_path:

@@ -32,6 +32,10 @@ _TOOLS: Dict[str, Dict[str, Any]] = {
             "set_volume": {"risk": 0.5},
             "stop_music": {"risk": 0.45},
             "play_music": {"risk": 0.45},
+            "create_reminder": {"risk": 0.45},
+            "create_calendar_event": {"risk": 0.5},
+            "start_timer": {"risk": 0.45},
+            "get_weather": {"risk": 0.4},
         },
     },
     "open_app": {

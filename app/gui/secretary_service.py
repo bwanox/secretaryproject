@@ -6114,6 +6114,10 @@ Return ONLY the JSON, no explanation.'''
             "activity monitor": "Activity Monitor",
             "photo booth": "Photo Booth",
             "photobooth": "Photo Booth",
+            "reminders": "Reminders",
+            "calendar": "Calendar",
+            "weather": "Weather",
+            "clock": "Clock",
         }
         lowered = (name or "").strip().lower()
         return m.get(lowered, name.strip())
@@ -6130,6 +6134,10 @@ Return ONLY the JSON, no explanation.'''
             "system settings",
             "activity monitor",
             "photo booth",
+            "reminders",
+            "calendar",
+            "weather",
+            "clock",
         }
         return (name or "").strip().lower() in known
 
@@ -6291,6 +6299,48 @@ Return ONLY the JSON, no explanation.'''
                 level="info",
             )
             effective_raw = _norm
+
+        m_remind1 = re.search(r"\bremind\s+me\s+(?:to\s+)?(.+)", effective_raw, flags=re.IGNORECASE)
+        if m_remind1:
+            text = _clean_phrase_tail(str(m_remind1.group(1) or "").strip().strip('"').strip("'"))
+            if text:
+                return [
+                    {"tool": "desktop", "action": "create_reminder", "params": {"text": text}},
+                ]
+        m_remind2 = re.search(r"\bset\s+(?:a\s+)?reminder\s+(?:to\s+)?(.+)", effective_raw, flags=re.IGNORECASE)
+        if m_remind2:
+            text = _clean_phrase_tail(str(m_remind2.group(1) or "").strip().strip('"').strip("'"))
+            if text:
+                return [
+                    {"tool": "desktop", "action": "create_reminder", "params": {"text": text}},
+                ]
+        m_timer = re.search(r"\b(?:set|start)\s+(?:a\s+)?timer\s+(?:for|in)\s+(.+)", effective_raw, flags=re.IGNORECASE)
+        if m_timer:
+            dur = _clean_phrase_tail(str(m_timer.group(1) or "").strip().strip('"').strip("'"))
+            if dur:
+                return [
+                    {"tool": "desktop", "action": "start_timer", "params": {"duration": dur}},
+                ]
+        m_event = re.search(r"\b(?:add|create|schedule)\s+(?:an?\s+)?(?:event|meeting|appointment)\s+(.+)", effective_raw, flags=re.IGNORECASE)
+        if m_event:
+            details = _clean_phrase_tail(str(m_event.group(1) or "").strip().strip('"').strip("'"))
+            if details:
+                return [
+                    {"tool": "desktop", "action": "create_calendar_event", "params": {"text": details}},
+                ]
+        m_weather = re.search(r"\bweather\b", effective_raw, flags=re.IGNORECASE)
+        if m_weather:
+            loc = ""
+            m_loc = re.search(r"\bweather\s+(?:in|at)\s+(.+)", effective_raw, flags=re.IGNORECASE)
+            if m_loc:
+                loc = _clean_phrase_tail(str(m_loc.group(1) or "").strip().strip('"').strip("'"))
+            query = f"weather {loc}".strip()
+            return [
+                {"tool": "open_app", "arguments": {"application": "Safari"}},
+                {"tool": "desktop", "action": "press_hotkey", "params": {"keys": ["command", "l"]}},
+                {"tool": "desktop", "action": "type_text", "params": {"text": query}},
+                {"tool": "desktop", "action": "press_hotkey", "params": {"keys": ["enter"]}},
+            ]
 
         m_open_and_stop = re.search(
             r"^\s*open\s+(.+?)\s+(?:and|then|,)\s+(?:stop|pause)\s+(?:the\s+)?music\b",

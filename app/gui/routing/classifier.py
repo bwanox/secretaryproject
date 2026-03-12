@@ -68,6 +68,16 @@ def _fallback_classify(prompt: str) -> Dict[str, Any]:
             "volume",
             "mute",
             "unmute",
+            "remind",
+            "reminder",
+            "calendar",
+            "schedule",
+            "event",
+            "timer",
+            "alarm",
+            "countdown",
+            "weather",
+            "forecast",
         )
     ):
         intent = "automation"
@@ -94,6 +104,16 @@ def _fallback_classify(prompt: str) -> Dict[str, Any]:
             "volume",
             "mute",
             "unmute",
+            "remind",
+            "reminder",
+            "calendar",
+            "schedule",
+            "event",
+            "timer",
+            "alarm",
+            "countdown",
+            "weather",
+            "forecast",
         )
     )
     confidence = 0.5
@@ -144,11 +164,48 @@ def classify_intent(prompt: str) -> Dict[str, Any]:
         return _fallback_classify(prompt)
     finally:
         router.generation_options = original_options
+
+def classify_high_level_intent_lightweight(prompt: str, _file_refs: Optional[Any] = None) -> Dict[str, Any]:
+    lower = (prompt or "").lower()
+    automation_signals = (
+        "open ",
+        "close ",
+        "quit ",
+        "exit ",
+        "click",
+        "type",
+        "press",
+        "hotkey",
+        "screenshot",
+        "search ",
+        "browser",
+        "volume",
+        "mute",
+        "unmute",
+        "play",
+        "stop",
+        "copy",
+        "paste",
+        "select all",
+        "scroll",
+        "drag",
+        "drop",
+        "move mouse",
         "sign in",
         "reset password",
         "fill form",
         "send email",
         "post message",
+        "remind",
+        "reminder",
+        "calendar",
+        "schedule",
+        "event",
+        "timer",
+        "alarm",
+        "countdown",
+        "weather",
+        "forecast",
     )
     if any(sig in lower for sig in automation_signals):
         multi_step = bool(
@@ -159,5 +216,4 @@ def classify_intent(prompt: str) -> Dict[str, Any]:
         if multi_step or verb_hits >= 2:
             return {"route": "task_agent", "confidence": 0.75}
         return {"route": "automation", "confidence": 0.7}
-
     return {"route": "chat", "confidence": 0.6}

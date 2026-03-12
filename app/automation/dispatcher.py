@@ -317,6 +317,14 @@ class ActionDispatcher:
             return self.desktop.cut()
         elif action == "select_all":
             return self.desktop.select_all()
+        elif action == "create_reminder":
+            return self.desktop.create_reminder(params.get("text"))
+        elif action == "create_calendar_event":
+            return self.desktop.create_calendar_event(params.get("text"))
+        elif action == "start_timer":
+            return self.desktop.start_timer(params.get("duration"))
+        elif action == "get_weather":
+            return self.desktop.get_weather(params.get("location"))
         # --- Phase 3: Wait / Assert primitives ---
         elif action == "wait_for_text" and WAIT_CONDITIONS_AVAILABLE:
             result = wait_for_text(
