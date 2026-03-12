@@ -116,6 +116,7 @@ SCREEN_CHANGE_MIN_DELTA = float(os.getenv("TASK_AGENT_SCREEN_CHANGE_MIN_DELTA", 
 DEFAULT_PLANNING_ENABLED = os.getenv("TASK_AGENT_PLANNING_ENABLED", "true").lower() in (
     "true", "1", "yes", "on",
 )
+REPLAN_MAX_ATTEMPTS = int(os.getenv("TASK_AGENT_REPLAN_MAX", "1") or "1")
 
 ALLOWED_ACTIONS: Tuple[str, ...] = (
     "open_app",
@@ -168,6 +169,9 @@ TASK GOAL: {goal}
 
 STEPS COMPLETED SO FAR:
 {history}
+
+CURRENT PLAN (remaining steps; follow unless it is invalid):
+{plan}
 
 TIME ELAPSED SINCE LAST ACTION: {time_since_last_action:.1f} seconds
 (Use this to decide if you need to wait longer for results to load)
@@ -1113,6 +1117,8 @@ class TaskAgent:
         governor: Any = None,
         event_emitter: Optional[Callable[[str, Dict[str, Any]], None]] = None,
         procedure_memory: Any = None,
+        planning_enabled: Optional[bool] = None,
+        replan_limit: Optional[int] = None,
     ) -> None:
         self._llm = llm_generator
         self._execute = action_executor
@@ -1124,6 +1130,9 @@ class TaskAgent:
         self._procedure_memory = procedure_memory
         self._browser_state_provider = browser_state_provider
         self._planned_actions: List[Dict[str, Any]] = []
+        self._planning_enabled = DEFAULT_PLANNING_ENABLED if planning_enabled is None else bool(planning_enabled)
+        self._replan_limit = REPLAN_MAX_ATTEMPTS if replan_limit is None else max(0, int(replan_limit))
+        self._replan_attempts = 0
         self._screen_capture = ScreenStateCapture(
             desktop_controller=desktop_controller,
             enable_ocr=True,
@@ -1241,6 +1250,8 @@ class TaskAgent:
         self._target_app_lock = self._extract_primary_app(goal)
         self._last_action_time = 0.0
         self._ui_cache: Dict[str, Dict[str, Tuple[int, int, float]]] = {}
+        self._planned_actions = []
+        self._replan_attempts = 0
 
         self._emit_event("task_agent_started", {"goal": goal})
 
@@ -1285,14 +1296,18 @@ class TaskAgent:
                     {"action": "screenshot"},
                 ]
 
-            if iteration == 1 and not self._planned_actions:
+            if iteration == 1 and not self._planned_actions and self._planning_enabled:
                 try:
                     plan = planner_agent.generate_plan(goal, state_text)
                 except Exception:
                     plan = []
                 if plan:
-                    self._planned_actions = plan
-                    self._emit_event("task_agent_plan_generated", {"goal": goal, "steps_count": len(plan)})
+                    self._planned_actions = list(plan)
+                    self._emit_event("task_agent_plan_generated", {
+                        "goal": goal,
+                        "steps_count": len(plan),
+                        "plan": self._format_plan(self._planned_actions),
+                    })
 
             # Stuck detection: if screen hasn't changed 3 times in a row
             state_hash = self._hash_state(screen_state)
@@ -1393,6 +1408,7 @@ class TaskAgent:
             history_text = self._format_history(steps)
             dedup_warning = self._build_dedup_warning()
             time_since_last_action = time.time() - self._last_action_time if self._last_action_time > 0 else 0.0
+            plan_text = self._format_plan(self._planned_actions)
             
             llm_response = ""
             parsed: Optional[Dict[str, Any]] = None
@@ -1411,6 +1427,7 @@ class TaskAgent:
                     dedup_warning=dedup_warning,
                     target_app_context=self._target_app_lock or "the same application",
                     time_since_last_action=time_since_last_action,
+                    plan=plan_text,
                 )
                 try:
                     llm_response = self._call_llm(prompt)
@@ -1813,14 +1830,25 @@ class TaskAgent:
                 # Fallback: simple delay
                 time.sleep(self._step_delay)
             
-            if not action_success and iteration < self._max_iterations:
+            if (
+                not action_success
+                and iteration < self._max_iterations
+                and self._planning_enabled
+                and self._replan_attempts < self._replan_limit
+            ):
                 try:
-                    replan = self._generate_plan(goal, state_text)
+                    replan_state = self._observe()
+                    replan = self._generate_plan(goal, replan_state.to_prompt_context())
                 except Exception:
                     replan = []
                 if replan:
-                    self._planned_actions = replan
-                    self._emit_event("task_agent_plan_regenerated", {"goal": goal, "steps_count": len(replan)})
+                    self._planned_actions = list(replan)
+                    self._replan_attempts += 1
+                    self._emit_event("task_agent_plan_regenerated", {
+                        "goal": goal,
+                        "steps_count": len(replan),
+                        "plan": self._format_plan(self._planned_actions),
+                    })
 
         # Max iterations reached
         result = AgentResult(
@@ -2462,6 +2490,29 @@ class TaskAgent:
             lines.append(
                 f"  Step {step.iteration} {screen_ctx}: [{status}] {action_desc} → {result_short}"
             )
+        return "\n".join(lines)
+
+    @staticmethod
+    def _format_plan(plan: List[Dict[str, Any]]) -> str:
+        if not plan:
+            return "(none)"
+        lines: List[str] = []
+        for idx, step in enumerate(plan[:8], start=1):
+            if not isinstance(step, dict):
+                continue
+            action = step.get("action", "unknown")
+            params = {k: v for k, v in step.items() if k != "action" and v not in ("", None, [], {})}
+            if params:
+                try:
+                    param_str = json.dumps(params, ensure_ascii=True)
+                except Exception:
+                    param_str = str(params)
+                lines.append(f"{idx}. {action} {param_str}")
+            else:
+                lines.append(f"{idx}. {action}")
+        remaining = len(plan) - len(lines)
+        if remaining > 0:
+            lines.append(f"... and {remaining} more")
         return "\n".join(lines)
 
     # ------------------------------------------------------------------
