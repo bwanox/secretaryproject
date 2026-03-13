@@ -2810,22 +2810,335 @@ class DesktopController:
             return f"Error starting timer: {e}"
 
     def get_weather(self, location: Optional[str]) -> str:
+        def _fallback_wttr(loc: str) -> str:
+            try:
+                from urllib.parse import quote_plus
+                from urllib.request import Request, urlopen
+                import json
+
+                loc_raw = (loc or "").strip()
+                loc_lower = loc_raw.lower()
+                if loc_lower in ("", "current location", "here", "my location", "current"):
+                    loc_clean = ""
+                else:
+                    loc_clean = loc_raw
+                base = "https://wttr.in"
+                path = "" if not loc_clean else f"/{quote_plus(loc_clean)}"
+                url_json = f"{base}{path}?format=j1"
+                req_json = Request(url_json, headers={"User-Agent": "curl/7.79.1"})
+                with urlopen(req_json, timeout=8) as resp:
+                    raw = resp.read().decode("utf-8", "ignore")
+                    j = json.loads(raw)
+                    area = ""
+                    try:
+                        area = str(((j.get("nearest_area") or [{}])[0].get("areaName") or [{}])[0].get("value") or "").strip()
+                        if not area:
+                            area = str(((j.get("nearest_area") or [{}])[0].get("region") or [{}])[0].get("value") or "").strip()
+                    except Exception:
+                        pass
+                    cond = ""
+                    temp_c = ""
+                    feels_c = ""
+                    try:
+                        cc = (j.get("current_condition") or [{}])[0]
+                        cond = str(((cc.get("weatherDesc") or [{}])[0].get("value") or "")).strip()
+                        temp_c = str(cc.get("temp_C") or "").strip()
+                        feels_c = str(cc.get("FeelsLikeC") or "").strip()
+                    except Exception:
+                        pass
+                    if area or cond or temp_c:
+                        parts = []
+                        if area:
+                            parts.append(f"Weather now in {area}:")
+                        else:
+                            parts.append("Weather now:")
+                        desc_parts = []
+                        if cond:
+                            desc_parts.append(cond)
+                        if temp_c:
+                            desc_parts.append(f"{temp_c}°C")
+                        if feels_c and feels_c != temp_c:
+                            desc_parts.append(f"feels like {feels_c}°C")
+                        parts.append(" ".join(desc_parts).strip())
+                        return " ".join(parts).strip() or "Weather retrieved."
+                url_line = f"{base}{path}?format=3"
+                req_line = Request(url_line, headers={"User-Agent": "curl/7.79.1"})
+                with urlopen(req_line, timeout=8) as resp2:
+                    data2 = resp2.read().decode("utf-8", "ignore").strip()
+                    data2 = data2.replace("+", " ")
+                    return data2 or "Weather retrieved."
+            except Exception as e:
+                try:
+                    if shutil.which("curl"):
+                        loc_raw = (loc or "").strip()
+                        loc_lower = loc_raw.lower()
+                        if loc_lower in ("", "current location", "here", "my location", "current"):
+                            loc_clean = ""
+                        else:
+                            loc_clean = loc_raw
+                        base = "https://wttr.in"
+                        path = "" if not loc_clean else f"/{quote_plus(loc_clean)}"
+                        url_line = f"{base}{path}?format=3"
+                        r = subprocess.run(["curl", "-sS", url_line], capture_output=True, text=True, timeout=8)
+                        if r.returncode == 0:
+                            out = (r.stdout or "").strip()
+                            if out:
+                                return out.replace("+", " ")
+                        msg = (r.stderr or r.stdout or "").strip() or str(e)
+                        return f"Error getting weather (fallback): {msg}"
+                except Exception as e2:
+                    return f"Error getting weather (fallback): {e2}"
+                return f"Error getting weather (fallback): {e}"
+
+        def _geo_from_text(name: str):
+            try:
+                from urllib.parse import quote_plus
+                from urllib.request import Request, urlopen
+                import json
+                q = quote_plus(str(name or "").strip())
+                url = f"https://geocoding-api.open-meteo.com/v1/search?name={q}&count=1&language=en&format=json"
+                req = Request(url, headers={"User-Agent": "curl/7.79.1"})
+                with urlopen(req, timeout=8) as resp:
+                    raw = resp.read().decode("utf-8", "ignore")
+                    j = json.loads(raw)
+                    items = j.get("results") or []
+                    if items:
+                        it = items[0]
+                        lat = float(it.get("latitude"))
+                        lon = float(it.get("longitude"))
+                        name = str(it.get("name") or "").strip()
+                        cc = str(it.get("country_code") or "").strip()
+                        disp = f"{name}, {cc}" if name and cc else (name or "")
+                        return lat, lon, disp
+            except Exception:
+                return None
+            return None
+
+        def _geo_from_ip():
+            try:
+                from urllib.request import Request, urlopen
+                import json
+                req = Request("https://ipapi.co/json", headers={"User-Agent": "curl/7.79.1"})
+                with urlopen(req, timeout=6) as resp:
+                    raw = resp.read().decode("utf-8", "ignore")
+                    j = json.loads(raw)
+                    lat = float(j.get("latitude"))
+                    lon = float(j.get("longitude"))
+                    city = str(j.get("city") or "").strip()
+                    cc = str(j.get("country_code") or "").strip()
+                    disp = f"{city}, {cc}" if city and cc else (city or "")
+                    return lat, lon, disp
+            except Exception:
+                return None
+            return None
+
+        def _open_meteo_current(lat: float, lon: float, name_hint: str) -> str:
+            try:
+                from urllib.request import Request, urlopen
+                import json
+                url = f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&current=temperature_2m,weather_code"
+                req = Request(url, headers={"User-Agent": "curl/7.79.1"})
+                with urlopen(req, timeout=8) as resp:
+                    raw = resp.read().decode("utf-8", "ignore")
+                    j = json.loads(raw)
+                    cur = j.get("current") or {}
+                    temp = cur.get("temperature_2m")
+                    code = cur.get("weather_code")
+                    desc_map = {
+                        0: "Clear sky",
+                        1: "Mainly clear",
+                        2: "Partly cloudy",
+                        3: "Overcast",
+                        45: "Fog",
+                        48: "Rime fog",
+                        51: "Light drizzle",
+                        53: "Moderate drizzle",
+                        55: "Dense drizzle",
+                        56: "Light freezing drizzle",
+                        57: "Dense freezing drizzle",
+                        61: "Slight rain",
+                        63: "Moderate rain",
+                        65: "Heavy rain",
+                        66: "Light freezing rain",
+                        67: "Heavy freezing rain",
+                        71: "Slight snow",
+                        73: "Moderate snow",
+                        75: "Heavy snow",
+                        77: "Snow grains",
+                        80: "Slight rain showers",
+                        81: "Moderate rain showers",
+                        82: "Violent rain showers",
+                        85: "Slight snow showers",
+                        86: "Heavy snow showers",
+                        95: "Thunderstorm",
+                        96: "Thunderstorm with slight hail",
+                        99: "Thunderstorm with heavy hail",
+                    }
+                    desc = desc_map.get(int(code or -1), "")
+                    name = str(name_hint or "").strip()
+                    parts = []
+                    if name:
+                        parts.append(f"Weather now in {name}:")
+                    else:
+                        parts.append("Weather now:")
+                    d = []
+                    if desc:
+                        d.append(desc)
+                    if temp is not None:
+                        try:
+                            t = float(temp)
+                            d.append(f"{t:.0f}°C")
+                        except Exception:
+                            d.append(f"{temp}°C")
+                    parts.append(" ".join(d).strip())
+                    text = " ".join(parts).strip()
+                    return text or "Weather retrieved."
+            except Exception as e:
+                return f"Error getting weather (fallback): {e}"
+
         try:
-            if platform.system() != "Darwin":
-                return "Error: get_weather is only supported on macOS."
+            system_name = platform.system()
             loc = (location or "").strip()
-            if not shutil.which("shortcuts"):
-                return "Error: Shortcuts CLI not found."
-            arg = loc if loc else "current location"
-            r = subprocess.run(["shortcuts", "run", "Get Weather", "-i", arg], capture_output=True, text=True)
-            if r.returncode == 0:
-                out = (r.stdout or "").strip()
-                return out or "Weather retrieved."
-            msg = (r.stderr or r.stdout or "").strip() or "unknown error"
-            return f"Error getting weather: {msg}"
+
+            if system_name == "Darwin" and shutil.which("shortcuts"):
+                arg = loc if loc else "current location"
+                r = subprocess.run(
+                    ["shortcuts", "run", "Get Weather", "-i", arg],
+                    capture_output=True,
+                    text=True,
+                )
+                if r.returncode == 0:
+                    out = (r.stdout or "").strip()
+                    if out:
+                        return out
+                msg = (r.stderr or r.stdout or "").strip() or "unknown error"
+                fb = _fallback_wttr(loc)
+                low = fb.lower()
+                if ("error" in low) or ("not found" in low) or ("unknown" in low):
+                    geo = _geo_from_text(loc) if loc else _geo_from_ip()
+                    if geo:
+                        lat, lon, disp = geo
+                        om = _open_meteo_current(lat, lon, disp)
+                        lom = om.lower()
+                        if not (("error" in lom) or ("unknown" in lom)):
+                            return om
+                    return f"Error getting weather: {msg}"
+                return fb
+
+            fb = _fallback_wttr(loc)
+            low = fb.lower()
+            if ("error" in low) or ("not found" in low) or ("unknown" in low):
+                geo = _geo_from_text(loc) if loc else _geo_from_ip()
+                if geo:
+                    lat, lon, disp = geo
+                    om = _open_meteo_current(lat, lon, disp)
+                    lom = om.lower()
+                    if not (("error" in lom) or ("unknown" in lom)):
+                        return om
+            return fb
         except Exception as e:
             return f"Error getting weather: {e}"
 
+    def get_weather_fallback(self, location: Optional[str]) -> str:
+        try:
+            loc = (location or "").strip()
+            def _geo_text(name: str):
+                try:
+                    from urllib.parse import quote_plus
+                    from urllib.request import Request, urlopen
+                    import json
+                    q = quote_plus(str(name or "").strip())
+                    url = f"https://geocoding-api.open-meteo.com/v1/search?name={q}&count=1&language=en&format=json"
+                    req = Request(url, headers={"User-Agent": "curl/7.79.1"})
+                    with urlopen(req, timeout=8) as resp:
+                        raw = resp.read().decode("utf-8", "ignore")
+                        j = json.loads(raw)
+                        items = j.get("results") or []
+                        if items:
+                            it = items[0]
+                            return float(it.get("latitude")), float(it.get("longitude")), str(it.get("name") or "")
+                except Exception:
+                    return None
+                return None
+            def _geo_ip():
+                try:
+                    from urllib.request import Request, urlopen
+                    import json
+                    req = Request("https://ipapi.co/json", headers={"User-Agent": "curl/7.79.1"})
+                    with urlopen(req, timeout=6) as resp:
+                        raw = resp.read().decode("utf-8", "ignore")
+                        j = json.loads(raw)
+                        return float(j.get("latitude")), float(j.get("longitude")), str(j.get("city") or "")
+                except Exception:
+                    return None
+                return None
+            def _om(lat: float, lon: float, name_hint: str) -> str:
+                try:
+                    from urllib.request import Request, urlopen
+                    import json
+                    url = f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&current=temperature_2m,weather_code"
+                    req = Request(url, headers={"User-Agent": "curl/7.79.1"})
+                    with urlopen(req, timeout=8) as resp:
+                        raw = resp.read().decode("utf-8", "ignore")
+                        j = json.loads(raw)
+                        cur = j.get("current") or {}
+                        t = cur.get("temperature_2m")
+                        code = cur.get("weather_code")
+                        desc = {
+                            0: "Clear sky",
+                            1: "Mainly clear",
+                            2: "Partly cloudy",
+                            3: "Overcast",
+                            45: "Fog",
+                            48: "Rime fog",
+                            51: "Light drizzle",
+                            53: "Moderate drizzle",
+                            55: "Dense drizzle",
+                            56: "Light freezing drizzle",
+                            57: "Dense freezing drizzle",
+                            61: "Slight rain",
+                            63: "Moderate rain",
+                            65: "Heavy rain",
+                            66: "Light freezing rain",
+                            67: "Heavy freezing rain",
+                            71: "Slight snow",
+                            73: "Moderate snow",
+                            75: "Heavy snow",
+                            77: "Snow grains",
+                            80: "Slight rain showers",
+                            81: "Moderate rain showers",
+                            82: "Violent rain showers",
+                            85: "Slight snow showers",
+                            86: "Heavy snow showers",
+                            95: "Thunderstorm",
+                            96: "Thunderstorm with slight hail",
+                            99: "Thunderstorm with heavy hail",
+                        }.get(int(code or -1), "")
+                        parts = []
+                        if name_hint:
+                            parts.append(f"Weather now in {name_hint}:")
+                        else:
+                            parts.append("Weather now:")
+                        d = []
+                        if desc:
+                            d.append(desc)
+                        if t is not None:
+                            try:
+                                d.append(f"{float(t):.0f}°C")
+                            except Exception:
+                                d.append(f"{t}°C")
+                        parts.append(" ".join(d).strip())
+                        text = " ".join(parts).strip()
+                        return text or "Weather retrieved."
+                except Exception as e:
+                    return f"Error getting weather (fallback): {e}"
+            geo = _geo_text(loc) if loc else _geo_ip()
+            if geo:
+                lat, lon, disp = geo
+                return _om(lat, lon, disp)
+            return "Weather retrieved."
+        except Exception as e:
+            return f"Error getting weather (fallback): {e}"
     def open_file(self, path: str) -> str:
         clean_path = str(path or "").strip()
         if not clean_path:

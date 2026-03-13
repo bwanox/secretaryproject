@@ -67,6 +67,15 @@ class BrowserSetFileInput(BaseAction):
     field: Optional[str] = Field(None, description="Label/placeholder/name of the file input")
     selector: Optional[str] = Field(None, description="CSS selector for the file input")
 
+class BrowserScrape(BaseAction):
+    action: Literal["browser.scrape"]
+    url: Optional[str] = Field(None, description="Page URL to open before scraping")
+    fields: Optional[Dict[str, str]] = Field(None, description="Map of field name to CSS selector (scoped to item_selector if provided)")
+    item_selector: Optional[str] = Field(None, description="CSS selector for repeating item blocks")
+    max_items: Optional[int] = Field(50, description="Maximum number of items to extract")
+    follow_links_selector: Optional[str] = Field(None, description="CSS selector for links to follow from the first page")
+    max_pages: Optional[int] = Field(1, description="Maximum number of pages to visit (including the first)")
+
 class PlayMusic(BaseAction):
     action: Literal["play_music"]
     application: Optional[str] = Field(None, description="Music application to control")
@@ -182,7 +191,7 @@ class DriverAction(BaseModel):
 AutomationAction = Union[
     OpenApp, FocusApp, CloseApp, ClickText, ClickIcon, TypeText,
     PressKey, PressHotkey, Scroll, OpenUrl, BrowserClickText, BrowserClickSelector,
-    BrowserFillField, BrowserPressKey, BrowserSetFileInput, PlayMusic, StopMusic,
+    BrowserFillField, BrowserPressKey, BrowserSetFileInput, BrowserScrape, PlayMusic, StopMusic,
     SetVolume, Wait, WaitForText, WaitForApp, WaitForChange,
     AssertText, AssertApp, ClickAt, Screenshot,
     LoginToWebsite, DownloadFile, SendEmail, PostMessage,

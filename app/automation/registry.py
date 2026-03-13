@@ -15,6 +15,7 @@ _TOOLS: Dict[str, Dict[str, Any]] = {
             "press_key": {"risk": 0.5},
             "set_file_input": {"risk": 0.6},
             "extract_content": {"risk": 0.45},
+            "scrape": {"risk": 0.55},
         },
     },
     "desktop": {

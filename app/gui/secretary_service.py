@@ -6334,12 +6334,9 @@ Return ONLY the JSON, no explanation.'''
             m_loc = re.search(r"\bweather\s+(?:in|at)\s+(.+)", effective_raw, flags=re.IGNORECASE)
             if m_loc:
                 loc = _clean_phrase_tail(str(m_loc.group(1) or "").strip().strip('"').strip("'"))
-            query = f"weather {loc}".strip()
+            params = {"location": loc if loc else "current location"}
             return [
-                {"tool": "open_app", "arguments": {"application": "Safari"}},
-                {"tool": "desktop", "action": "press_hotkey", "params": {"keys": ["command", "l"]}},
-                {"tool": "desktop", "action": "type_text", "params": {"text": query}},
-                {"tool": "desktop", "action": "press_hotkey", "params": {"keys": ["enter"]}},
+                {"tool": "desktop", "action": "get_weather", "params": params},
             ]
 
         m_open_and_stop = re.search(

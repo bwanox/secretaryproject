@@ -203,6 +203,15 @@ class ActionDispatcher:
             return self.browser.open_page(params.get("url"))
         elif action == "extract_content":
             return self.browser.extract_content(params.get("selector", "body"))
+        elif action == "scrape":
+            return self.browser.scrape(
+                url=params.get("url"),
+                fields=params.get("fields") or params.get("selectors"),
+                item_selector=params.get("item_selector"),
+                max_items=int(params.get("max_items", 50) or 50),
+                follow_links_selector=params.get("follow_links_selector"),
+                max_pages=int(params.get("max_pages", 1) or 1),
+            )
         elif action == "click_selector":
             return self.browser.click_selector(params.get("selector"))
         elif action == "click_text":
@@ -324,7 +333,19 @@ class ActionDispatcher:
         elif action == "start_timer":
             return self.desktop.start_timer(params.get("duration"))
         elif action == "get_weather":
-            return self.desktop.get_weather(params.get("location"))
+            loc = params.get("location")
+            result = self.desktop.get_weather(loc)
+            rl = str(result or "").lower()
+            if ("couldn't find shortcut" in rl) or ("shortcuts cli not found" in rl) or rl.startswith("error"):
+                try:
+                    if hasattr(self.desktop, "get_weather_fallback"):
+                        fb = self.desktop.get_weather_fallback(loc)
+                        fbl = str(fb or "").lower()
+                        if not (fbl.startswith("error") or "unknown" in fbl):
+                            return fb
+                except Exception:
+                    pass
+            return result
         # --- Phase 3: Wait / Assert primitives ---
         elif action == "wait_for_text" and WAIT_CONDITIONS_AVAILABLE:
             result = wait_for_text(

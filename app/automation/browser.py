@@ -49,6 +49,104 @@ class BrowserManager:
         except Exception as e:
             return f"Error opening page: {e}"
 
+    def scrape(
+        self,
+        url: Optional[str] = None,
+        fields: Optional[dict] = None,
+        item_selector: Optional[str] = None,
+        max_items: int = 50,
+        follow_links_selector: Optional[str] = None,
+        max_pages: int = 1,
+    ) -> str:
+        if self.page is None:
+            return "Error scraping: browser page is not initialized."
+        try:
+            if url:
+                self.page.goto(url)
+            items: list = []
+            def _extract_on_page():
+                return self.page.evaluate(
+                    """({fields, itemSelector, maxItems}) => {
+  const norm = (s) => (s ?? '').toString().trim();
+  const takeText = (el) => norm(el?.innerText || el?.textContent || el?.value || '');
+  const takeFirst = (root, sel) => {
+    try { return takeText(root.querySelector(sel)); } catch (_) { return ''; }
+  };
+  const out = [];
+  if (itemSelector) {
+    const nodes = Array.from(document.querySelectorAll(itemSelector)).slice(0, Math.max(1, maxItems));
+    for (const n of nodes) {
+      if (fields && typeof fields === 'object') {
+        const rec = {};
+        for (const [key, sel] of Object.entries(fields)) {
+          rec[key] = takeFirst(n, sel);
+        }
+        out.push(rec);
+      } else {
+        out.push({ text: takeText(n) });
+      }
+      if (out.length >= maxItems) break;
+    }
+  } else {
+    if (fields && typeof fields === 'object') {
+      const rec = {};
+      for (const [key, sel] of Object.entries(fields)) {
+        rec[key] = takeFirst(document, sel);
+      }
+      out.push(rec);
+    } else {
+      const body = document.querySelector('body');
+      out.push({ text: takeText(body) });
+    }
+  }
+  return out;
+}""",
+                    {"fields": fields or {}, "itemSelector": item_selector or "", "maxItems": int(max_items or 50)},
+                )
+            first_page_items = _extract_on_page()
+            if isinstance(first_page_items, list):
+                items.extend(first_page_items)
+            visited = set()
+            if follow_links_selector and int(max_pages or 1) > 1:
+                try:
+                    links = self.page.eval_on_selector_all(
+                        follow_links_selector,
+                        "els => els.map(e => e.href || e.getAttribute('href') || '').filter(Boolean)",
+                    )
+                except Exception:
+                    links = []
+                unique_links = []
+                for href in links:
+                    if not href:
+                        continue
+                    if href.startswith("/"):
+                        try:
+                            from urllib.parse import urljoin
+                            href = urljoin(self.page.url, href)
+                        except Exception:
+                            pass
+                    key = href.strip()
+                    if key and key not in visited:
+                        visited.add(key)
+                        unique_links.append(key)
+                for href in unique_links[: max(0, int(max_pages) - 1)]:
+                    try:
+                        self.page.goto(href)
+                        page_items = _extract_on_page()
+                        if isinstance(page_items, list):
+                            items.extend(page_items)
+                    except Exception:
+                        continue
+            result = {
+                "url": self.page.url if self.page else (url or ""),
+                "count": len(items),
+                "items": items,
+            }
+            import json as _json
+            return _json.dumps(result, ensure_ascii=False)
+        except Exception as e:
+            return f"Error scraping: {e}"
+
     def extract_content(self, selector: str = "body") -> str:
         if self.page is None:
             return "Error extracting content: browser page is not initialized."

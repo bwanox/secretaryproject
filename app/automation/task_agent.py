@@ -135,6 +135,8 @@ ALLOWED_ACTIONS: Tuple[str, ...] = (
     "browser.fill_field",
     "browser.press_key",
     "browser.set_file_input",
+    "browser.scrape",
+    "get_weather",
     "play_music",
     "stop_music",
     "set_volume",
@@ -210,6 +212,8 @@ AVAILABLE ACTIONS:
 - Browser fill a field: {{"action": "browser.fill_field", "field": "Email", "value": "me@example.com"}}
 - Browser press a key: {{"action": "browser.press_key", "key": "Enter"}}
 - Browser upload a file: {{"action": "browser.set_file_input", "path": "/path/file.pdf", "field": "Upload"}}
+- Browser scrape a page: {{"action": "browser.scrape", "url": "https://example.com", "item_selector": ".result", "fields": {{"title": "h2", "link": "a"}},"max_items": 10}}
+- Get weather: {{"action": "get_weather", "location": "San Francisco"}}
 - Resume/toggle music (NO specific content): {{"action": "play_music", "application": "Spotify"}}
 - Stop music: {{"action": "stop_music", "application": "Spotify"}}
 - Set volume: {{"action": "set_volume", "level": 50}}
@@ -369,6 +373,8 @@ ALLOWED ACTIONS:
 - {{"action": "browser.fill_field", "field": "Email", "value": "me@example.com"}}
 - {{"action": "browser.press_key", "key": "Enter"}}
 - {{"action": "browser.set_file_input", "path": "/path/file.pdf", "field": "Upload"}}
+- {{"action": "browser.scrape", "url": "https://example.com", "item_selector": ".result", "fields": {{"title": "h2", "link": "a"}},"max_items": 10}}
+- {{"action": "get_weather", "location": "current location"}}
 - {{"action": "wait_for_app", "app": "Spotify", "timeout": 5}}
 - {{"action": "wait_for_text", "text": "Search", "timeout": 8}}
 - {{"action": "wait_for_change", "timeout": 6}}
