@@ -2860,13 +2860,21 @@ class DesktopController:
                         if feels_c and feels_c != temp_c:
                             desc_parts.append(f"feels like {feels_c}°C")
                         parts.append(" ".join(desc_parts).strip())
-                        return " ".join(parts).strip() or "Weather retrieved."
+                        text = " ".join(parts).strip()
+                        if text:
+                            return text
+                        return "Error getting weather (fallback): empty response"
                 url_line = f"{base}{path}?format=3"
                 req_line = Request(url_line, headers={"User-Agent": "curl/7.79.1"})
                 with urlopen(req_line, timeout=8) as resp2:
                     data2 = resp2.read().decode("utf-8", "ignore").strip()
                     data2 = data2.replace("+", " ")
-                    return data2 or "Weather retrieved."
+                    if not data2:
+                        return "Error getting weather (fallback): empty response"
+                    low = data2.lower()
+                    if low.startswith("not found"):
+                        return f"Error getting weather (fallback): {data2}"
+                    return data2
             except Exception as e:
                 try:
                     if shutil.which("curl"):
@@ -2992,7 +3000,9 @@ class DesktopController:
                             d.append(f"{temp}°C")
                     parts.append(" ".join(d).strip())
                     text = " ".join(parts).strip()
-                    return text or "Weather retrieved."
+                    if text:
+                        return text
+                    return "Error getting weather (fallback): invalid response"
             except Exception as e:
                 return f"Error getting weather (fallback): {e}"
 
@@ -3001,47 +3011,60 @@ class DesktopController:
             loc = (location or "").strip()
 
             if system_name == "Darwin" and shutil.which("shortcuts"):
-                arg = loc if loc else "current location"
-                r = subprocess.run(
-                    ["shortcuts", "run", "Get Weather", "-i", arg],
-                    capture_output=True,
-                    text=True,
-                )
-                if r.returncode == 0:
-                    out = (r.stdout or "").strip()
-                    if out:
-                        return out
-                msg = (r.stderr or r.stdout or "").strip() or "unknown error"
-                fb = _fallback_wttr(loc)
-                low = fb.lower()
-                if ("error" in low) or ("not found" in low) or ("unknown" in low):
-                    geo = _geo_from_text(loc) if loc else _geo_from_ip()
-                    if geo:
-                        lat, lon, disp = geo
-                        om = _open_meteo_current(lat, lon, disp)
-                        lom = om.lower()
-                        if not (("error" in lom) or ("unknown" in lom)):
+                shortcut_exists = False
+                try:
+                    lr = subprocess.run(["shortcuts", "list"], capture_output=True, text=True, timeout=5)
+                    if lr.returncode == 0:
+                        names = [(lr.stdout or "")].pop(0).splitlines() if False else (lr.stdout or "").splitlines()
+                        shortcut_exists = any((n or "").strip().lower() == "get weather" for n in names)
+                except Exception:
+                    shortcut_exists = False
+
+                if shortcut_exists:
+                    arg = loc if loc else "current location"
+                    r = subprocess.run(
+                        ["shortcuts", "run", "Get Weather", "-i", arg],
+                        capture_output=True,
+                        text=True,
+                    )
+                    if r.returncode == 0:
+                        out = (r.stdout or "").strip()
+                        if out:
+                            return out
+                    msg = (r.stderr or r.stdout or "").strip() or "unknown error"
+                    fb = _fallback_wttr(loc)
+                    low = fb.lower()
+                    if ("error" in low) or ("not found" in low) or ("unknown" in low):
+                        om = self.get_weather_fallback(loc)
+                        lom = str(om or "").lower()
+                        if not (lom.startswith("error") or "unknown" in lom or lom.strip() == ""):
                             return om
-                    return f"Error getting weather: {msg}"
-                return fb
+                        return f"Error getting weather: {msg}"
+                    return fb
 
             fb = _fallback_wttr(loc)
             low = fb.lower()
             if ("error" in low) or ("not found" in low) or ("unknown" in low):
-                geo = _geo_from_text(loc) if loc else _geo_from_ip()
-                if geo:
-                    lat, lon, disp = geo
-                    om = _open_meteo_current(lat, lon, disp)
-                    lom = om.lower()
-                    if not (("error" in lom) or ("unknown" in lom)):
-                        return om
+                om = self.get_weather_fallback(loc)
+                lom = str(om or "").lower()
+                if not (lom.startswith("error") or "unknown" in lom or lom.strip() == ""):
+                    return om
+                # Prefer explicit fallback error over ambiguous 'not found' from wttr
+                if lom:
+                    return om
+                return "Error getting weather (fallback): unable to determine location. Try: get weather in Paris"
             return fb
         except Exception as e:
             return f"Error getting weather: {e}"
 
     def get_weather_fallback(self, location: Optional[str]) -> str:
         try:
-            loc = (location or "").strip()
+            loc_raw = (location or "").strip()
+            loc_lower = loc_raw.lower()
+            if loc_lower in ("", "current location", "here", "my location", "current"):
+                loc = ""
+            else:
+                loc = loc_raw
             def _geo_text(name: str):
                 try:
                     from urllib.parse import quote_plus
@@ -3056,7 +3079,13 @@ class DesktopController:
                         items = j.get("results") or []
                         if items:
                             it = items[0]
-                            return float(it.get("latitude")), float(it.get("longitude")), str(it.get("name") or "")
+                            lat = float(it.get("latitude"))
+                            lon = float(it.get("longitude"))
+                            nm = str(it.get("name") or "").strip()
+                            cc = str(it.get("country_code") or "").strip()
+                            admin = str(it.get("admin1") or "").strip()
+                            disp = ", ".join([p for p in (nm, admin, cc) if p])
+                            return lat, lon, disp
                 except Exception:
                     return None
                 return None
@@ -3068,7 +3097,15 @@ class DesktopController:
                     with urlopen(req, timeout=6) as resp:
                         raw = resp.read().decode("utf-8", "ignore")
                         j = json.loads(raw)
-                        return float(j.get("latitude")), float(j.get("longitude")), str(j.get("city") or "")
+                        lat = float(j.get("latitude"))
+                        lon = float(j.get("longitude"))
+                        city = str(j.get("city") or "").strip()
+                        region = str(j.get("region") or "").strip()
+                        cc = str(j.get("country_code") or "").strip()
+                        disp = ", ".join([p for p in (city, region, cc) if p])
+                        if not disp:
+                            disp = f"{lat:.3f},{lon:.3f}"
+                        return lat, lon, disp
                 except Exception:
                     return None
                 return None
@@ -3076,7 +3113,7 @@ class DesktopController:
                 try:
                     from urllib.request import Request, urlopen
                     import json
-                    url = f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&current=temperature_2m,weather_code"
+                    url = f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&current=temperature_2m,weather_code&timezone=auto"
                     req = Request(url, headers={"User-Agent": "curl/7.79.1"})
                     with urlopen(req, timeout=8) as resp:
                         raw = resp.read().decode("utf-8", "ignore")
@@ -3084,6 +3121,8 @@ class DesktopController:
                         cur = j.get("current") or {}
                         t = cur.get("temperature_2m")
                         code = cur.get("weather_code")
+                        if (t is None) and (code is None):
+                            return "Error getting weather (fallback): invalid response"
                         desc = {
                             0: "Clear sky",
                             1: "Mainly clear",
@@ -3129,14 +3168,19 @@ class DesktopController:
                                 d.append(f"{t}°C")
                         parts.append(" ".join(d).strip())
                         text = " ".join(parts).strip()
-                        return text or "Weather retrieved."
+                        if not text or text.endswith(":"):
+                            return "Error getting weather (fallback): invalid response"
+                        return text
                 except Exception as e:
                     return f"Error getting weather (fallback): {e}"
             geo = _geo_text(loc) if loc else _geo_ip()
-            if geo:
-                lat, lon, disp = geo
-                return _om(lat, lon, disp)
-            return "Weather retrieved."
+            if not geo:
+                if loc:
+                    return "Error getting weather (fallback): couldn't find that location. Try: get weather in Paris"
+                return "Error getting weather (fallback): couldn't determine your location. Try: get weather in Paris"
+            lat, lon, disp = geo
+            om = _om(lat, lon, disp)
+            return om
         except Exception as e:
             return f"Error getting weather (fallback): {e}"
     def open_file(self, path: str) -> str:

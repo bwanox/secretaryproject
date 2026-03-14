@@ -1,0 +1,770 @@
+Technical Architecture – Secretary Project
+=========================================
+
+This document is a **deep technical description** of how your secretary works internally. It is intended for you (and other engineers) to understand the architecture, data flow, and implementation details beyond the high‑level `README.md`.
+
+It focuses on:
+- **Overall architecture & runtime topology**
+- **Core backend layers** (routing, automation, perception, memory, persona, privacy)
+- **Frontend & bridge architecture**
+- **Observe–act agent loop & wait/assert primitives**
+- **Procedure learning & replay**
+- **Safety, governance, and smart fallback**
+- **Infrastructure & operational characteristics**
+
+All paths below are relative to the project root unless otherwise noted.
+
+
+1. High-Level System Overview
+-----------------------------
+
+The Secretary Project is a **local-first AI desktop agent** with:
+
+- A **desktop GUI** built with **Electron + React** (`desktop/`).
+- A **Python backend** (`app/`) that provides:
+  - LLM-based **intent understanding** and **routing**.
+  - **Desktop automation** (mouse, keyboard, apps, media, camera).
+  - **Browser automation** (navigation, scraping, form fill).
+  - A **3-lane memory system** with semantic retrieval via Qdrant.
+  - A **persona engine** based on Big Five traits and conversation modes.
+  - **Safety governance**, policy checks, and smart fallback strategies.
+
+Primary external services (usually via `docker-compose`):
+- **Ollama** – local LLM + vision + embeddings.
+- **Qdrant** – vector store for episodic/semantic memory.
+- **PostgreSQL** – relational DB for logs and other structured data.
+
+
+2. Runtime Topology & Data Flow
+-------------------------------
+
+### 2.1 Actors
+
+- **User** – interacts via:
+  - Electron + React GUI (text, buttons, controls).
+  - Optional voice input (wake word + STT).
+- **Electron App** (`desktop/`)
+  - Renderer process: React UI.
+  - Main process: window lifecycle, menu, bridge management.
+  - Preload script: secure IPC bridge to Python.
+- **Python Backend** (`app/`)
+  - `secretary_service` orchestrates major subsystems.
+  - Routing layer decides how to handle user requests.
+  - Automation, memory, persona, perception, privacy, etc.
+- **External Services**
+  - Ollama HTTP API (LLMs, vision, embeddings).
+  - Qdrant HTTP/GRPC API (vector storage).
+  - PostgreSQL (via SQLAlchemy or direct DB client).
+
+### 2.2 High-level Request Flow
+
+1. **User input**
+   - Text input in the GUI or voice (wake word → audio capture → STT).
+   - GUI sends an event to the Python backend via the Electron–Python bridge.
+
+2. **Routing & classification**
+   - The request is passed into the **routing layer** (`app/gui/routing/`):
+     - `classifier.py`: LLM-based intent classifier (e.g. chat/analyze vs desktop automation vs browser automation vs memory/persona actions).
+     - `decision_engine.py`: chooses which capability path to take.
+     - `capability_engine.py`: scores feasibility and picks a final route.
+
+3. **Context building**
+   - Before invoking an LLM or automation:
+     - The **memory system** is queried (3-lane architecture) to construct a **budgeted context**: identity facts, task-relevant facts, summaries.
+     - The **persona engine** generates active **system instructions** (Big Five traits + mode overlays).
+     - For automation, **screen state** (`app/automation/screen_state.py`) is captured:
+       - Active app + title (AppKit/Quartz on macOS, etc.).
+       - OCR text, YOLO detections, optional AI vision description.
+
+4. **LLM planning or direct execution**
+   - Simple commands → **fast single-command path** (no full agent loop).
+   - Complex commands → **observe–act agent loop** (`task_agent.py`), which:
+     - Sends screen + goal + history to LLM with `format="json"`.
+     - Receives **one structured action** (Pydantic model).
+     - Validates and dispatches.
+
+5. **Execution & verification**
+   - Actions flow through the **Action Dispatcher** (`dispatcher.py`).
+   - Dispatcher runs through:
+     - **Hazard & policy checks**.
+     - **Safety governor** for human approval where needed.
+     - Execution via `DesktopController` / `BrowserManager`.
+     - Optional **wait/assert primitives** or **smart fallback engine**.
+
+6. **Logging, memory & UI updates**
+   - DB logging via `app.database.log_event` (when available).
+   - Memory lanes updated with new messages, facts, summaries.
+   - GUI is updated with streaming responses and automation logs.
+
+
+3. Frontend Architecture (Electron + React)
+-------------------------------------------
+
+Location: `desktop/`
+
+### 3.1 Electron Main Process
+
+- **File**: `desktop/electron/main.cjs`
+- Responsibilities:
+  - Create and manage the **main application window**.
+  - Wire up **IPC channels** that talk to the Python backend via the bridge.
+  - Handle application lifecycle: startup, quit, potentially tray/menu.
+
+The main process does **not** directly run Python; instead, it uses:
+- A **preload script** to expose safe, whitelisted operations to the renderer.
+- A **Node-side bridge** (plus the Python `secretary_bridge`) to marshal messages.
+
+### 3.2 Preload Bridge
+
+- **File**: `desktop/electron/preload.cjs`
+- Purpose:
+  - Runs in the **preload context** with access to both `window` and limited Node APIs.
+  - Exposes a small **`window.secretary` API** (or similar) that:
+    - Sends commands to Python (e.g. `sendCommand`, `openSession`, `subscribeToEvents`).
+    - Receives streamed events from the backend (assistant messages, logs, state).
+  - Ensures **security** by not exposing the full Node environment to the renderer.
+
+### 3.3 React Frontend
+
+- **Location**: `desktop/src/`
+  - `App.jsx` – root component.
+  - `components/` – domain-specific UI components.
+  - `hooks/` – secretary-specific React hooks:
+    - Example: `useSecretaryConsole` (streaming logs, event bus, assistant outputs).
+  - `domains` – conceptual domains (memory, assistant, persona, automation GUIs).
+
+Typical domain views:
+- **Overview** – system status, event bus control, health indicators.
+- **Assistant** – chat/console window with streaming LLM responses.
+- **Voice** – controls for wake word, microphone, TTS.
+- **Automation** – controls / quick commands for desktop and browser tasks.
+- **Persona** – interactive sliders for Big Five traits, mode selector (friend, coach, teacher, etc.).
+- **Logs** – DB-backed log viewer (PostgreSQL).
+
+The React app:
+- Establishes an **IPC subscription** to Python events (via the bridge).
+- Renders **real-time console/trace** of automation actions and wait/assert states.
+- Allows toggling persona modes, memory controls, and safety/automation options.
+
+
+4. Backend Service & Routing Layer
+----------------------------------
+
+### 4.1 GUI Service Layer
+
+- **Key files**:
+  - `app/gui/secretary_service.py` – core service orchestration.
+  - `app/gui/secretary_bridge.py` – Electron–Python bridge, server / IPC adapter.
+  - `app/gui/secretary_control_panel.py` – backend control panel interface, settings orchestration.
+
+Responsibilities:
+- Provide **entry points** for GUI commands (e.g. “run this prompt”, “trigger this automation action”, “change persona mode”).
+- Wire together:
+  - LLM client abstraction (`llm_client.py`).
+  - Memory system.
+  - Persona engine.
+  - Automation pipeline (including TaskAgent, dispatcher, and screen state).
+- Emit **structured events** that the frontend can render (logs, agent steps, memory decisions).
+
+### 4.2 Routing Layer
+
+Location: `app/gui/routing/`
+
+- `classifier.py`
+  - Uses an LLM to classify raw user input into route categories, e.g.:
+    - `chat`, `desktop_automation`, `browser_automation`, `memory_query`, `persona_update`, etc.
+  - Operates in **JSON-mode**; results are parsed via Pydantic.
+
+- `decision_engine.py`
+  - Given classification + context + capabilities, decides which **action path** to use:
+    - Simple fast path vs TaskAgent.
+    - Pure chat vs chat + tool invocation.
+
+- `capability_engine.py`
+  - Maintains metadata about **what the system can do** (capability registry).
+  - Scores feasibility and appropriateness of different tools/actions.
+
+This layer implements the core **“router”**: when a user says something, it decides **what subsystem** should respond and how.
+
+
+5. LLM Client & Memory System
+-----------------------------
+
+### 5.1 LLM Client Abstraction
+
+- **File**: `app/llm_client.py`
+- Abstracts away direct HTTP calls to Ollama (and optional Gemini).
+
+Capabilities:
+- Sends prompts to the **local Ollama API**, including:
+  - `format="json"` for JSON-mode.
+  - Model selection (e.g. Llama 3, Mistral, CodeLlama).
+- Fallback to **Gemini** when configured (cloud LLM).
+- Exposes a uniform API to the rest of the system (chat, classification, planning, embeddings, vision).
+
+### 5.2 3-Lane Memory Architecture
+
+Location: `app/memory/`
+
+- `models.py` – `RawMemory`, `FactMemory`, `SummaryMemory`, `RetrievalBudget`, etc.
+- `embeddings.py` – Ollama embedding provider; can fallback to hash-based vectors if embedding models are unavailable.
+- `lanes.py` – lane managers:
+  - **RawLane** – immutable chat events.
+  - **FactLane** – canonical facts with confidence, expiry, categories.
+  - **SummaryLane** – condensed summaries.
+- `retrieval.py` – `BudgetedRetriever`, `ContextBuilder`.
+- `summarizer.py` – `MemorySummarizer`, `SummarizationScheduler`.
+- Top-level interface: `MemorySystem` (exported from `app/memory/__init__.py`).
+
+#### 5.2.1 Lane semantics
+
+- **Raw Lane**
+  - Stores raw chat/interaction events (short retention, e.g. 7 days).
+  - Immutable, session-grouped, with source tracking.
+  - After summarization, raw entries can be pruned.
+
+- **Fact Lane**
+  - Stores structured, canonical facts about the user and world:
+    - `confidence` (0–1).
+    - `last_seen` (timestamp).
+    - `source_refs` (IDs of raw memories).
+    - `expires_at` (optional, for time-limited truths).
+    - `categories` (identity, preferences, work, goals, etc.).
+
+- **Summary Lane**
+  - Stores **session summaries**, **daily digests**, and **profile summaries**.
+  - Used as compact context for long-running relationships with the user.
+
+#### 5.2.2 Retrieval & budgeting
+
+Memory retrieval is deliberately **budgeted**:
+- Identity/profile: ~1–2 snippets.
+- Task-relevant facts: ~2–3.
+- Conversation: ~1 recent snippet.
+- Total: <= `MEMORY_BUDGET_MAX_CHARS` characters.
+
+The `BudgetedRetriever` enforces this by:
+- Ranking candidate memories via Qdrant (semantic similarity).
+- Applying per-lane budgets.
+- Producing a concise, semantically rich **memory context** for LLM prompts.
+
+Configurable via environment variables, e.g.:
+- `MEMORY_BUDGET_IDENTITY`
+- `MEMORY_BUDGET_FACTS`
+- `MEMORY_BUDGET_CONVERSATION`
+- `MEMORY_BUDGET_MAX_CHARS`
+
+
+6. Persona Engine
+-----------------
+
+Location: `app/persona/`
+
+- `models.py` – Big Five trait structures, persona profiles.
+- `engine.py` – high-level persona engine (generate system instructions, manage state).
+- `modes.py` – named conversation modes (`default`, `friend`, `coach`, `therapist`, `teacher`, etc.).
+- `behavior_loop.py` – behavior generation and event-driven adaptation.
+- `integration_hook.py` – hooks into the event bus to adapt traits/modes based on real-time events.
+
+Key concepts:
+
+- **Big Five Trait Model**
+  - Openness, Conscientiousness, Extraversion, Agreeableness, Neuroticism.
+  - Additional modifiers: verbosity, tone, risk tolerance, etc.
+
+- **Mode Overlays**
+  - Modes introduce overlays (extra instructions + trait nudges).
+  - Example: `coach` → solution-focused, actionable guidance; `therapist` → supportive, reflective tone.
+
+- **Single Trait-to-Instruction Mapper**
+  - A unified component maps persona state → LLM system prompt text.
+  - Used in:
+    - Backend service (actual assistant personality).
+    - UI previews (show user how persona will behave).
+    - Persona engine internals.
+
+- **Adaptive Behavior**
+  - Event signals from `event_bus`:
+    - `user_spoke`, `llm_replied`, `action_executed`, sentiment, etc.
+  - The persona engine:
+    - Updates trait confidences with smoothing (EMA).
+    - Applies per-trait cooldowns and drift caps (max change per hour).
+    - Ensures changes are **gradual and stable**, not jittery.
+
+
+7. Perception Layer (Audio + Screen)
+-----------------------------------
+
+Location: `app/perception/`
+
+### 7.1 Audio (Voice)
+
+- `audio.py`
+  - Integrates:
+    - **Picovoice Porcupine** for wake word detection (`PORCUPINE_KEY`, sensitivity).
+    - **Whisper** (local) for speech-to-text:
+      - Supports multiple model sizes (tiny → large-v3).
+      - Supports streaming transcription.
+  - Manages:
+    - Microphone selection and audio input stream.
+    - Voice-activity / wake word detection versus continuous STT.
+    - Passing recognized text into the routing pipeline.
+
+TTS (Text-to-Speech) is configured via env vars:
+- `SECRETARY_TTS_BACKEND` (`auto`, `coqui`, `system`, `none`).
+- `SECRETARY_TTS_COQUI_MODEL`, `SECRETARY_TTS_COQUI_SPEAKER`, etc.
+
+### 7.2 Screen State & Vision
+
+- `screen.py` – screen capture & processing utilities.
+- `screen_state.py` – core logic for capturing and representing the **current screen state**.
+
+What `ScreenStateCapture` collects:
+- Active app + window title (OS-dependent, AppKit/Quartz or equivalents).
+- OCR text from the screen (via `pytesseract`), with deduplication and phrase grouping.
+- YOLO detections:
+  - Uses YOLOv8 (`SECRETARY_YOLO_MODEL`) to find buttons/icons.
+  - Confidence thresholds and max boxes configurable.
+- Optional AI vision description:
+  - If `SECRETARY_VISION_ENABLED=true`, it sends a compressed screenshot to Ollama vision (`OLLAMA_VISION_MODEL`, e.g. `llava`) and gets back a natural-language summary of what’s on the screen.
+
+`ScreenState`:
+- Dataclass describing all of the above.
+- Exposes `.to_prompt_context()` to inject into LLM system/assistant prompts.
+
+This context is passed to:
+- **Single-command planner** (legacy automation).
+- **Workaround planner** (smart fallback engine).
+- **TaskAgent observe–act loop** (rich agentic automation).
+
+
+8. Automation Layer
+-------------------
+
+Location: `app/automation/`
+
+Key modules:
+- `desktop.py` – `DesktopController` (mouse, keyboard, apps, media, camera, etc.).
+- `browser.py` – `BrowserManager` (Playwright-based browser automation).
+- `dispatcher.py` – `ActionDispatcher` (core command router).
+- `task_agent.py` – **Observe–act agent loop** for complex tasks.
+- `wait_conditions.py` – **Wait/assert primitives** (poll-based).
+- `procedure_memory.py` – **Learned procedures** store & recall.
+- `smart_fallback.py` – LLM-first **smart fallback engine**.
+- `registry.py` – action registry & risk scoring.
+- `governor.py` – `SafetyGovernor`, user-approval logic.
+- `telemetry.py` – telemetry & usage tracking.
+- `screen_state.py` – as above (perception integration for automation).
+
+### 8.1 DesktopController
+
+Responsibilities (implementation details vary slightly by OS):
+- Mouse:
+  - `move_mouse`, `click_at`, `right_click`, `double_click`, `drag_mouse`, `scroll`.
+- Keyboard:
+  - `type_text` (with per-character delay).
+  - `press_hotkey` (e.g. `["command", "l"]` for focus location bar).
+- Application management:
+  - `open_application`, `close_application`, `focus_application`.
+- Media & OS integrations:
+  - `stop_music`, `play_music` (Spotify and/or system-level).
+  - `set_volume`.
+  - `take_screenshot`.
+  - `take_picture` (Photo Booth and other camera apps).
+- Files & OS:
+  - `open_file`.
+  - `create_directory`.
+  - `create_reminder`, `create_calendar_event`.
+  - `start_timer`.
+  - `get_weather` (Shortcuts / OS integration + fallback).
+- Vision-based targeting:
+  - `move_to_color_target`, `move_to_corner_color`.
+  - `move_to_text_target`, `move_to_icon_target`, `move_to_shape_hint`.
+
+A lot of this uses:
+- macOS Accessibility (System Events, AppleScript).
+- pyautogui / OS-level bindings.
+- YOLO + OCR + AI vision for target localization.
+
+### 8.2 BrowserManager
+
+Integration (typically with Playwright):
+- `open_page(url)`.
+- `extract_content(selector)`.
+- `scrape(...)` (multi-page, fields, item selectors, follow-link selectors).
+- `click_selector`, `click_text`.
+- `fill_field(field, value)`.
+- `press_key(key)`.
+- `set_file_input(path, field/selector)`.
+- `google_search(query)`.
+- `get_dom_summary()` and `get_accessibility_summary()` for high-level state introspection.
+
+### 8.3 ActionDispatcher
+
+- **File**: `app/automation/dispatcher.py`
+
+Core responsibilities:
+
+1. **Dispatch** high-level commands:
+   - Commands follow the shape:
+     - `{ "tool": "desktop" | "browser" | "open_app", "action": "...", "params": {...} }`
+   - Normalizes `params` (strip backticks, trim strings).
+
+2. **Hazard & policy checks**:
+   - `_hazard_check(tool, action, params)`:
+     - Path restrictions via `path_allowed`:
+       - Only allow file operations under the user’s home directory; deny `/System`, `/Library`, `/usr`, `/etc`, `/var`, `/bin`, `/sbin`, `/opt`, etc.
+     - Dangerous text detection (`rm -rf`, `sudo`, `killall`, `shutdown`, `reboot`, `chmod -R /`, etc.).
+   - Severity levels:
+     - `none`, `moderate`, `severe`.
+   - `SafetyGovernor` usage:
+     - `ask_permission_strict` for severe actions (user must explicitly approve).
+     - `ask_permission` for moderate actions.
+
+3. **Risk scoring & registry integration**:
+   - Uses `registry.evaluate(tool, action, params)` to get metadata, including `risk` and `sensitive_hits`.
+   - Compares to `get_threshold()`:
+     - If risk is above threshold **and** there are sensitive hits → auto-deny by policy.
+
+4. **Execution & logging**:
+   - For `tool == "browser"` → `_handle_browser(action, params)`.
+   - For `tool in ("desktop", "open_app")` → `_handle_desktop(action, params)`.
+   - Measures latency, records success/failure via `telemetry.record`.
+   - Logs via `log_event` (if DB available).
+
+5. **Smart fallback integration**:
+   - On desktop actions:
+     - `_execute_desktop_action` performs primary attempt.
+     - `_should_use_fallback(result, action)` checks if result indicates failure (strings containing “error”, “failed”, “denied”, “not found”, “unable”, etc.).
+     - `_try_smart_fallback` wraps the failed attempt in an `ActionContext` and calls `SmartFallbackEngine.execute_with_fallback(...)`.
+     - If fallback reports success, returns a message like `"... (via applescript)"`.
+
+### 8.4 Wait / Assert Primitives
+
+- **File**: `app/automation/wait_conditions.py`
+
+Goals:
+- Replace blind `time.sleep()` with **poll-based conditions** that:
+  - Repeatedly capture screen state.
+  - Check if a condition is met.
+  - Stop immediately when satisfied or after timeout.
+
+Primitives:
+- **Wait primitives**:
+  - `wait_for_text(text, timeout, interval, desktop_controller)`.
+  - `wait_for_any_text(texts, timeout, interval, desktop_controller)`.
+  - `wait_for_all_texts(texts, timeout, interval, desktop_controller)`.
+  - `wait_for_app(app, timeout, interval, desktop_controller)`.
+  - `wait_for_change(timeout, interval, desktop_controller)`.
+  - `wait_for_element(label, timeout, interval, min_confidence, desktop_controller)`.
+  - `wait_for_regex(pattern, timeout, interval, desktop_controller)`.
+- **Assert primitives** (single-shot checks):
+  - `assert_text_visible(text, desktop_controller)`.
+  - `assert_text_not_visible(text, desktop_controller)`.
+  - `assert_app_active(app, desktop_controller)`.
+- All return a `WaitResult` with:
+  - `success: bool`, `elapsed_ms: float`, `message: str`, `polls: int`, `final_state: ScreenState`.
+
+Agent / dispatcher integration:
+- TaskAgent emits JSON actions like:
+  - `{ "action": "wait_for_text", "text": "Search", "timeout": 8 }`.
+- Dispatcher maps them to wait_condition calls and returns `str(result)` summaries.
+
+This provides **robust, state-aware synchronization** between automation steps.
+
+### 8.5 Observe–Act Agent Loop (TaskAgent)
+
+- **File**: `app/automation/task_agent.py`
+
+For complex tasks, the secretary uses an **agent loop**:
+
+1. **Detect complexity**
+   - Heuristics:
+     - Phrases like “and then”, “after that”, “first… then…”.
+     - Multiple verbs or multi-part goals (`open spotify and play X playlist`).
+     - App navigation + in-app content references (`search for X in Y and click first result`).
+   - If complex → route to **TaskAgent**.
+
+2. **Loop phases**
+   - `OBSERVE` – capture `ScreenState` (active app, OCR text, YOLO elements, etc.).
+   - `PLAN` – call LLM with:
+     - Goal text.
+     - Persona system context.
+     - Memory context.
+     - History of previous actions and results.
+     - Screen state context.
+     - `format="json"` enforced.
+   - `VALIDATE` – parse JSON into Pydantic action model:
+     - Strict validation ensures typed actions.
+     - Handles coordinate formats like `[x, y]` or separate `x`, `y`.
+   - `EXECUTE` – delegate to ActionDispatcher (desktop/browser).
+   - `WAIT` – either explicit waits from the LLM or smart `wait_for_change`.
+   - `VERIFY` – capture new screen state, detect if progress is being made.
+
+3. **Stuck detection**
+   - Compare hashed/normalized screen states over iterations.
+   - If screen hasn’t changed in N iterations (e.g. 3), the agent reports `stuck` and stops.
+
+4. **Available agent actions**
+   - `open_app`, `click_text`, `click_icon`, `click_at`.
+   - `type_text`, `press_hotkey`, `scroll`.
+   - `wait_for_text`, `wait_for_app`, `wait_for_change`, `assert_text`, `assert_app`.
+   - `open_url`, `play_music`, `stop_music`, `set_volume`, `close_app`.
+   - `done`, `stuck`.
+
+Config:
+- `TASK_AGENT_MAX_ITERATIONS` – upper bound on loop steps.
+- `TASK_AGENT_STEP_DELAY` – default delay between actions (used in addition to state-based waits).
+
+
+9. Procedure Learning & Replay
+------------------------------
+
+### 9.1 ProcedureMemory
+
+- **File**: `app/automation/procedure_memory.py`
+
+Purpose:
+- When a complex task succeeds, extract the **sequence of actions** and persist it as a **procedure**.
+- Store in `~/.secretary/procedures/`:
+  - One JSON file per procedure.
+  - `_index.json` for fast lookup.
+
+Stored schema example:
+- `id`, `goal`, `goal_template`, `tags`.
+- `steps`:
+  - Each with `action`, `params`, `wait_after` (e.g. `"change"`, `null`).
+- Reliability metrics:
+  - `success_count`, `fail_count`, `avg_duration_ms`.
+- Metadata:
+  - `created_at`, `last_used_at`.
+
+### 9.2 Template extraction & generalization
+
+`extract_template()` identifies semantic slots in goals:
+- `{app}` – recognized application names.
+- `{query}` – content-like tokens (“play X”, “search for Y”).
+- `{url}` – http/https URLs.
+- `{path}` – filesystem paths.
+
+Example:
+- Original goal:
+  - `"play mind over matter playlist on spotify"`.
+- Extracted template:
+  - `"play {query} playlist on {app}"`.
+- Old bindings:
+  - `{ query: "mind over matter", app: "spotify" }`.
+
+When a new task arrives:
+- `"play chill vibes playlist on spotify"`:
+  - Fuzzy match (see below) identifies the old procedure as similar.
+  - New bindings:
+    - `{ query: "chill vibes", app: "spotify" }`.
+  - Procedure is adapted:
+    - Replace old query strings with new query in relevant steps.
+
+### 9.3 Recall & scoring
+
+Recall algorithm:
+1. **Exact lookup**
+   - Hash normalized goal text; if exact procedure exists, return immediately.
+2. **Fuzzy scoring**
+   - For all stored procedures:
+     - **Sequence similarity** (e.g. `difflib.SequenceMatcher`).
+     - **Jaccard token overlap**.
+     - **Template similarity** (if templates exist).
+   - Weighted combination yields an overall similarity score.
+3. **Tag boosting**
+   - If tags overlap with query (e.g. `["spotify", "playlist"]`), boost.
+4. **Reliability filter**
+   - Procedures with reliability (derived from success/fail) below a threshold are ignored.
+
+Execution:
+- If a candidate procedure exceeds `SECRETARY_RECALL_THRESHOLD`, TaskAgent first tries **replay**:
+  - Steps executed in order.
+  - Optional waits honored.
+  - If a critical step fails:
+    - Abort replay.
+    - Fall back to full observe–act loop.
+  - On success:
+    - Update `success_count`, `avg_duration_ms`, `last_used_at`.
+
+This makes **repeated tasks extremely fast** and often fully bypasses LLM planning.
+
+
+10. Smart Fallback Engine
+-------------------------
+
+- **File**: `app/automation/smart_fallback.py`
+
+When a primary automation action fails, the **Smart Fallback Engine**:
+
+1. Receives an `ActionContext`:
+   - `tool`, `action`, `params`, `original_error`.
+   - Optionally, screen state or other metadata.
+
+2. Asks an LLM for a **recovery plan**:
+   - LLM prompt includes:
+     - The failed action.
+     - Error message(s).
+     - List of known capabilities/strategies:
+       - `applescript`, `url_scheme`, `keyboard_shortcut`, `ai_vision`, `spotlight`, `terminal`, `media_key`, etc.
+   - The LLM returns JSON describing a prioritized strategy list.
+
+3. Executes strategies in order:
+   - Example for “play music in Spotify”:
+     - `applescript` attempt → AppleScript command to start playback.
+     - `url_scheme` attempt → open `spotify:` URI to focus Spotify.
+     - `ai_vision` attempt → locate and click a “Play” button visually.
+
+4. Reports result:
+   - On success:
+     - Returns message like:
+       - `"Playback started (via applescript)"`.
+   - On failure of all strategies:
+     - Returns failure, and the original ActionDispatcher result is used.
+
+Config:
+- `SMART_FALLBACK_ENABLED` – global enable/disable.
+- `SECRETARY_VISION_ENABLED` – must be true for AI vision-based strategies.
+
+
+11. Privacy & Identity
+----------------------
+
+Location: `app/privacy/`
+
+- `identity_store.py`
+  - Manages **user identity**, profile data, and IDs in a privacy-aware way.
+  - Integrates with memory & persona to ensure identity consistency.
+- `sensitivity.py`
+  - Detects **sensitive content** (PII, secrets, etc.).
+  - Helps classify which data can be stored or must be anonymized.
+- `placeholder.py`
+  - Placeholder mechanism:
+    - Real sensitive strings can be replaced with placeholders for processing.
+    - Enables anonymized logging and safer LLM usage.
+
+Additionally:
+- Memory retention and summarization policies are tunable.
+- Local-first design: LLM runs locally via Ollama by default.
+- Optional cloud (Gemini) is a **fallback**, not core.
+
+
+12. Infrastructure & Operations
+-------------------------------
+
+### 12.1 Services via docker-compose
+
+- `docker-compose.yaml` provisions:
+  - Ollama with HTTP interface.
+  - Qdrant.
+  - PostgreSQL.
+
+Common endpoints:
+- Ollama: `http://localhost:11435` (compose) or `http://localhost:11434` (local).
+- Qdrant: `http://localhost:6333`.
+- Postgres: `localhost:5432` (`ai_user` / `ai_password` / `ai_db`).
+
+### 12.2 Environment Configuration
+
+Key environment variables (see `.env.example` & `README.md`):
+- LLM:
+  - `ASSISTANT_LLM_PROVIDER`, `OLLAMA_BASE_URL`, `ASSISTANT_LLM_CLOUD`.
+  - `OLLAMA_JSON_MODE_ENABLED`, `PYDANTIC_VALIDATION_STRICT`, `ACTION_PARSING_FALLBACK_REGEX`.
+- DB / vector:
+  - `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`.
+  - `QDRANT_HOST`, `QDRANT_PORT`.
+- Voice:
+  - `PORCUPINE_KEY`, `VOICE_WAKE_SENSITIVITY`.
+  - TTS envs (see above).
+- Automation & vision:
+  - `SECRETARY_VISION_ENABLED`, `OLLAMA_VISION_MODEL`.
+  - `SECRETARY_VISION_MAX_DIM`, `SECRETARY_VISION_JPEG_QUALITY`, `SECRETARY_VISION_MIN_CONF`.
+  - YOLO: `SECRETARY_YOLO_ENABLED`, `SECRETARY_YOLO_MODEL`, `SECRETARY_YOLO_DEVICE`, `SECRETARY_YOLO_CONF`, `SECRETARY_YOLO_MAX_BOXES`.
+  - Smart fallback & agent: `SMART_FALLBACK_ENABLED`, `TASK_AGENT_MAX_ITERATIONS`, `TASK_AGENT_STEP_DELAY`.
+- Memory:
+  - `ASSISTANT_MEMORY_USER`, `ASSISTANT_MEMORY_SUMMARY_INTERVAL`, `ASSISTANT_MEMORY_SUMMARY_MAX_CHARS`.
+  - `ASSISTANT_SEMANTIC_MEMORY_ENABLED`.
+  - `OLLAMA_EMBED_MODEL`, `OLLAMA_EMBED_SIZE`.
+  - Memory budgets (see section 5.2.2).
+- Procedure engine:
+  - `SECRETARY_PROCEDURE_DIR`, `SECRETARY_RECALL_THRESHOLD`, `SECRETARY_MAX_PROCEDURES`.
+
+### 12.3 Logging & Telemetry
+
+- **Logging**
+  - Structured JSON logs, with log levels (DEBUG/INFO/WARNING/ERROR).
+  - Written via:
+    - Python logging.
+    - `app.database.log_event` into Postgres where configured.
+  - Includes:
+    - Automation actions & outcomes.
+    - Agent loop steps.
+    - Procedure replay/learn events.
+    - Fallback strategy executions.
+
+- **Telemetry**
+  - `telemetry.record(tool, action, ok, latency_ms)` to track per-action performance.
+  - Used for:
+    - Debugging.
+    - Optimization (e.g. slow actions, unstable flows).
+
+
+13. Development Notes
+---------------------
+
+### 13.1 Code Organization Summary
+
+- `app/gui/`
+  - `secretary_service.py` – main service orchestrator.
+  - `secretary_bridge.py` – IPC bridge with Electron.
+  - `secretary_control_panel.py` – backend for UI control panel.
+  - `routing/` – classifier, decision engine, capability engine.
+- `app/automation/`
+  - Desktop/browser automation, TaskAgent, wait conditions, procedures, fallback, registry, governor, telemetry, screen_state.
+- `app/perception/`
+  - Audio & screen perception (wake word, STT, screen capture).
+- `app/persona/`
+  - Persona engine and behavior adaptation.
+- `app/memory/`
+  - 3-lane memory system + Qdrant integration.
+- `app/privacy/`
+  - Identity and sensitivity management.
+- `app/core/`
+  - `event_bus.py` – async event bus system.
+- `app/llm_client.py`, `app/vector_store.py`, `app/memory_manager.py` (legacy).
+- `desktop/`
+  - Electron main/preload, React UI, domains, hooks, utils.
+- `db/`
+  - SQL schemas & migrations.
+- `docs/`
+  - GUI design/legacy docs and extra documentation scripts.
+
+### 13.2 Extension Points
+
+You can extend the system by:
+- **Adding new automation actions**
+  - Define new Pydantic models in the automation models set.
+  - Implement corresponding methods in `DesktopController`/`BrowserManager`.
+  - Wire actions into `ActionDispatcher._execute_desktop_action` or `_handle_browser`.
+  - Update `registry.py` with risk/metadata entries.
+
+- **Adding new capabilities/modes**
+  - Extend `modes.py` with new persona overlays.
+  - Add new routing categories in `classifier.py` and `decision_engine.py`.
+
+- **New memory behaviors**
+  - Implement new summarization strategies in `summarizer.py`.
+  - Add new categories or retrieval strategies in `retrieval.py`.
+
+
+14. Conceptual Summary
+----------------------
+
+Technically, your secretary is:
+
+> **A local-first, safety-conscious AI desktop agent with a typed JSON automation protocol, an observe–act agent loop backed by rich screen and memory context, and a learned-procedure system that gradually converts successful, multi-step tasks into reusable “skills” – all presented through a modern Electron + React GUI.**
+
+This file is meant to be your **internal technical manual**. When you’re thinking about new features, refactors, or debugging odd behavior, this is the conceptual map of how everything fits together.
+

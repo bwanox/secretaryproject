@@ -1,6 +1,9 @@
 from typing import Any, Dict, Optional
 import os
 import pathlib
+import json
+import platform
+import subprocess
 
 try:
     from app.automation.browser import BrowserManager
@@ -336,7 +339,7 @@ class ActionDispatcher:
             loc = params.get("location")
             result = self.desktop.get_weather(loc)
             rl = str(result or "").lower()
-            if ("couldn't find shortcut" in rl) or ("shortcuts cli not found" in rl) or rl.startswith("error"):
+            if ("couldn't find shortcut" in rl) or ("couldn’t find shortcut" in rl) or ("shortcuts cli not found" in rl) or rl.startswith("error") or rl.startswith("not found"):
                 try:
                     if hasattr(self.desktop, "get_weather_fallback"):
                         fb = self.desktop.get_weather_fallback(loc)
@@ -345,6 +348,11 @@ class ActionDispatcher:
                             return fb
                 except Exception:
                     pass
+            rl2 = str(result or "").lower()
+            if (not rl2) or ("error" in rl2) or ("not found" in rl2) or ("unknown" in rl2):
+                via_browser = self._try_browser_weather(str(loc or ""))
+                if via_browser:
+                    return via_browser
             return result
         # --- Phase 3: Wait / Assert primitives ---
         elif action == "wait_for_text" and WAIT_CONDITIONS_AVAILABLE:
@@ -396,6 +404,282 @@ class ActionDispatcher:
             return state.to_prompt_context()
         else:
             return f"Unknown desktop action: {action}"
+
+    def _try_browser_weather(self, location: str) -> Optional[str]:
+        try:
+            loc = str(location or "").strip()
+            use_current = (not loc) or (loc.lower() in ("current location", "here", "my location", "current"))
+            q = "weather"
+            ip_disp = ""
+            if use_current:
+                try:
+                    from urllib.request import Request, urlopen
+                    req_ip = Request("https://ipapi.co/json", headers={"User-Agent": "curl/7.79.1"})
+                    with urlopen(req_ip, timeout=5) as resp_ip:
+                        raw_ip = resp_ip.read().decode("utf-8", "ignore")
+                    j_ip = json.loads(raw_ip)
+                    city = str(j_ip.get("city") or "").strip()
+                    region = str(j_ip.get("region") or "").strip()
+                    cc = str(j_ip.get("country_code") or "").strip()
+                    disp_parts = [p for p in (city, region, cc) if p]
+                    ip_disp = ", ".join(disp_parts)
+                    if ip_disp:
+                        q = f"weather {ip_disp}"
+                except Exception:
+                    # Fallback providers
+                    try:
+                        from urllib.request import urlopen as _urlopen
+                        import json as _json
+                        try:
+                            raw2 = _urlopen("https://ipinfo.io/json", timeout=5).read().decode("utf-8", "ignore")
+                            j2 = _json.loads(raw2)
+                            city = str(j2.get("city") or "").strip()
+                            region = str(j2.get("region") or "").strip()
+                            cc = str(j2.get("country") or "").strip()
+                            disp_parts = [p for p in (city, region, cc) if p]
+                            ip_disp = ", ".join(disp_parts)
+                        except Exception:
+                            raw3 = _urlopen("http://ip-api.com/json", timeout=5).read().decode("utf-8", "ignore")
+                            j3 = _json.loads(raw3)
+                            city = str(j3.get("city") or "").strip()
+                            region = str(j3.get("regionName") or "").strip()
+                            cc = str(j3.get("countryCode") or "").strip()
+                            disp_parts = [p for p in (city, region, cc) if p]
+                            ip_disp = ", ".join(disp_parts)
+                        if ip_disp:
+                            q = f"weather {ip_disp}"
+                        else:
+                            q = "weather"
+                    except Exception:
+                        q = "weather"
+            else:
+                q = f"weather {loc}"
+            from urllib.parse import quote_plus
+            url = f"https://www.google.com/search?q={quote_plus(q)}&hl=en"
+            # Prefer Safari UI on macOS
+            if platform.system() == "Darwin":
+                try:
+                    self._execute_desktop_action("open_application", {"application": "Safari"})
+                    self._execute_desktop_action("press_hotkey", {"keys": ["command", "l"]})
+                    self._execute_desktop_action("type_text", {"text": url})
+                    self._execute_desktop_action("press_hotkey", {"keys": ["enter"]})
+                    try:
+                        import time as _time
+                        # Wait and retry JXA a few times for slow loads
+                        attempts = 3
+                        jxa_result_text = ""
+                        for _ in range(attempts):
+                            _time.sleep(1.5)
+                            jxa = """
+function run() {
+  var app = Application('Safari');
+  try {
+    var win = app.windows[0];
+    var tab = win.currentTab();
+    var res = tab.doJavaScript(`(function() {
+      const norm = (s) => (s || '').toString().trim();
+      const pick = (sel) => {
+        try {
+          const el = document.querySelector(sel);
+          return norm(el ? (el.innerText || el.textContent || el.value || '') : '');
+        } catch (_) { return ''; }
+      };
+      const tm = pick('#wob_tm');
+      const dc = pick('#wob_dc');
+      const loc = pick('#wob_loc');
+      const unit = pick('#wob_dts');
+      return [tm, dc, loc, unit].join('||');
+    })()`);
+    return res || '';
+  } catch (e) {
+    return '';
+  }
+}
+"""
+                            r = subprocess.run(["osascript", "-l", "JavaScript", "-e", jxa], capture_output=True, text=True, timeout=6)
+                            if r.returncode == 0:
+                                out = (r.stdout or "").strip()
+                                if out:
+                                    jxa_result_text = out
+                                    break
+                    except Exception:
+                        pass
+                    if jxa_result_text:
+                        try:
+                            parts = jxa_result_text.split("||")
+                            tm = (parts[0] if len(parts) > 0 else "").strip()
+                            dc = (parts[1] if len(parts) > 1 else "").strip()
+                            locn = (parts[2] if len(parts) > 2 else "").strip()
+                            unit = (parts[3] if len(parts) > 3 else "").strip()
+                            if tm:
+                                deg = "°C" if "F" not in unit.upper() else "°F"
+                                generic = {"weather", "météo", "wetter", "tiempo", "tempo", "pogoda"}
+                                base_name = loc if not use_current else ip_disp
+                                name = (locn if locn and (locn.strip().lower() not in generic) else (base_name or "")).strip()
+                                if not name and ip_disp:
+                                    name = ip_disp
+                                parts_out = []
+                                if name:
+                                    parts_out.append(f"Weather now in {name}:")
+                                else:
+                                    parts_out.append("Weather now:")
+                                desc_parts = []
+                                if dc:
+                                    desc_parts.append(dc)
+                                desc_parts.append(f"{tm}{deg}")
+                                parts_out.append(" ".join(desc_parts).strip())
+                                text = " ".join(parts_out).strip()
+                                if text:
+                                    return text + " (via Safari)"
+                        except Exception:
+                            pass
+                    # AppleScript fallback if JXA returned nothing
+                    if not jxa_result_text:
+                        try:
+                            applescript = (
+                                'tell application "Safari"\n'
+                                '  tell front document\n'
+                                '    set res to do JavaScript "(function() {\\n'
+                                '      const norm = (s) => (s || \\"\\" ).toString().trim();\\n'
+                                '      const pick = (sel) => {\\n'
+                                '        try { const el = document.querySelector(sel); return norm(el ? (el.innerText || el.textContent || el.value || \\"\\" ) : \\"\\" ); } catch (e) { return \\"\\" ; }\\n'
+                                '      };\\n'
+                                '      const tm = pick(\\\"#wob_tm\\\");\\n'
+                                '      const dc = pick(\\\"#wob_dc\\\");\\n'
+                                '      const loc = pick(\\\"#wob_loc\\\");\\n'
+                                '      const unit = pick(\\\"#wob_dts\\\");\\n'
+                                '      return [tm, dc, loc, unit].join(\\\"||\\\");\\n'
+                                '    })()"\n'
+                                '    return res\n'
+                                '  end tell\n'
+                                'end tell'
+                            )
+                            r2 = subprocess.run(["osascript", "-e", applescript], capture_output=True, text=True, timeout=6)
+                            if r2.returncode == 0:
+                                out2 = (r2.stdout or "").strip()
+                                if out2:
+                                    parts = out2.split("||")
+                                    tm = (parts[0] if len(parts) > 0 else "").strip()
+                                    dc = (parts[1] if len(parts) > 1 else "").strip()
+                                    locn = (parts[2] if len(parts) > 2 else "").strip()
+                                    unit = (parts[3] if len(parts) > 3 else "").strip()
+                                    if tm:
+                                        deg = "°C" if "F" not in unit.upper() else "°F"
+                                        generic = {"weather", "météo", "wetter", "tiempo", "tempo", "pogoda"}
+                                        base_name = loc if not use_current else ip_disp
+                                        name = (locn if locn and (locn.strip().lower() not in generic) else (base_name or "")).strip()
+                                        if not name and ip_disp:
+                                            name = ip_disp
+                                        parts_out = []
+                                        if name:
+                                            parts_out.append(f"Weather now in {name}:")
+                                        else:
+                                            parts_out.append("Weather now:")
+                                        desc_parts = []
+                                        if dc:
+                                            desc_parts.append(dc)
+                                        desc_parts.append(f"{tm}{deg}")
+                                        parts_out.append(" ".join(desc_parts).strip())
+                                        text = " ".join(parts_out).strip()
+                                        if text:
+                                            return text + " (via Safari)"
+                        except Exception:
+                            pass
+                    # Network parse fallback (no Playwright, no Chrome)
+                    try:
+                        from urllib.request import Request, urlopen
+                        ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.4 Safari/605.1.15"
+                        req = Request(url, headers={"User-Agent": ua})
+                        with urlopen(req, timeout=6) as resp:
+                            html = resp.read().decode("utf-8", "ignore")
+                        import re as _re
+                        def _pick(pattern: str) -> str:
+                            m = _re.search(pattern, html, flags=_re.IGNORECASE | _re.DOTALL)
+                            return (m.group(1).strip() if m else "")
+                        tm = _pick(r'id=["\\\']wob_tm["\\\'][^>]*>(\\d+)')
+                        dc = _pick(r'id=["\\\']wob_dc["\\\'][^>]*>([^<]+)')
+                        locn = _pick(r'id=["\\\']wob_loc["\\\'][^>]*>([^<]+)')
+                        deg = "°C" if "°F" not in html else "°F"
+                        if tm:
+                            generic = {"weather", "météo", "wetter", "tiempo", "tempo", "pogoda"}
+                            base_name = loc if not use_current else ip_disp
+                            name = (locn if locn and (locn.strip().lower() not in generic) else (base_name or "")).strip()
+                            if not name and ip_disp:
+                                name = ip_disp
+                            parts_out = []
+                            if name:
+                                parts_out.append(f"Weather now in {name}:")
+                            else:
+                                parts_out.append("Weather now:")
+                            desc_parts = []
+                            if dc:
+                                desc_parts.append(dc)
+                            desc_parts.append(f"{tm}{deg}")
+                            parts_out.append(" ".join(desc_parts).strip())
+                            text = " ".join(parts_out).strip()
+                            if text:
+                                return text + " (via Safari)"
+                    except Exception:
+                        pass
+                    name = loc if loc and loc.lower() not in ("current location", "here", "my location", "current") else ""
+                    p1 = f"Opened Safari to weather for {name}" if name else "Opened Safari to current weather"
+                    return f"Error scraping weather in Safari; {p1} (via Safari)"
+                except Exception:
+                    pass
+
+            # Use scraper for accurate parsing if available (non-macOS)
+            if self.browser is None:
+                if BrowserManager is None:
+                    # If no scraper available, at least opened Safari
+                    return None
+                self.browser = BrowserManager()
+            r1 = self._handle_browser("open_page", {"url": url})
+            data = self._handle_browser("scrape", {"fields": {"temp": "#wob_tm", "desc": "#wob_dc", "loc": "#wob_loc", "unit": "#wob_dts"}})
+            if isinstance(data, str) and data.startswith("{"):
+                j = json.loads(data)
+                items = j.get("items") or []
+                if items:
+                    rec = items[0] or {}
+                    temp = str(rec.get("temp") or "").strip()
+                    desc = str(rec.get("desc") or "").strip()
+                    locn = str(rec.get("loc") or "").strip()
+                    unit = str(rec.get("unit") or "").strip()
+                    if temp:
+                        deg = "°C"
+                        if "°F" in unit:
+                            deg = "°F"
+                        name = locn or (loc if loc and loc.lower() not in ("current location", "here", "my location", "current") else "")
+                        parts = []
+                        if name:
+                            parts.append(f"Weather now in {name}:")
+                        else:
+                            parts.append("Weather now:")
+                        d = []
+                        if desc:
+                            d.append(desc)
+                        d.append(f"{temp}{deg}")
+                        parts.append(" ".join(d).strip())
+                        text = " ".join(parts).strip()
+                        if text:
+                            suffix = " (via Safari)" if platform.system() == "Darwin" else " (via browser)"
+                            return text + suffix
+            urls = self._handle_browser("search", {"query": q})
+            if isinstance(urls, list) and urls:
+                self._handle_browser("open_page", {"url": urls[0]})
+                body = self._handle_browser("extract_content", {"selector": "body"})
+                if isinstance(body, str) and body:
+                    import re
+                    m = re.search(r"(\\d{1,2})\\s*°\\s*([CF])", body)
+                    if m:
+                        t = m.group(1)
+                        u = m.group(2)
+                        name = loc if loc and loc.lower() not in ("current location", "here", "my location", "current") else ""
+                        p1 = f"Weather now in {name}:" if name else "Weather now:"
+                        suffix = " (via Safari)" if platform.system() == "Darwin" else " (via browser)"
+                        return f"{p1} {t}°{u}{suffix}"
+            return None
+        except Exception:
+            return None
 
     def _should_use_fallback(self, result: str, action: str) -> bool:
         """Check if we should try smart fallback based on result."""
