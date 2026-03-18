@@ -4,7 +4,7 @@ import json
 import sys
 import threading
 import traceback
-from typing import Any, Callable, Dict
+from typing import Any, Callable, Dict, List, Optional
 
 try:
     from dotenv import load_dotenv
@@ -54,6 +54,14 @@ class SecretaryBridge:
             "voice_start": self._handle_voice_start,
             "voice_stop": self._handle_voice_stop,
             "voice_list_devices": self._handle_voice_list_devices,
+            "agent_list": self._handle_agent_list,
+            "agent_save": self._handle_agent_save,
+            "agent_delete": self._handle_agent_delete,
+            "agent_reorder": self._handle_agent_reorder,
+            "agent_run": self._handle_agent_run,
+            "agent_plan": self._handle_agent_plan,
+            "agent_enqueue": self._handle_agent_enqueue,
+            "agent_run_pipeline": self._handle_agent_run_pipeline,
             "set_voice_options": self._handle_set_voice_options,
             "persona_load": self._handle_persona_load,
             "persona_save": self._handle_persona_save,
@@ -247,28 +255,32 @@ class SecretaryBridge:
         if not application:
             raise ValueError("application is required")
         command = {"tool": "open_app", "arguments": {"application": application}}
-        return self.service.run_automation(action_name="Open application", command=command)
+        agent = params.get("agent")
+        return self.service.run_automation(action_name="Open application", command=command, agent=agent if isinstance(agent, dict) else None)
 
     def _handle_automation_open_page(self, params: Dict[str, Any]) -> Dict[str, Any]:
         url = str(params.get("url", "")).strip()
         if not url:
             raise ValueError("url is required")
         command = {"tool": "browser", "action": "open_page", "params": {"url": url}}
-        return self.service.run_automation(action_name="Open page", command=command)
+        agent = params.get("agent")
+        return self.service.run_automation(action_name="Open page", command=command, agent=agent if isinstance(agent, dict) else None)
 
     def _handle_automation_search(self, params: Dict[str, Any]) -> Dict[str, Any]:
         query = str(params.get("query", "")).strip()
         if not query:
             raise ValueError("query is required")
         command = {"tool": "browser", "action": "search", "params": {"query": query}}
-        return self.service.run_automation(action_name="Search web", command=command)
+        agent = params.get("agent")
+        return self.service.run_automation(action_name="Search web", command=command, agent=agent if isinstance(agent, dict) else None)
 
     def _handle_automation_run(self, params: Dict[str, Any]) -> Dict[str, Any]:
         action_name = str(params.get("action_name", "Automation action")).strip() or "Automation action"
         command = params.get("command")
         if not isinstance(command, dict):
             raise ValueError("command must be a JSON object")
-        return self.service.run_automation(action_name=action_name, command=command)
+        agent = params.get("agent")
+        return self.service.run_automation(action_name=action_name, command=command, agent=agent if isinstance(agent, dict) else None)
 
     def _handle_set_automation_policy(self, params: Dict[str, Any]) -> Dict[str, Any]:
         approval_mode = params.get("approval_mode")
@@ -285,7 +297,126 @@ class SecretaryBridge:
         prompt = str(params.get("prompt", "")).strip()
         if not prompt:
             raise ValueError("prompt is required")
-        return self.service.run_automation_from_prompt(prompt=prompt)
+        agent = params.get("agent")
+        return self.service.run_automation_from_prompt(prompt=prompt, agent=agent if isinstance(agent, dict) else None)
+
+    def _handle_cache_stats(self, _params: Dict[str, Any]) -> Dict[str, Any]:
+        return self.service.get_cache_stats()
+
+    def _handle_cache_clear(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        kind = str(params.get("kind", "")).strip().lower()
+        if kind == "plan":
+            return self.service.clear_plan_cache()
+        if kind == "skill":
+            return self.service.clear_skill_cache()
+        raise ValueError("kind must be 'plan' or 'skill'")
+
+    def _handle_agent_list(self, _params: Dict[str, Any]) -> Dict[str, Any]:
+        return self.service.list_agents()
+
+    def _handle_agent_save(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        data = params.get("agent", {})
+        if not isinstance(data, dict):
+            raise ValueError("agent must be a JSON object")
+        return self.service.save_agent(data)
+
+    def _handle_agent_delete(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        agent_id = str(params.get("agent_id", "")).strip()
+        if not agent_id:
+            raise ValueError("agent_id is required")
+        return self.service.delete_agent(agent_id)
+
+    def _handle_agent_reorder(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        order_ids = params.get("order_ids", [])
+        if not isinstance(order_ids, list):
+            raise ValueError("order_ids must be a list")
+        return self.service.reorder_agents([str(x) for x in order_ids])
+
+    def _handle_agent_run(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        agent_id = str(params.get("agent_id", "")).strip()
+        prompt = str(params.get("prompt", "")).strip()
+        allowed_tools = params.get("allowed_tools")
+        plan_actions = params.get("plan_actions")
+        if not agent_id:
+            raise ValueError("agent_id is required")
+        cleaned_allowed: Optional[List[str]] = None
+        if isinstance(allowed_tools, list):
+            cleaned = []
+            for t in allowed_tools:
+                s = str(t or "").strip()
+                if s:
+                    cleaned.append(s)
+            if cleaned:
+                cleaned_allowed = cleaned
+        cleaned_plan: Optional[List[Dict[str, Any]]] = None
+        if isinstance(plan_actions, list):
+            cleaned_plan = []
+            for step in plan_actions:
+                if isinstance(step, dict):
+                    cleaned_plan.append(dict(step))
+        return self.service.run_agent(
+            agent_id,
+            prompt,
+            allowed_tools=cleaned_allowed,
+            approved_plan_actions=cleaned_plan,
+        )
+
+    def _handle_agent_plan(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        agent_id = str(params.get("agent_id", "")).strip()
+        prompt = str(params.get("prompt", "")).strip()
+        if not agent_id:
+            raise ValueError("agent_id is required")
+        return self.service.preview_agent_plan(agent_id, prompt)
+
+    def _handle_task_list(self, _params: Dict[str, Any]) -> Dict[str, Any]:
+        return self.service.list_tasks()
+
+    def _handle_task_pause(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        paused = bool(params.get("paused"))
+        return self.service.pause_tasks(paused)
+
+    def _handle_task_cancel(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        index = int(params.get("index", -1))
+        if index < 0:
+            raise ValueError("index is required")
+        return self.service.cancel_task(index)
+
+    def _handle_task_update_priority(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        index = int(params.get("index", -1))
+        priority = int(params.get("priority", 5))
+        if index < 0:
+            raise ValueError("index is required")
+        return self.service.update_task_priority(index, priority)
+
+    def _handle_task_retry(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        index = int(params.get("index", -1))
+        if index < 0:
+            raise ValueError("index is required")
+        return self.service.retry_task(index)
+
+    def _handle_agent_enqueue(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        agent_id = str(params.get("agent_id", "")).strip()
+        prompt = str(params.get("prompt", "")).strip()
+        priority = int(params.get("priority", 5))
+        max_retries = int(params.get("max_retries", 1))
+        if not agent_id:
+            raise ValueError("agent_id is required")
+        if not prompt:
+            raise ValueError("prompt is required")
+        self.service._agent_manager.enqueue_task(agent_id, prompt, priority=priority, max_retries=max_retries)
+        return {"enqueued": True}
+
+    def _handle_agent_run_pipeline(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        coordinator_id = str(params.get("coordinator_id", "")).strip()
+        agent_ids = params.get("agent_ids", [])
+        goal = str(params.get("goal", "")).strip()
+        if not coordinator_id:
+            raise ValueError("coordinator_id is required")
+        if not isinstance(agent_ids, list) or not agent_ids:
+            raise ValueError("agent_ids must be a non-empty array")
+        if not goal:
+            raise ValueError("goal is required")
+        return self.service._agent_manager.run_pipeline(coordinator_id, agent_ids, goal)
 
     def _handle_set_voice_options(self, params: Dict[str, Any]) -> Dict[str, Any]:
         return self.service.set_voice_options(

@@ -76,6 +76,12 @@ class BrowserScrape(BaseAction):
     follow_links_selector: Optional[str] = Field(None, description="CSS selector for links to follow from the first page")
     max_pages: Optional[int] = Field(1, description="Maximum number of pages to visit (including the first)")
 
+class N8nRunWorkflow(BaseAction):
+    action: Literal["n8n.run_workflow"]
+    workflow: str = Field(..., description="n8n workflow webhook name to execute")
+    input: Dict[str, Any] = Field(default_factory=dict, description="Workflow input payload")
+    url: Optional[str] = Field(None, description="Optional full webhook URL override")
+
 class PlayMusic(BaseAction):
     action: Literal["play_music"]
     application: Optional[str] = Field(None, description="Music application to control")
@@ -192,6 +198,7 @@ AutomationAction = Union[
     OpenApp, FocusApp, CloseApp, ClickText, ClickIcon, TypeText,
     PressKey, PressHotkey, Scroll, OpenUrl, BrowserClickText, BrowserClickSelector,
     BrowserFillField, BrowserPressKey, BrowserSetFileInput, BrowserScrape, PlayMusic, StopMusic,
+    N8nRunWorkflow,
     SetVolume, Wait, WaitForText, WaitForApp, WaitForChange,
     AssertText, AssertApp, ClickAt, Screenshot,
     LoginToWebsite, DownloadFile, SendEmail, PostMessage,

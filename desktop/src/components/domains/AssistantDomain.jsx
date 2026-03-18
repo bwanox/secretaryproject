@@ -82,13 +82,28 @@ function AssistantDomain({
   });
   const parentPath = pickerPath ? pickerPath.split("/").slice(0, -1).join("/") : "";
 
+  const formatTimestamp = (raw) => {
+    if (!raw) return "-";
+    const d = new Date(raw);
+    if (!Number.isNaN(d.getTime())) {
+      return d.toLocaleTimeString([], { hour12: false });
+    }
+    const text = String(raw);
+    const parts = text.split(" ");
+    const last = parts[parts.length - 1] || "";
+    if (/^\d{2}:\d{2}:\d{2}$/.test(last)) {
+      return last;
+    }
+    return text;
+  };
+
   return (
     <div className="mind-container">
       <div className="chat-log" ref={threadRef}>
         {conversation.map((msg) => (
           <div key={msg.id} className="chat-message">
             <div className="message-header">
-              <span className="timestamp">[{new Date(msg.timestamp).toLocaleTimeString([], { hour12: false })}]</span>
+              <span className="timestamp">[{formatTimestamp(msg.timestamp)}]</span>
               <span className={`message-speaker ${msg.role === 'user' ? 'user' : ''}`}>
                 {msg.role === 'user' ? 'USER' : 'SECRETARY'}
               </span>

@@ -18,6 +18,12 @@ const SettingsDrawer = ({ isOpen, onClose, domains }) => {
   const assistant = domains.assistant;
   const persona = domains.persona;
   const voice = domains.assistant.voice;
+  const automation = domains.automation || {};
+  const eventBus = domains.eventBus || {};
+  const routingEvents = Array.isArray(eventBus.eventMonitorLines) ? eventBus.eventMonitorLines : [];
+  const routingEntries = Array.isArray(eventBus.eventMonitorEntries) ? eventBus.eventMonitorEntries : [];
+  const automationConsole = Array.isArray(automation.automationConsole) ? automation.automationConsole : [];
+  const lastConversation = Array.isArray(assistant.conversation) ? assistant.conversation.slice(-6) : [];
   const personaModes = Array.isArray(assistant.personaModes) && assistant.personaModes.length > 0
     ? assistant.personaModes
     : [{ id: "default", label: "Default", description: "Balanced assistant behavior." }];
@@ -41,6 +47,125 @@ const SettingsDrawer = ({ isOpen, onClose, domains }) => {
       </div>
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
+        <div>
+          <h3 style={{ fontSize: '12px', color: 'var(--dim)', marginBottom: '8px', textTransform: 'uppercase' }}>Routing & Execution Debug</h3>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px' }}>
+            <div>
+              <div style={{ fontSize: '11px', color: 'var(--dim)', marginBottom: '6px' }}>Recent Conversation</div>
+              <div style={{ border: '1px solid var(--seam)', backgroundColor: 'var(--coal)', padding: '10px', maxHeight: '140px', overflowY: 'auto' }}>
+                {lastConversation.length > 0 ? lastConversation.map((msg) => (
+                  <div key={msg.id} style={{ marginBottom: '6px', fontFamily: 'var(--font-mono)', fontSize: '11px' }}>
+                    <span style={{ color: 'var(--text-ghost)' }}>[{new Date(msg.timestamp).toLocaleTimeString([], { hour12: false })}]</span>{' '}
+                    <span style={{ color: msg.role === 'user' ? 'var(--amber)' : 'var(--bright)' }}>{msg.role.toUpperCase()}:</span>{' '}
+                    <span style={{ color: 'var(--body)' }}>{String(msg.text || '').slice(0, 240)}</span>
+                  </div>
+                )) : (
+                  <div style={{ color: 'var(--dim)' }}>-- No messages --</div>
+                )}
+              </div>
+              {(() => {
+                const lastAssist = [...lastConversation].reverse().find((m) => m.role !== 'user' && m.routing);
+                if (!lastAssist) return null;
+                const r = lastAssist.routing || {};
+                return (
+                  <div style={{ marginTop: '10px', border: '1px solid var(--seam)', backgroundColor: 'var(--coal)', padding: '8px', fontFamily: 'var(--font-mono)', fontSize: '11px' }}>
+                    <div style={{ color: 'var(--dim)', marginBottom: '6px' }}>Last Assistant Routing</div>
+                    <div style={{ color: 'var(--body)' }}>
+                      provider={r.provider} model={r.model} mode={r.mode} capability={r.capability}
+                    </div>
+                    <div style={{ color: 'var(--body)' }}>
+                      router={JSON.stringify(r.router || {})} decision={JSON.stringify(r.decision || {})}
+                    </div>
+                  </div>
+                );
+              })()}
+            </div>
+            <div>
+              <div style={{ fontSize: '11px', color: 'var(--dim)', marginBottom: '6px' }}>Automation Console</div>
+              <div style={{ border: '1px solid var(--seam)', backgroundColor: 'var(--coal)', padding: '10px', maxHeight: '140px', overflowY: 'auto' }}>
+                {automationConsole.length > 0 ? automationConsole.slice(-20).map((line, i) => (
+                  <div key={i} style={{ color: line.level === 'ERROR' ? 'var(--red-err)' : line.level === 'SUCCESS' ? 'var(--green-ok)' : 'var(--body)', fontFamily: 'var(--font-mono)', fontSize: '11px' }}>
+                    [{line.timestamp}] {line.level} {line.message}
+                  </div>
+                )) : (
+                  <div style={{ color: 'var(--dim)' }}>-- No entries --</div>
+                )}
+              </div>
+            </div>
+          </div>
+          <div style={{ marginTop: '12px' }}>
+            <div style={{ fontSize: '11px', color: 'var(--dim)', marginBottom: '6px' }}>Routing & Agent Events</div>
+            <div style={{ border: '1px solid var(--seam)', backgroundColor: 'var(--coal)', padding: '10px', maxHeight: '220px', overflowY: 'auto' }}>
+              {routingEntries.length > 0 ? routingEntries.slice(-80).map((entry, idx) => {
+                const t = entry?.type || "";
+                const ts = entry?.timestamp || "-";
+                const p = entry?.payload || {};
+                const highlight = /task_agent_|capability_group_selected|cloud_plan/i.test(t);
+                const color = highlight ? 'var(--amber)' : 'var(--body)';
+                const small = { fontFamily: 'var(--font-mono)', fontSize: '11px' };
+                if (t === 'task_agent_intent_classified') {
+                  return (
+                    <div key={idx} style={{ color, ...small }}>
+                      [{ts}] intent={p.intent_type} group={p.capability_group} mode={p.planning_mode} needs_plan={String(p.requires_planning)}
+                    </div>
+                  );
+                }
+                if (t === 'capability_group_selected') {
+                  return (
+                    <div key={idx} style={{ color, ...small }}>
+                      [{ts}] group_selected={p.group} goal={p.goal} iter={p.iteration}
+                    </div>
+                  );
+                }
+                if (t === 'task_agent_cloud_plan_attempt') {
+                  const stats = p.token_stats || {};
+                  return (
+                    <div key={idx} style={{ color, ...small }}>
+                      [{ts}] cloud_attempt mode={p.planning_mode} group={p.capability_group} can_use_cloud={String(p.can_use_cloud)} tokens={stats.current_usage}/{stats.daily_limit}
+                    </div>
+                  );
+                }
+                if (t === 'task_agent_cloud_plan_generated') {
+                  const stats = p.token_stats || {};
+                  return (
+                    <div key={idx} style={{ color, ...small }}>
+                      [{ts}] cloud_plan steps={p.steps_count} mode={p.planning_mode} group={p.capability_group} provider={p.cloud_provider} tokens={stats.current_usage}/{stats.daily_limit} placeholders={p.placeholder_count} sensitive_filtered={String(p.sensitive_filtered)}
+                    </div>
+                  );
+                }
+                if (t === 'task_agent_local_plan_generated') {
+                  return (
+                    <div key={idx} style={{ color, ...small }}>
+                      [{ts}] local_plan steps={p.steps_count} mode={p.planning_mode} group={p.capability_group}
+                    </div>
+                  );
+                }
+                if (t === 'task_agent_step') {
+                  return (
+                    <div key={idx} style={{ color, ...small }}>
+                      [{ts}] step iter={p.iteration} action={p.action} params={JSON.stringify(p.params || {})}
+                    </div>
+                  );
+                }
+                if (t === 'LLM_REPLIED') {
+                  return (
+                    <div key={idx} style={{ color, ...small }}>
+                      [{ts}] llm_replied provider={p.provider} model={p.model} text_len={(p.text || '').length}
+                    </div>
+                  );
+                }
+                return (
+                  <div key={idx} style={{ color, ...small }}>
+                    [{ts}] {t} {JSON.stringify(p)}
+                  </div>
+                );
+              }) : (
+                <div style={{ color: 'var(--dim)' }}>-- No events --</div>
+              )}
+            </div>
+          </div>
+        </div>
+
         <div>
           <h3 style={{ fontSize: '12px', color: 'var(--dim)', marginBottom: '8px', textTransform: 'uppercase' }}>System</h3>
           <Row label="Use Persona">

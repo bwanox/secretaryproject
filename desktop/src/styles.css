@@ -385,6 +385,16 @@ input, textarea {
   100% { opacity: 1; box-shadow: 0 0 0 0 rgba(245, 166, 35, 0); }
 }
 
+@keyframes agent-status-running {
+  0% { opacity: 1; box-shadow: 0 0 0 0 rgba(245, 166, 35, 0.35); }
+  50% { opacity: 0.55; box-shadow: 0 0 0 6px rgba(245, 166, 35, 0); }
+  100% { opacity: 1; box-shadow: 0 0 0 0 rgba(245, 166, 35, 0); }
+}
+
+.agent-status-dot.running {
+  animation: agent-status-running 0.9s infinite;
+}
+
 @keyframes fadeIn {
   to { opacity: 1; }
 }

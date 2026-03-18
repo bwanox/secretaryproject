@@ -333,22 +333,21 @@ class ScreenStateCapture:
         state.app_name = app_info.get("app_name", "")
         state.window_title = app_info.get("window_title", "")
 
-        # 2) Screenshot
-        screenshot = self._take_screenshot()
+        need_screenshot = bool(include_screenshot_b64 or self._enable_ai_description or self._enable_ocr or self._enable_yolo)
+        screenshot = self._take_screenshot() if need_screenshot else None
         if screenshot is not None:
             state.screen_size = screenshot.size
-            # 3-6) Parallel perception: OCR, YOLO, Vision LLM
             try:
                 from concurrent.futures import ThreadPoolExecutor
             except Exception:
                 ThreadPoolExecutor = None  # type: ignore
-            
+
             if ThreadPoolExecutor is not None:
                 with ThreadPoolExecutor(max_workers=4) as ex:
                     fut_ocr = ex.submit(self._extract_text, screenshot) if self._enable_ocr else None
                     fut_yolo = ex.submit(self._detect_ui_elements, screenshot) if self._enable_yolo else None
                     fut_comp = ex.submit(self._compress_screenshot, screenshot) if (include_screenshot_b64 or self._enable_ai_description) else None
-                    
+
                     if fut_ocr is not None:
                         try:
                             state.visible_text = fut_ocr.result(timeout=8)
@@ -364,7 +363,7 @@ class ScreenStateCapture:
                             state.screenshot_b64 = fut_comp.result(timeout=6)
                         except Exception:
                             state.screenshot_b64 = ""
-                    
+
                     if self._enable_ai_description and state.screenshot_b64:
                         try:
                             fut_desc = ex.submit(self._describe_screen, state.screenshot_b64, screenshot.size)
@@ -372,7 +371,6 @@ class ScreenStateCapture:
                         except Exception:
                             state.ai_description = ""
             else:
-                # Fallback sequential
                 if self._enable_ocr:
                     state.visible_text = self._extract_text(screenshot)
                 if self._enable_yolo:

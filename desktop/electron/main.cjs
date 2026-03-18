@@ -23,7 +23,7 @@ function getProjectRoot() {
 function resolvePythonExecutable() {
   const explicit = process.env.SECRETARY_PYTHON;
   if (explicit) {
-    return explicit;
+    return path.isAbsolute(explicit) ? explicit : path.join(getProjectRoot(), explicit);
   }
 
   const venv = process.env.VIRTUAL_ENV;

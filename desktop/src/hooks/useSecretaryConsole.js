@@ -138,6 +138,7 @@ function useSecretaryConsole() {
   const [eventPayloadText, setEventPayloadText] = useState(defaultEventPayload());
   const [eventAutoscroll, setEventAutoscroll] = useState(true);
   const [eventMonitorLines, setEventMonitorLines] = useState([]);
+  const [eventMonitorEntries, setEventMonitorEntries] = useState([]);
 
   const [personaUsername, setPersonaUsername] = useState("default");
   const [personaStatus, setPersonaStatus] = useState("Not loaded");
@@ -239,6 +240,15 @@ function useSecretaryConsole() {
   const appendEventMonitor = useCallback((line) => {
     setEventMonitorLines((prev) => {
       const next = [...prev, line];
+      if (next.length > 1000) {
+        return next.slice(next.length - 1000);
+      }
+      return next;
+    });
+  }, []);
+  const appendEventEntry = useCallback((entry) => {
+    setEventMonitorEntries((prev) => {
+      const next = [...prev, entry];
       if (next.length > 1000) {
         return next.slice(next.length - 1000);
       }
@@ -526,6 +536,11 @@ function useSecretaryConsole() {
           }
           const line = `[${data.timestamp}] ${data.event_type}  ${JSON.stringify(data.payload ?? {})}`;
           appendEventMonitor(line);
+          appendEventEntry({
+            timestamp: data.timestamp,
+            type: data.event_type,
+            payload: data.payload ?? {},
+          });
           return;
         }
         case "health_check_complete": {
@@ -699,6 +714,46 @@ function useSecretaryConsole() {
         }
         case "automation_result": {
           appendAutomationConsole(data.success ? "SUCCESS" : "ERROR", `${data.action_name}: ${data.result}`);
+          return;
+        }
+        case "task_agent_started": {
+          const msg = data.summary || data.goal || "Agent started";
+          appendAutomationConsole("INFO", msg);
+          return;
+        }
+        case "task_agent_step": {
+          const iter = data.iteration ?? "?";
+          const act = data.action || "unknown";
+          const p = data.params ? JSON.stringify(data.params).slice(0, 120) : "";
+          appendAutomationConsole("INFO", `Step ${iter}: ${act} ${p}`);
+          return;
+        }
+        case "task_agent_done": {
+          const ok = Boolean(data.success);
+          const msg = data.summary || data.goal || "Agent completed";
+          appendAutomationConsole(ok ? "SUCCESS" : "ERROR", msg);
+          return;
+        }
+        case "task_agent_stuck": {
+          const reason = data.reason || "Agent stuck";
+          appendAutomationConsole("ERROR", reason);
+          return;
+        }
+        case "task_agent_max_iterations": {
+          const reason = data.reason || "Max iterations reached";
+          appendAutomationConsole("ERROR", reason);
+          return;
+        }
+        case "context_injected": {
+          const goal = data.goal || "";
+          appendAutomationConsole("INFO", `Context injected for goal: ${goal.slice(0, 120)}`);
+          return;
+        }
+        case "ACTION_EXECUTED": {
+          const cmd = data.command || {};
+          const act = cmd.action || "unknown";
+          const res = data.result ? String(data.result).slice(0, 160) : "";
+          appendAutomationConsole("INFO", `Executed: ${act} → ${res}`);
           return;
         }
         case "bridge_error":
@@ -1320,6 +1375,46 @@ function useSecretaryConsole() {
     }
   }, [appendAutomationConsole, automationPrompt, invoke, runtime.event_bus_running]);
 
+  const runAutomationFromPromptWithAgent = useCallback(async (agent) => {
+    setBannerError("");
+    const cleanPrompt = automationPrompt.trim();
+    if (!cleanPrompt) {
+      setBannerError("Automation request is required.");
+      return;
+    }
+    setAutomationGenerateStatus("Running...");
+    setAutomationClarifications([]);
+    setAutomationStatus("Automation running...");
+    appendAutomationConsole("INFO", "Automation requested (AI)");
+    const appendDirectResult = !runtime.event_bus_running;
+    try {
+      const result = await invoke("automation_run_prompt", { prompt: cleanPrompt, agent });
+      if (result.command) {
+        setAutomationCommandJson(JSON.stringify(result.command, null, 2));
+      }
+      if (result.success) {
+        setAutomationGenerateStatus(`Ran (${result.source || "local"})`);
+        setAutomationStatus("Completed");
+        if (appendDirectResult) {
+          appendAutomationConsole("SUCCESS", `Automation: ${result.result}`);
+        }
+        return;
+      }
+      const questions = Array.isArray(result.clarifications) ? result.clarifications : [];
+      setAutomationClarifications(questions);
+      setAutomationGenerateStatus("Needs details");
+      setAutomationStatus("Needs details");
+      if (appendDirectResult) {
+        appendAutomationConsole("ERROR", result.error || "Automation needs more detail.");
+      }
+    } catch (error) {
+      setAutomationGenerateStatus("Failed");
+      setAutomationStatus("Failed");
+      appendAutomationConsole("ERROR", `Automation: ${formatError(error)}`);
+      setBannerError(formatError(error));
+    }
+  }, [appendAutomationConsole, automationPrompt, invoke, runtime.event_bus_running]);
+
   const setAutomationPolicy = useCallback(
     async (approvalMode, riskThreshold) => {
       try {
@@ -1379,6 +1474,111 @@ function useSecretaryConsole() {
       setBannerError(formatError(error));
     }
   }, [appendAutomationConsole, automationCommandJson, automationCommandName, invoke, runtime.event_bus_running]);
+
+  const runCustomAutomationWithAgent = useCallback(async (agent) => {
+    setBannerError("");
+    const cleanJson = automationCommandJson.trim();
+    if (!cleanJson) {
+      setBannerError("Automation JSON is required.");
+      return;
+    }
+    let command;
+    try {
+      command = JSON.parse(cleanJson);
+    } catch (error) {
+      setBannerError(`Invalid JSON: ${formatError(error)}`);
+      return;
+    }
+    const label = automationCommandName.trim() || "Automation action";
+    setAutomationStatus(`${label} running...`);
+    appendAutomationConsole("INFO", `${label} requested`);
+    const appendDirectResult = !runtime.event_bus_running;
+    try {
+      const result = await invoke("automation_run", {
+        action_name: label,
+        command,
+        agent,
+      });
+      if (result.success) {
+        setAutomationStatus("Completed");
+        if (appendDirectResult) {
+          appendAutomationConsole("SUCCESS", `${label}: ${result.result}`);
+        }
+      } else {
+        setAutomationStatus("Failed");
+        if (appendDirectResult) {
+          appendAutomationConsole("ERROR", `${label}: ${result.result}`);
+        }
+      }
+    } catch (error) {
+      setAutomationStatus("Failed");
+      appendAutomationConsole("ERROR", `${label}: ${formatError(error)}`);
+      setBannerError(formatError(error));
+    }
+  }, [appendAutomationConsole, automationCommandJson, automationCommandName, invoke, runtime.event_bus_running]);
+
+  const listTasks = useCallback(async () => {
+    try {
+      const result = await invoke("task_list", {});
+      return {
+        tasks: Array.isArray(result.tasks) ? result.tasks : [],
+        paused: !!result.paused,
+      };
+    } catch (error) {
+      appendAutomationConsole("ERROR", `Task list: ${formatError(error)}`);
+      return { tasks: [], paused: false };
+    }
+  }, [appendAutomationConsole, invoke]);
+
+  const pauseTasks = useCallback(
+    async (paused) => {
+      try {
+        const result = await invoke("task_pause", { paused: !!paused });
+        appendAutomationConsole("INFO", `Task queue ${result.paused ? "paused" : "resumed"}.`);
+        return !!result.paused;
+      } catch (error) {
+        appendAutomationConsole("ERROR", `Task pause: ${formatError(error)}`);
+        return false;
+      }
+    },
+    [appendAutomationConsole, invoke],
+  );
+
+  const cancelTask = useCallback(
+    async (index) => {
+      try {
+        await invoke("task_cancel", { index });
+        appendAutomationConsole("INFO", `Task #${index} canceled.`);
+      } catch (error) {
+        appendAutomationConsole("ERROR", `Task cancel: ${formatError(error)}`);
+      }
+    },
+    [appendAutomationConsole, invoke],
+  );
+
+  const updateTaskPriority = useCallback(
+    async (index, priority) => {
+      try {
+        await invoke("task_update_priority", { index, priority });
+        appendAutomationConsole("INFO", `Task #${index} priority set to ${priority}.`);
+      } catch (error) {
+        appendAutomationConsole("ERROR", `Task priority: ${formatError(error)}`);
+      }
+    },
+    [appendAutomationConsole, invoke],
+  );
+
+  const retryTask = useCallback(
+    async (index) => {
+      try {
+        await invoke("task_retry", { index });
+        appendAutomationConsole("INFO", `Task #${index} scheduled to retry.`);
+      } catch (error) {
+        appendAutomationConsole("ERROR", `Task retry: ${formatError(error)}`);
+      }
+    },
+    [appendAutomationConsole, invoke],
+  );
 
   const loadPersona = useCallback(async () => {
     setBannerError("");
@@ -1800,7 +2000,9 @@ function useSecretaryConsole() {
         automationClarifications,
         onGenerateAutomationCommand: generateAutomationCommand,
         onRunAutomationFromPrompt: runAutomationFromPrompt,
+        onRunAutomationFromPromptWithAgent: runAutomationFromPromptWithAgent,
         onRunCustomAutomation: runCustomAutomation,
+        onRunCustomAutomationWithAgent: runCustomAutomationWithAgent,
         onSetAutomationPolicyAllow: () => setAutomationPolicy("allow"),
         onSetAutomationPolicyPermissive: () => setAutomationPolicy(undefined, 0.7),
         onExecuteOpenApp: () =>
@@ -1809,6 +2011,57 @@ function useSecretaryConsole() {
           executeAutomation("automation_open_page", { url: pageUrl }, "Open page", setAutoPageStatus),
         onExecuteSearch: () =>
           executeAutomation("automation_search", { query: searchQuery }, "Search web", setAutoSearchStatus),
+        onExecuteOpenAppWithAgent: (agent) =>
+          executeAutomation("automation_open_app", { application: appName, agent }, "Open application", setAutoOpenStatus),
+        onExecuteOpenPageWithAgent: (agent) =>
+          executeAutomation("automation_open_page", { url: pageUrl, agent }, "Open page", setAutoPageStatus),
+        onExecuteSearchWithAgent: (agent) =>
+          executeAutomation("automation_search", { query: searchQuery, agent }, "Search web", setAutoSearchStatus),
+        onListAgents: async () => {
+          const result = await invoke("agent_list", {});
+          return Array.isArray(result.agents) ? result.agents : [];
+        },
+        onSaveAgent: async (agent) => {
+          const result = await invoke("agent_save", { agent });
+          return result;
+        },
+        onDeleteAgent: async (agent_id) => {
+          const result = await invoke("agent_delete", { agent_id });
+          return result;
+        },
+        onReorderAgents: async (order_ids) => {
+          const ids = Array.isArray(order_ids) ? order_ids : [];
+          const result = await invoke("agent_reorder", { order_ids: ids });
+          return result;
+        },
+        onRunAgent: async (agent_id, promptText, allowedTools = undefined, planActions = undefined) => {
+          const params = { agent_id, prompt: promptText };
+          if (Array.isArray(allowedTools) && allowedTools.length > 0) {
+            params.allowed_tools = allowedTools;
+          }
+          if (Array.isArray(planActions) && planActions.length > 0) {
+            params.plan_actions = planActions;
+          }
+          const result = await invoke("agent_run", params);
+          return result;
+        },
+        onPreviewAgentPlan: async (agent_id, promptText) => {
+          const result = await invoke("agent_plan", { agent_id, prompt: promptText });
+          return result;
+        },
+        onEnqueueAgentTask: async (agent_id, promptText, priority = 5, maxRetries = 1) => {
+          const result = await invoke("agent_enqueue", { agent_id, prompt: promptText, priority, max_retries: maxRetries });
+          return result;
+        },
+        onRunCoordinatorPipeline: async (coordinator_id, agent_ids, goalText) => {
+          const result = await invoke("agent_run_pipeline", { coordinator_id, agent_ids, goal: goalText });
+          return result;
+        },
+        onListTasks: listTasks,
+        onPauseTasks: pauseTasks,
+        onCancelTask: cancelTask,
+        onUpdateTaskPriority: updateTaskPriority,
+        onRetryTask: retryTask,
       },
       eventBus: {
         eventType,
@@ -1818,6 +2071,7 @@ function useSecretaryConsole() {
         eventAutoscroll,
         setEventAutoscroll,
         eventMonitorLines,
+      eventMonitorEntries,
         runtime,
         monitorRef,
         onStartEventBus: startEventBus,

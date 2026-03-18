@@ -1,5 +1,6 @@
 from typing import List, Optional
 import os
+from urllib.parse import parse_qs, quote_plus, unquote, urlparse
 
 from playwright.sync_api import Browser, Page, sync_playwright
 
@@ -404,25 +405,121 @@ class BrowserManager:
         _walk(snapshot, 0)
         return buckets
 
+    @staticmethod
+    def _normalize_search_result_href(href: Optional[str]) -> str:
+        value = str(href or "").strip()
+        if not value:
+            return ""
+        if value.startswith("//"):
+            value = f"https:{value}"
+        parsed = urlparse(value)
+        if value.startswith("/url?") or (parsed.netloc and "google." in parsed.netloc.lower() and parsed.path == "/url"):
+            query = parse_qs(parsed.query or "")
+            target = query.get("q") or query.get("url") or []
+            value = unquote(str(target[0] or "").strip()) if target else ""
+            if not value:
+                return ""
+            parsed = urlparse(value)
+        if not value.startswith(("http://", "https://")):
+            return ""
+        host = str(parsed.netloc or "").lower()
+        if not host:
+            return ""
+        blocked_hosts = ("google.", "googleusercontent.com", "gstatic.com", "webcache.googleusercontent.com")
+        if any(host == blocked or host.endswith(f".{blocked}") for blocked in blocked_hosts):
+            return ""
+        return value
+
+    def _collect_search_result_urls(self, selectors: List[str], max_results: int = 5) -> List[str]:
+        if self.page is None:
+            return []
+        urls: List[str] = []
+        seen = set()
+        for selector in selectors:
+            try:
+                links = self.page.query_selector_all(selector)
+            except Exception:
+                continue
+            for link in links:
+                href = ""
+                try:
+                    href = str(link.get_attribute("href") or "").strip()
+                except Exception:
+                    href = ""
+                normalized = self._normalize_search_result_href(href)
+                if not normalized or normalized in seen:
+                    continue
+                seen.add(normalized)
+                urls.append(normalized)
+                if len(urls) >= max(1, int(max_results or 5)):
+                    return urls
+        return urls
+
+    def _try_search_provider(
+        self,
+        search_url: str,
+        selectors: List[str],
+        max_results: int = 5,
+        consent_selectors: Optional[List[str]] = None,
+    ) -> List[str]:
+        if self.page is None:
+            return []
+        try:
+            self.page.goto(search_url, wait_until="domcontentloaded", timeout=20000)
+        except Exception:
+            return []
+        for selector in list(consent_selectors or []):
+            try:
+                locator = self.page.locator(selector)
+                if locator.count() > 0:
+                    locator.first.click(timeout=2000)
+                    break
+            except Exception:
+                continue
+        for selector in selectors:
+            try:
+                self.page.wait_for_selector(selector, timeout=8000)
+                break
+            except Exception:
+                continue
+        return self._collect_search_result_urls(selectors, max_results=max_results)
+
     def google_search(self, query: str) -> List[str]:
         if self.page is None:
             return ["Error during Google search: browser page is not initialized."]
+        clean_query = str(query or "").strip()
+        if not clean_query:
+            return ["Error during Google search: query is required."]
         try:
-            self.open_page("https://www.google.com")
-            self.page.fill("input[name='q']", query)
-            self.page.keyboard.press("Enter")
-            self.page.wait_for_selector("#search")
-            links = self.page.query_selector_all("#search a")
-            urls = []
-            for link in links:
-                href = link.get_attribute("href")
-                if href and href.startswith("http"):
-                    urls.append(href)
-                if len(urls) >= 3:
-                    break
-            return urls
+            providers = [
+                (
+                    f"https://www.google.com/search?q={quote_plus(clean_query)}&hl=en",
+                    ["#search a", "a h3", "div.yuRUbf a", "div.g a[href]"],
+                    [
+                        "button:has-text('Accept all')",
+                        "button:has-text('I agree')",
+                        "button:has-text('Accept')",
+                        "form[action*='consent'] button",
+                    ],
+                ),
+                (
+                    f"https://duckduckgo.com/?q={quote_plus(clean_query)}&ia=web",
+                    ["a[data-testid='result-title-a']", "article h2 a", "a.result__a", "ol li a[href]"],
+                    [],
+                ),
+            ]
+            for search_url, selectors, consent_selectors in providers:
+                urls = self._try_search_provider(
+                    search_url,
+                    selectors=selectors,
+                    max_results=5,
+                    consent_selectors=consent_selectors,
+                )
+                if urls:
+                    return urls
+            return [f"Error during web search: no results found for '{clean_query}'."]
         except Exception as e:
-            return [f"Error during Google search: {e}"]
+            return [f"Error during web search: {e}"]
 
     def close(self):
         if self.browser:

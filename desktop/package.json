@@ -6,11 +6,11 @@
   "main": "electron/main.cjs",
   "type": "module",
   "scripts": {
-    "dev": "concurrently -k \"vite --port 5174\" \"wait-on tcp:5174 && ELECTRON_RENDERER_URL=http://127.0.0.1:5174 electron .\"",
+    "dev": "concurrently -k \"vite --port 5174\" \"wait-on tcp:5174 && SECRETARY_PYTHON=./.venv/bin/python ELECTRON_RENDERER_URL=http://127.0.0.1:5174 electron .\"",
     "build": "vite build",
     "build:bridge": "PYINSTALLER_CONFIG_DIR=./bridge_cache ../.venv/bin/pyinstaller --name secretary-bridge --onefile --clean --paths .. --distpath ./bridge_dist --workpath ./bridge_build ../app/gui/secretary_bridge.py",
     "dist": "npm run build && npm run build:bridge && electron-builder",
-    "start": "electron ."
+    "start": "SECRETARY_PYTHON=./.venv/bin/python electron ."
   },
   "dependencies": {
     "react-markdown": "^9.0.1",

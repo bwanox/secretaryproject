@@ -13,6 +13,7 @@ from datetime import datetime
 from tkinter import messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 from typing import Any, Callable, Dict, List, Optional, Tuple
+import time
 
 try:
     from dotenv import load_dotenv
@@ -27,6 +28,7 @@ from app.core.event_bus import EventBus
 from app.database import Log, get_sync_session
 from app.llm_client import AssistantLLM
 from app.gui.secretary_service import SecretaryService
+from app.cloud import SecurityGuard
 try:
     from app.perception.audio import DragonEar
     DRAGONEAR_IMPORT_ERROR: Optional[Exception] = None
@@ -49,6 +51,7 @@ class SecretaryControlPanel(tk.Tk):
         ("automation", "Automation"),
         ("event_bus", "Event Bus"),
         ("persona", "Persona Engine"),
+        ("agents", "Agents"),
         ("logs", "Logs"),
     )
 
@@ -79,6 +82,7 @@ class SecretaryControlPanel(tk.Tk):
         self.local_llm = AssistantLLM(provider="ollama")
         self.cloud_llm = AssistantLLM(provider=self._assistant_cloud_provider)
         self.llm = self.local_llm
+        self.security_guard = SecurityGuard()
         self.dispatcher: Optional[ActionDispatcher] = None
         self.event_bus: Optional[EventBus] = None
         self.event_callbacks: Dict[str, Callable[[dict], None]] = {}
@@ -119,6 +123,7 @@ class SecretaryControlPanel(tk.Tk):
         self._build_overview_domain()
         self._build_assistant_domain()
         self._build_automation_domain()
+        self._build_agents_domain()
         self._build_event_bus_domain()
         self._build_persona_domain()
         self._build_logs_domain()
@@ -127,16 +132,24 @@ class SecretaryControlPanel(tk.Tk):
         self.set_status("idle", "Ready")
 
     def _pick_assistant_llm(self, prompt: str) -> AssistantLLM:
+        """Pick the appropriate LLM based on prompt sensitivity and configuration."""
         mode = self._assistant_llm_mode
         if mode == "cloud":
             return self.cloud_llm if self.cloud_llm.is_configured() else self.local_llm
         if mode == "local":
             return self.local_llm
+        
         prompt_text = (prompt or "").lower()
-        if self._is_sensitive_prompt(prompt_text):
+        
+        # Use enhanced security guard for sensitivity detection
+        if self.security_guard.is_sensitive_request(prompt_text):
+            print(f"[SecurityGuard] Sensitive request detected, forcing local LLM")
             return self.local_llm
+            
+        # Check if cloud is preferred for this prompt
         if self._is_cloud_preferred_prompt(prompt_text) and self.cloud_llm.is_configured():
             return self.cloud_llm
+            
         return self.local_llm
 
     @staticmethod
@@ -1280,6 +1293,504 @@ class SecretaryControlPanel(tk.Tk):
         self.automation_output.tag_config("INFO", foreground=self.palette["text_secondary"])
         self.automation_output.tag_config("SUCCESS", foreground=self.palette["success"])
         self.automation_output.tag_config("ERROR", foreground=self.palette["danger"])
+
+    # ------------------------------------------------------------------
+    # Domain: Agents
+    # ------------------------------------------------------------------
+    def _build_agents_domain(self) -> None:
+        frame, content = self._create_domain_container(
+            "Agents",
+            "Visual workflow builder to compose triggers → agents → conditions → actions",
+        )
+        self.domain_frames["agents"] = frame
+
+        builder_card = self._create_card(content, "Workflow Builder", "Compose a simple pipeline and run it")
+        builder_card.pack(fill="x", pady=(0, 16))
+
+        # Coordinator agent and goal
+        row_top = tk.Frame(builder_card, bg=self.palette["bg_elevated"])
+        row_top.pack(fill="x", padx=16, pady=(10, 6))
+
+        tk.Label(
+            row_top, text="Coordinator Agent", bg=self.palette["bg_elevated"], fg=self.palette["text_secondary"], font=("Avenir Next", 10)
+        ).pack(side="left")
+        self.coordinator_var = tk.StringVar(value="")
+        self.coordinator_select = ttk.Combobox(row_top, textvariable=self.coordinator_var, width=40)
+        self.coordinator_select.pack(side="left", padx=(8, 16))
+
+        tk.Label(
+            row_top, text="Goal", bg=self.palette["bg_elevated"], fg=self.palette["text_secondary"], font=("Avenir Next", 10)
+        ).pack(side="left")
+        self.pipeline_goal_var = tk.StringVar(value="Research AI news and summarize")
+        self.pipeline_goal_entry = ttk.Entry(row_top, textvariable=self.pipeline_goal_var, width=50)
+        self.pipeline_goal_entry.pack(side="left", padx=(8, 0))
+
+        # Agents list and sequencing
+        row_mid = tk.Frame(builder_card, bg=self.palette["bg_elevated"])
+        row_mid.pack(fill="x", padx=16, pady=(6, 10))
+
+        left_col = tk.Frame(row_mid, bg=self.palette["bg_elevated"])
+        left_col.pack(side="left", fill="both", expand=True, padx=(0, 10))
+        tk.Label(left_col, text="Available Agents", bg=self.palette["bg_elevated"], fg=self.palette["text_secondary"], font=("Avenir Next", 10)).pack(anchor="w")
+        self.agents_listbox = tk.Listbox(left_col, height=8)
+        self.agents_listbox.pack(fill="both", expand=True)
+
+        right_col = tk.Frame(row_mid, bg=self.palette["bg_elevated"])
+        right_col.pack(side="left", fill="both", expand=True, padx=(10, 0))
+        tk.Label(right_col, text="Pipeline Sequence", bg=self.palette["bg_elevated"], fg=self.palette["text_secondary"], font=("Avenir Next", 10)).pack(anchor="w")
+        self.sequence_listbox = tk.Listbox(right_col, height=8)
+        self.sequence_listbox.pack(fill="both", expand=True)
+
+        controls = tk.Frame(builder_card, bg=self.palette["bg_elevated"])
+        controls.pack(fill="x", padx=16, pady=(0, 12))
+        add_btn = self._create_button(controls, "Add →", lambda: self._add_agent_to_sequence(), variant="primary")
+        add_btn.pack(side="left")
+        up_btn = self._create_button(controls, "Move Up", lambda: self._move_sequence_item(-1))
+        up_btn.pack(side="left", padx=(10, 0))
+        down_btn = self._create_button(controls, "Move Down", lambda: self._move_sequence_item(1))
+        down_btn.pack(side="left", padx=(10, 0))
+        remove_btn = self._create_button(controls, "Remove", lambda: self._remove_sequence_item(), variant="danger")
+        remove_btn.pack(side="left", padx=(10, 0))
+        run_btn = self._create_button(controls, "Run Pipeline", self.run_pipeline_action, variant="primary")
+        run_btn.pack(side="right")
+
+        # Load agents
+        self._refresh_agents_ui()
+
+        perms_card = self._create_card(content, "Agent Permissions", "Grant tools once and persist")
+        perms_card.pack(fill="x", pady=(0, 16))
+        row_perm = tk.Frame(perms_card, bg=self.palette["bg_elevated"])
+        row_perm.pack(fill="x", padx=16, pady=(8, 10))
+        tk.Label(row_perm, text="Agent", bg=self.palette["bg_elevated"], fg=self.palette["text_secondary"], font=("Avenir Next", 10)).pack(side="left")
+        self.perm_agent_var = tk.StringVar(value="")
+        self.perm_agent_select = ttk.Combobox(row_perm, textvariable=self.perm_agent_var, width=36)
+        self.perm_agent_select.pack(side="left", padx=(8, 16))
+        self.perm_browser = tk.BooleanVar(value=False)
+        self.perm_files = tk.BooleanVar(value=False)
+        self.perm_terminal = tk.BooleanVar(value=False)
+        self.perm_messages = tk.BooleanVar(value=False)
+        tk.Checkbutton(row_perm, text="browser", variable=self.perm_browser, bg=self.palette["bg_elevated"], fg=self.palette["text_secondary"], selectcolor=self.palette["bg_surface"], activebackground=self.palette["bg_elevated"], activeforeground=self.palette["text_primary"]).pack(side="left", padx=(8, 0))
+        tk.Checkbutton(row_perm, text="files", variable=self.perm_files, bg=self.palette["bg_elevated"], fg=self.palette["text_secondary"], selectcolor=self.palette["bg_surface"], activebackground=self.palette["bg_elevated"], activeforeground=self.palette["text_primary"]).pack(side="left", padx=(8, 0))
+        tk.Checkbutton(row_perm, text="terminal", variable=self.perm_terminal, bg=self.palette["bg_elevated"], fg=self.palette["text_secondary"], selectcolor=self.palette["bg_surface"], activebackground=self.palette["bg_elevated"], activeforeground=self.palette["text_primary"]).pack(side="left", padx=(8, 0))
+        tk.Checkbutton(row_perm, text="messages", variable=self.perm_messages, bg=self.palette["bg_elevated"], fg=self.palette["text_secondary"], selectcolor=self.palette["bg_surface"], activebackground=self.palette["bg_elevated"], activeforeground=self.palette["text_primary"]).pack(side="left", padx=(8, 0))
+        save_perm_btn = self._create_button(row_perm, "Save Permissions", self.save_agent_permissions, "primary")
+        save_perm_btn.pack(side="right")
+
+        cache_card = self._create_card(content, "Cache Controls", "Inspect and clear caches")
+        cache_card.pack(fill="x", pady=(0, 16))
+        cache_row = tk.Frame(cache_card, bg=self.palette["bg_elevated"])
+        cache_row.pack(fill="x", padx=16, pady=(8, 10))
+        self.cache_stats_text = tk.StringVar(value="Plan: 0 | Skill: 0")
+        tk.Label(cache_row, textvariable=self.cache_stats_text, bg=self.palette["bg_elevated"], fg=self.palette["text_secondary"], font=("Avenir Next", 10)).pack(side="left")
+        refresh_cache_btn = self._create_button(cache_row, "Refresh", self.refresh_cache_stats, "secondary")
+        refresh_cache_btn.pack(side="right", padx=(8, 0))
+        clear_plan_btn = self._create_button(cache_row, "Clear Plan Cache", self.clear_plan_cache, "secondary")
+        clear_plan_btn.pack(side="right", padx=(8, 0))
+        clear_skill_btn = self._create_button(cache_row, "Clear Skill Cache", self.clear_skill_cache, "secondary")
+        clear_skill_btn.pack(side="right")
+        self.refresh_cache_stats()
+
+        graph_card = self._create_card(content, "Workflow Graph", "Compose nodes with branching and run")
+        graph_card.pack(fill="x", pady=(0, 16))
+        graph_top = tk.Frame(graph_card, bg=self.palette["bg_elevated"])
+        graph_top.pack(fill="x", padx=16, pady=(8, 10))
+        add_trig_btn = self._create_button(graph_top, "Add Trigger", lambda: self.add_graph_node("trigger"), "secondary")
+        add_trig_btn.pack(side="left")
+        add_agent_btn = self._create_button(graph_top, "Add Agent", lambda: self.add_graph_node("agent"), "secondary")
+        add_agent_btn.pack(side="left", padx=(8, 0))
+        add_cond_btn = self._create_button(graph_top, "Add Condition", lambda: self.add_graph_node("condition"), "secondary")
+        add_cond_btn.pack(side="left", padx=(8, 0))
+        add_action_btn = self._create_button(graph_top, "Add Action", lambda: self.add_graph_node("action"), "secondary")
+        add_action_btn.pack(side="left", padx=(8, 0))
+        save_graph_btn = self._create_button(graph_top, "Save Graph", self.save_graph_to_agent, "primary")
+        save_graph_btn.pack(side="right")
+        run_graph_btn = self._create_button(graph_top, "Run Graph", self.run_graph_workflow, "primary")
+        run_graph_btn.pack(side="right", padx=(8, 0))
+
+        graph_mid = tk.Frame(graph_card, bg=self.palette["bg_elevated"])
+        graph_mid.pack(fill="x", padx=16, pady=(0, 10))
+        left_g = tk.Frame(graph_mid, bg=self.palette["bg_elevated"])
+        left_g.pack(side="left", fill="both", expand=True)
+        right_g = tk.Frame(graph_mid, bg=self.palette["bg_elevated"])
+        right_g.pack(side="left", fill="both", expand=True)
+        tk.Label(left_g, text="Nodes", bg=self.palette["bg_elevated"], fg=self.palette["text_secondary"], font=("Avenir Next", 10)).pack(anchor="w")
+        self.graph_nodes_list = tk.Listbox(left_g, height=8)
+        self.graph_nodes_list.pack(fill="both", expand=True)
+        tk.Label(right_g, text="Edges", bg=self.palette["bg_elevated"], fg=self.palette["text_secondary"], font=("Avenir Next", 10)).pack(anchor="w")
+        self.graph_edges_list = tk.Listbox(right_g, height=8)
+        self.graph_edges_list.pack(fill="both", expand=True)
+        self.graph_canvas = tk.Canvas(graph_card, bg=self.palette["bg_surface"], height=280, highlightthickness=1, highlightbackground=self.palette["border"])
+        self.graph_canvas.pack(fill="x", padx=16, pady=(0, 12))
+        self.graph_ui_nodes: Dict[str, Dict[str, int]] = {}
+        self.graph_ui_edges: List[int] = []
+        self._drag_node_id: Optional[str] = None
+        self._drag_offset: Tuple[int, int] = (0, 0)
+        graph_bottom = tk.Frame(graph_card, bg=self.palette["bg_elevated"])
+        graph_bottom.pack(fill="x", padx=16, pady=(8, 12))
+        tk.Label(graph_bottom, text="From", bg=self.palette["bg_elevated"], fg=self.palette["text_secondary"]).pack(side="left")
+        self.graph_from_var = tk.StringVar(value="")
+        self.graph_from_select = ttk.Combobox(graph_bottom, textvariable=self.graph_from_var, width=26)
+        self.graph_from_select.pack(side="left", padx=(8, 16))
+        tk.Label(graph_bottom, text="To", bg=self.palette["bg_elevated"], fg=self.palette["text_secondary"]).pack(side="left")
+        self.graph_to_var = tk.StringVar(value="")
+        self.graph_to_select = ttk.Combobox(graph_bottom, textvariable=self.graph_to_var, width=26)
+        self.graph_to_select.pack(side="left", padx=(8, 16))
+        tk.Label(graph_bottom, text="Cond", bg=self.palette["bg_elevated"], fg=self.palette["text_secondary"]).pack(side="left")
+        self.graph_cond_type_var = tk.StringVar(value="always")
+        self.graph_cond_select = ttk.Combobox(graph_bottom, textvariable=self.graph_cond_type_var, values=["always", "contains", "not_contains"], width=14)
+        self.graph_cond_select.pack(side="left", padx=(8, 8))
+        self.graph_cond_value_var = tk.StringVar(value="")
+        self.graph_cond_value_entry = ttk.Entry(graph_bottom, textvariable=self.graph_cond_value_var, width=24)
+        self.graph_cond_value_entry.pack(side="left")
+        connect_btn = self._create_button(graph_bottom, "Connect", self.connect_graph_nodes, "secondary")
+        connect_btn.pack(side="right")
+
+        self.graph_nodes: list[dict] = []
+        self.graph_edges: list[dict] = []
+
+    def _refresh_agents_ui(self) -> None:
+        try:
+            agents_payload = self.service.list_agents()
+            items = agents_payload.get("items") or agents_payload.get("agents") or []
+            self.agents_listbox.delete(0, tk.END)
+            names = []
+            ids = []
+            for a in items:
+                name = a.get("name") or a.get("id")
+                aid = a.get("id")
+                names.append(name)
+                ids.append(aid)
+                self.agents_listbox.insert(tk.END, f"{name} ({aid})")
+            self._agent_ids_cache = ids
+            self.coordinator_select["values"] = ids
+            if ids and not self.coordinator_var.get():
+                self.coordinator_var.set(ids[0])
+        except Exception:
+            pass
+
+    def _add_agent_to_sequence(self) -> None:
+        try:
+            sel = self.agents_listbox.curselection()
+            if not sel:
+                return
+            idx = int(sel[0])
+            label = self.agents_listbox.get(idx)
+            self.sequence_listbox.insert(tk.END, label)
+        except Exception:
+            pass
+
+    def _move_sequence_item(self, delta: int) -> None:
+        try:
+            sel = self.sequence_listbox.curselection()
+            if not sel:
+                return
+            idx = int(sel[0])
+            new_idx = max(0, min(self.sequence_listbox.size() - 1, idx + delta))
+            if new_idx == idx:
+                return
+            text = self.sequence_listbox.get(idx)
+            self.sequence_listbox.delete(idx)
+            self.sequence_listbox.insert(new_idx, text)
+            self.sequence_listbox.select_set(new_idx)
+        except Exception:
+            pass
+
+    def _remove_sequence_item(self) -> None:
+        try:
+            sel = self.sequence_listbox.curselection()
+            if not sel:
+                return
+            idx = int(sel[0])
+            self.sequence_listbox.delete(idx)
+        except Exception:
+            pass
+
+    def run_pipeline_action(self) -> None:
+        coord = self.coordinator_var.get().strip()
+        goal = self.pipeline_goal_var.get().strip()
+        if not coord or not goal:
+            messagebox.showwarning("Pipeline", "Select a coordinator and enter a goal.")
+            return
+        # Extract agent IDs from sequence list entries "(name) (id)"
+        ids: List[str] = []
+        try:
+            for i in range(self.sequence_listbox.size()):
+                text = self.sequence_listbox.get(i)
+                if "(" in text and ")" in text:
+                    inside = text[text.rfind("(") + 1 : text.rfind(")")]
+                    if inside:
+                        ids.append(inside.strip())
+        except Exception:
+            pass
+        if not ids:
+            messagebox.showwarning("Pipeline", "Add at least one agent to the sequence.")
+            return
+        payload = self.service.run_pipeline(coord, ids, goal)
+        msg = str(payload.get("result") or payload.get("error") or "")
+        ok = bool(payload.get("success"))
+        self._append_console_output("Agents", msg, "SUCCESS" if ok else "ERROR")
+
+    def save_agent_permissions(self) -> None:
+        try:
+            agent_id = self.perm_agent_var.get().strip()
+            if not agent_id:
+                messagebox.showwarning("Permissions", "Select an agent.")
+                return
+            agents_payload = self.service.list_agents()
+            items = agents_payload.get("items") or agents_payload.get("agents") or []
+            target = None
+            for a in items:
+                if str(a.get("id")) == agent_id:
+                    target = a
+                    break
+            if target is None:
+                messagebox.showwarning("Permissions", "Agent not found.")
+                return
+            perms = []
+            if self.perm_browser.get():
+                perms.append("browser")
+            if self.perm_files.get():
+                perms.append("files")
+            if self.perm_terminal.get():
+                perms.append("terminal")
+            if self.perm_messages.get():
+                perms.append("messages")
+            target["permissions"] = perms
+            payload = self.service.save_agent(target)
+            ok = bool(payload.get("success", True))
+            msg = "Permissions saved." if ok else str(payload.get("error") or "Error")
+            self._append_console_output("Agents", msg, "SUCCESS" if ok else "ERROR")
+            self._refresh_agents_ui()
+        except Exception as exc:
+            self._append_console_output("Agents", f"Error: {exc}", "ERROR")
+
+    def refresh_cache_stats(self) -> None:
+        try:
+            stats = self.service.get_cache_stats()
+            pc = int((stats.get("plan_cache") or {}).get("count") or 0)
+            sc = int((stats.get("skill_cache") or {}).get("count") or 0)
+            self.cache_stats_text.set(f"Plan: {pc} | Skill: {sc}")
+        except Exception:
+            self.cache_stats_text.set("Plan: - | Skill: -")
+
+    def clear_plan_cache(self) -> None:
+        try:
+            payload = self.service.clear_plan_cache()
+            ok = bool(payload.get("success"))
+            self.refresh_cache_stats()
+            self._append_console_output("Agents", "Plan cache cleared." if ok else str(payload.get("error") or "Error"), "SUCCESS" if ok else "ERROR")
+        except Exception as exc:
+            self._append_console_output("Agents", f"Error: {exc}", "ERROR")
+
+    def clear_skill_cache(self) -> None:
+        try:
+            payload = self.service.clear_skill_cache()
+            ok = bool(payload.get("success"))
+            self.refresh_cache_stats()
+            self._append_console_output("Agents", "Skill cache cleared." if ok else str(payload.get("error") or "Error"), "SUCCESS" if ok else "ERROR")
+        except Exception as exc:
+            self._append_console_output("Agents", f"Error: {exc}", "ERROR")
+
+    def add_graph_node(self, kind: str) -> None:
+        try:
+            nid = f"n{int(time.time()*1000)}"
+            label = kind.title()
+            data = {}
+            if kind == "agent":
+                agent_ids = getattr(self, "_agent_ids_cache", []) or []
+                aid = agent_ids[0] if agent_ids else ""
+                data["agent_id"] = aid
+                label = f"Agent:{aid}"
+            if kind == "condition":
+                data["type"] = "always"
+                data["value"] = ""
+            node = {"id": nid, "type": kind, "label": label, "data": data, "pos": {"x": 60 + 40 * (len(self.graph_nodes) % 12), "y": 40 + 40 * (len(self.graph_nodes) // 12)}}
+            self.graph_nodes.append(node)
+            self.graph_nodes_list.insert(tk.END, f"{nid} [{kind}] {label}")
+            # draw node on canvas
+            x = int(node["pos"]["x"])
+            y = int(node["pos"]["y"])
+            w, h = 120, 38
+            rect = self.graph_canvas.create_rectangle(x, y, x + w, y + h, fill=self.palette["bg_elevated"], outline=self.palette["border"], width=1, tags=(nid, "node"))
+            text = self.graph_canvas.create_text(x + w / 2, y + h / 2, text=label, fill=self.palette["text_primary"], font=("Avenir Next", 10), tags=(nid, "node"))
+            self.graph_ui_nodes[nid] = {"rect": rect, "text": text}
+            self.graph_canvas.tag_bind(nid, "<Button-1>", lambda e, node_id=nid: self._on_node_press(e, node_id))
+            self.graph_canvas.tag_bind(nid, "<B1-Motion>", lambda e, node_id=nid: self._on_node_drag(e, node_id))
+            self.graph_canvas.tag_bind(nid, "<ButtonRelease-1>", lambda e, node_id=nid: self._on_node_release(e, node_id))
+            self._refresh_graph_selects()
+        except Exception as exc:
+            self._append_console_output("Agents", f"Error: {exc}", "ERROR")
+
+    def _refresh_graph_selects(self) -> None:
+        try:
+            ids = [n["id"] for n in self.graph_nodes]
+            self.graph_from_select["values"] = ids
+            self.graph_to_select["values"] = ids
+        except Exception:
+            pass
+
+    def connect_graph_nodes(self) -> None:
+        try:
+            frm = self.graph_from_var.get().strip()
+            to = self.graph_to_var.get().strip()
+            if not frm or not to or frm == to:
+                return
+            cond = self.graph_cond_type_var.get().strip() or "always"
+            val = self.graph_cond_value_var.get().strip()
+            edge = {"from": frm, "to": to, "cond": cond, "value": val}
+            self.graph_edges.append(edge)
+            self.graph_edges_list.insert(tk.END, f"{frm} -> {to} [{cond}:{val}]")
+            self._redraw_edges()
+        except Exception as exc:
+            self._append_console_output("Agents", f"Error: {exc}", "ERROR")
+
+    def save_graph_to_agent(self) -> None:
+        try:
+            coord = self.coordinator_var.get().strip()
+            if not coord:
+                messagebox.showwarning("Workflow", "Select a coordinator.")
+                return
+            agents_payload = self.service.list_agents()
+            items = agents_payload.get("items") or agents_payload.get("agents") or []
+            target = None
+            for a in items:
+                if str(a.get("id")) == coord:
+                    target = a
+                    break
+            if target is None:
+                messagebox.showwarning("Workflow", "Coordinator not found.")
+                return
+            bs = dict(target.get("builder_state") or {})
+            bs["graph"] = {"nodes": self.graph_nodes, "edges": self.graph_edges}
+            target["builder_state"] = bs
+            payload = self.service.save_agent(target)
+            ok = bool(payload.get("success", True))
+            msg = "Graph saved." if ok else str(payload.get("error") or "Error")
+            self._append_console_output("Agents", msg, "SUCCESS" if ok else "ERROR")
+        except Exception as exc:
+            self._append_console_output("Agents", f"Error: {exc}", "ERROR")
+
+    def run_graph_workflow(self) -> None:
+        try:
+            coord = self.coordinator_var.get().strip()
+            goal = self.pipeline_goal_var.get().strip()
+            if not coord or not goal:
+                messagebox.showwarning("Workflow", "Select a coordinator and enter a goal.")
+                return
+            path_ids: list[str] = []
+            last_result: str = ""
+            start_ids = [n["id"] for n in self.graph_nodes if n.get("type") == "trigger"]
+            current = start_ids[0] if start_ids else (self.graph_nodes[0]["id"] if self.graph_nodes else "")
+            visited = set()
+            while current and current not in visited:
+                visited.add(current)
+                node = next((n for n in self.graph_nodes if n["id"] == current), None)
+                if node is None:
+                    break
+                if node.get("type") == "agent":
+                    aid = str((node.get("data") or {}).get("agent_id") or "")
+                    if aid:
+                        path_ids.append(aid)
+                        payload = self.service.run_agent(aid, goal)
+                        ok = bool(payload.get("success"))
+                        res = str(payload.get("result") or payload.get("error") or "")
+                        last_result = res
+                        self._append_console_output("Agents", res, "SUCCESS" if ok else "ERROR")
+                # choose next edge using live result
+                next_edges = [e for e in self.graph_edges if e["from"] == current]
+                if not next_edges:
+                    break
+                chosen = None
+                rlow = (last_result or "").lower()
+                for e in next_edges:
+                    cond = str(e.get("cond", "always") or "always").lower()
+                    val = str(e.get("value", "") or "")
+                    vlow = val.lower()
+                    if cond == "contains" and vlow and vlow in rlow:
+                        chosen = e
+                        break
+                    if cond == "not_contains" and vlow and vlow not in rlow:
+                        chosen = e
+                        break
+                if chosen is None:
+                    chosen = next((e for e in next_edges if str(e.get("cond", "always")).lower() == "always"), None) or next_edges[0]
+                current = chosen["to"]
+                node = next((n for n in self.graph_nodes if n["id"] == current), None)
+                if node and node.get("type") == "action":
+                    break
+            if not path_ids:
+                messagebox.showwarning("Workflow", "No agent path found.")
+                return
+            ok = True
+            msg = f"Executed {len(path_ids)} agents."
+            self._append_console_output("Agents", msg, "SUCCESS" if ok else "ERROR")
+        except Exception as exc:
+            self._append_console_output("Agents", f"Error: {exc}", "ERROR")
+
+    def _on_node_press(self, event: tk.Event, node_id: str) -> None:
+        try:
+            items = self.graph_ui_nodes.get(node_id) or {}
+            rect = items.get("rect")
+            if rect:
+                x1, y1, x2, y2 = self.graph_canvas.coords(rect)
+                self._drag_offset = (int(event.x - x1), int(event.y - y1))
+            self._drag_node_id = node_id
+        except Exception:
+            pass
+
+    def _on_node_drag(self, event: tk.Event, node_id: str) -> None:
+        try:
+            if self._drag_node_id != node_id:
+                return
+            items = self.graph_ui_nodes.get(node_id) or {}
+            rect = items.get("rect")
+            text = items.get("text")
+            dx, dy = self._drag_offset
+            w, h = 120, 38
+            x1 = int(event.x - dx)
+            y1 = int(event.y - dy)
+            x2 = x1 + w
+            y2 = y1 + h
+            if rect:
+                self.graph_canvas.coords(rect, x1, y1, x2, y2)
+            if text:
+                self.graph_canvas.coords(text, x1 + w / 2, y1 + h / 2)
+            n = next((n for n in self.graph_nodes if n["id"] == node_id), None)
+            if n:
+                n["pos"] = {"x": x1, "y": y1}
+            self._redraw_edges()
+        except Exception:
+            pass
+
+    def _on_node_release(self, _event: tk.Event, node_id: str) -> None:
+        try:
+            self._drag_node_id = None
+        except Exception:
+            pass
+
+    def _redraw_edges(self) -> None:
+        try:
+            # remove existing lines
+            for lid in list(self.graph_ui_edges):
+                try:
+                    self.graph_canvas.delete(lid)
+                except Exception:
+                    continue
+            self.graph_ui_edges = []
+            for e in self.graph_edges:
+                frm = self.graph_ui_nodes.get(e["from"]) or {}
+                to = self.graph_ui_nodes.get(e["to"]) or {}
+                rf = frm.get("rect")
+                rt = to.get("rect")
+                if rf and rt:
+                    x1, y1, x2, y2 = self.graph_canvas.coords(rf)
+                    cx1, cy1 = (x1 + x2) / 2, (y1 + y2) / 2
+                    x3, y3, x4, y4 = self.graph_canvas.coords(rt)
+                    cx2, cy2 = (x3 + x4) / 2, (y3 + y4) / 2
+                    line = self.graph_canvas.create_line(cx1, cy1, cx2, cy2, fill=self.palette["accent"], width=2, arrow="last")
+                    self.graph_ui_edges.append(line)
+        except Exception:
+            pass
 
     def _build_action_card(
         self,

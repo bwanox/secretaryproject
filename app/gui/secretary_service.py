@@ -14,6 +14,7 @@ from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from app.automation.dispatcher import ActionDispatcher
+from app.automation.registry import set_threshold_override, clear_threshold_override
 from app.check_bedrock import check_database, check_llm, check_vector_store
 from app.core.event_bus import EventBus
 from app.database import AssistantMemory, AssistantSetting, Log, get_sync_session, log_event
@@ -105,6 +106,8 @@ from app.persona.modes import (
     list_persona_modes as list_persona_mode_rows,
     normalize_persona_mode,
 )
+from app.context.manager import ContextManager
+from dataclasses import dataclass, field
 
 EventEmitter = Callable[[str, Dict[str, Any]], None]
 
@@ -227,7 +230,16 @@ class SecretaryService:
         self._assistant_routing_debug = self._env_bool("ASSISTANT_ROUTING_DEBUG", False)
         self.local_llm = AssistantLLM(provider="ollama")
         self.cloud_llm = AssistantLLM(provider=self._assistant_cloud_provider)
-        self._system_profile = self._build_system_profile()
+        try:
+            self._system_profile = self._build_system_profile()
+        except Exception:
+            self._system_profile = {
+                "ram_gb": 0,
+                "gpu_vram_gb": 0,
+                "model_size_b": 0,
+                "tokens_per_sec": None,
+                "capability_level": 0,
+            }
         self.dispatcher: Optional[ActionDispatcher] = None
         self.event_bus: Optional[EventBus] = None
         self.event_callbacks: Dict[str, Callable[[dict], None]] = {}
@@ -454,6 +466,16 @@ class SecretaryService:
             self._load_automation_templates()
         except Exception:
             self._automation_templates = []
+        self._agent_manager = AgentManager(service=self)
+        try:
+            self._agent_manager.load()
+            self._agent_manager.start_schedulers()
+        except Exception:
+            pass
+        try:
+            self._context_manager = ContextManager(agent_manager=self._agent_manager)
+        except Exception:
+            self._context_manager = None
 
     # ------------------------------------------------------------------
     # Core helpers/state
@@ -475,6 +497,11 @@ class SecretaryService:
             if len(self._activity) > 1000:
                 self._activity = self._activity[-1000:]
         self._emit("activity", item)
+        try:
+            if not hasattr(self, "_plan_cache"):
+                self._plan_cache: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
+        except Exception:
+            pass
 
     @classmethod
     def default_persona_values(cls) -> Dict[str, float]:
@@ -1825,8 +1852,16 @@ class SecretaryService:
             "runtime": self.get_runtime_metrics(),
             "activity": activity_tail,
             "assistant": {
-                "base_url": self._assistant_llm_label(),
-                "model": self._assistant_model_label(),
+                "base_url": (
+                    f"hybrid(local={self.local_llm.base_url},cloud={self.cloud_llm.base_url})"
+                    if self._assistant_llm_mode == "hybrid"
+                    else (self.cloud_llm.base_url if self._assistant_llm_mode == "cloud" else self.local_llm.base_url)
+                ),
+                "model": (
+                    f"local={self.local_llm.model},cloud={self.cloud_llm.model}"
+                    if self._assistant_llm_mode == "hybrid"
+                    else (self.cloud_llm.model if self._assistant_llm_mode == "cloud" else self.local_llm.model)
+                ),
                 "provider": self._assistant_llm_mode,
                 "capability_level": self._system_profile.get("capability_level"),
                 "routing_debug": self._assistant_routing_debug,
@@ -4336,10 +4371,16 @@ class SecretaryService:
                     break
 
         if self.event_bus is not None and response_text:
-            self.event_bus.publish(
-                "LLM_REPLIED",
-                {"text": response_text[:2000], "source": source},
-            )
+            try:
+                payload = {
+                    "text": response_text[:2000],
+                    "source": source,
+                    "provider": getattr(selected_llm, "provider", "ollama"),
+                    "model": getattr(selected_llm, "model", ""),
+                }
+            except Exception:
+                payload = {"text": response_text[:2000], "source": source}
+            self.event_bus.publish("LLM_REPLIED", payload)
         try:
             self._adapt_persona_from_prompt(prompt_for_llm, response_text, source)
         except Exception:
@@ -4755,19 +4796,76 @@ class SecretaryService:
             self.dispatcher = ActionDispatcher()
         return self.dispatcher
 
-    def run_automation(self, action_name: str, command: Dict[str, Any]) -> Dict[str, Any]:
+    def run_automation(self, action_name: str, command: Dict[str, Any], agent: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         if not isinstance(command, dict):
             raise ValueError("Automation command must be an object.")
 
         dispatcher = self._get_dispatcher()
-        result = dispatcher.dispatch(command)
+        prior_mode = getattr(dispatcher.governor, "mode", None)
+        try:
+            # Permission enforcement: block tools not allowed by agent
+            if isinstance(agent, dict):
+                requested_tool = str(command.get("tool", "") or "").strip()
+                requested_action = str(command.get("action", "") or "").strip()
+                perms = list(agent.get("permissions", []) or agent.get("tools", []) or [])
+                if perms:
+                    # Map actions to permissions
+                    perm_map = {
+                        "browser": "browser",
+                        "open_app": "desktop",
+                        "desktop": "desktop",
+                        "n8n": "network",
+                        "skill": "skill",
+                        "shell": "terminal",
+                        "terminal": "terminal",
+                        "filesystem": "files",
+                        "file": "files",
+                        "messages": "messages",
+                    }
+                    required = perm_map.get(requested_tool or "", requested_tool or "")
+                    if required not in perms:
+                        return {
+                            "action_name": action_name,
+                            "result": f"Denied by permissions: requires '{required}'",
+                            "success": False,
+                            "error": f"Permission '{required}' not granted",
+                        }
+            if isinstance(agent, dict):
+                policies = agent.get("policies") or {}
+                if isinstance(policies, dict):
+                    mode = str(policies.get("approval_mode", "") or "").strip().lower()
+                    if mode:
+                        try:
+                            dispatcher.governor.mode = mode
+                        except Exception:
+                            pass
+                    if policies.get("risk_threshold") is not None:
+                        try:
+                            set_threshold_override(float(policies.get("risk_threshold")))
+                        except Exception:
+                            try:
+                                set_threshold_override(policies.get("risk_threshold"))
+                            except Exception:
+                                pass
+            result = dispatcher.dispatch(command)
+        finally:
+            try:
+                clear_threshold_override()
+            except Exception:
+                pass
+            if prior_mode is not None:
+                try:
+                    dispatcher.governor.mode = prior_mode
+                except Exception:
+                    pass
         if self.event_bus is not None:
             self.event_bus.publish(
                 "ACTION_EXECUTED",
                 {"command": command, "result": result, "source": "electron"},
             )
 
-        lowered = result.lower()
+        result_str = str(result or "")
+        lowered = result_str.lower()
         success = "error" not in lowered and "failed" not in lowered and "denied" not in lowered and "unknown" not in lowered
         try:
             tool = str(command.get("tool", "") or "desktop").strip()
@@ -4782,26 +4880,26 @@ class SecretaryService:
                     query=params.get("query"),
                 )
                 if ok:
-                    result = (result or "").rstrip() + " Verified."
+                    result_str = result_str.rstrip() + " Verified."
                 else:
-                    result = (result or "").rstrip() + " Verification failed."
+                    result_str = result_str.rstrip() + " Verification failed."
                     success = False
         except Exception:
             pass
         if success:
-            self._append_activity(f"{action_name}: {result}", level="success")
+            self._append_activity(f"{action_name}: {result_str}", level="success")
         else:
-            self._append_activity(f"{action_name} failed: {result}", level="error")
+            self._append_activity(f"{action_name} failed: {result_str}", level="error")
             if "unknown" in lowered:
                 fallback = self._ai_workaround_for_command(command)
                 if fallback.get("success") and isinstance(fallback.get("command"), dict):
                     next_cmd = fallback["command"]
                     next_result = self._get_dispatcher().dispatch(next_cmd)
-                    next_lowered = next_result.lower()
+                    next_lowered = str(next_result or "").lower()
                     next_success = "error" not in next_lowered and "failed" not in next_lowered and "denied" not in next_lowered and "unknown" not in next_lowered
                     payload = {
                         "action_name": action_name,
-                        "result": next_result,
+                        "result": str(next_result or ""),
                         "success": next_success,
                         "command": next_cmd,
                         "source": fallback.get("source"),
@@ -4815,7 +4913,7 @@ class SecretaryService:
 
         payload = {
             "action_name": action_name,
-            "result": result,
+            "result": result_str,
             "success": success,
         }
         self._emit("automation_result", payload)
@@ -4825,24 +4923,310 @@ class SecretaryService:
             pass
         return payload
 
+    @staticmethod
+    def _command_label(command: Dict[str, Any]) -> str:
+        tool = str(command.get("tool", "") or "").strip()
+        action = str(command.get("action", "") or "").strip()
+        if tool == "desktop" and action:
+            return action
+        if tool and action:
+            return f"{tool}.{action}"
+        if tool:
+            return tool
+        return action or "unknown"
+
+    @staticmethod
+    def _normalize_tool_name(tool: Any) -> str:
+        return str(tool or "").strip().lower()
+
+    def _effective_agent_tools(self, agent_like: Optional[Any]) -> List[str]:
+        if agent_like is None:
+            return ["skill"]
+        raw_tools: Any = []
+        restriction_active = False
+        if isinstance(agent_like, dict):
+            raw_tools = agent_like.get("tools") or agent_like.get("permissions") or []
+            restriction_active = bool(agent_like.get("tool_restriction_active"))
+        else:
+            raw_tools = getattr(agent_like, "tools", None) or getattr(agent_like, "permissions", None) or []
+            restriction_active = bool(getattr(agent_like, "tool_restriction_active", False))
+        tools: List[str] = []
+        for item in list(raw_tools or []):
+            normalized = self._normalize_tool_name(item)
+            if normalized and normalized not in tools:
+                tools.append(normalized)
+        if not restriction_active and "skill" not in tools:
+            if not tools or any(t in tools for t in ("browser", "desktop", "n8n", "network")):
+                tools.append("skill")
+        return tools
+
+    @staticmethod
+    def _prompt_requests_research(prompt: str) -> bool:
+        lower = str(prompt or "").lower()
+        if not lower:
+            return False
+        keywords = (
+            "latest",
+            "current",
+            "real time",
+            "realtime",
+            "today",
+            "recent",
+            "news",
+            "research",
+            "search the web",
+            "search for",
+            "look up",
+            "google",
+            "find online",
+            "with sources",
+            "citations",
+            "references",
+            "compare",
+            "benchmark",
+            "pricing",
+            "policy",
+            "market",
+            "trend",
+        )
+        return any(keyword in lower for keyword in keywords)
+
+    @staticmethod
+    def _prompt_requests_document(prompt: str) -> bool:
+        lower = str(prompt or "").lower()
+        if not lower:
+            return False
+        doc_keywords = ("report", "essay", "document", "brief", "summary", "paper", "article", "markdown", ".md", "pdf")
+        doc_verbs = ("write", "create", "generate", "draft", "prepare", "make", "compose", "build", "save")
+        return any(word in lower for word in doc_keywords) and any(verb in lower for verb in doc_verbs)
+
+    def _extract_search_query(self, prompt: str) -> str:
+        text = str(prompt or "").strip()
+        if not text:
+            return ""
+        match = re.search(
+            r"(?:search(?: the web)? for|search for|look up|find online|google)\s+(?P<q>.+)$",
+            text,
+            flags=re.IGNORECASE,
+        )
+        if match:
+            return str(match.group("q") or "").strip().strip("\"'., ")
+        if text.lower().startswith("search "):
+            return text[7:].strip().strip("\"'., ")
+        return ""
+
+    def _extract_agent_research_query(self, prompt: str) -> str:
+        text = self._extract_search_query(prompt) or str(prompt or "").strip()
+        if not text:
+            return ""
+        text = re.sub(
+            r"^(?:please\s+)?(?:write|create|generate|draft|prepare|make|compose|build|research|summarize|search(?:\s+the\s+web)?\s+for|search\s+for|look\s+up|google|find(?:\s+online)?)\s+",
+            "",
+            text,
+            flags=re.IGNORECASE,
+        )
+        text = re.sub(r"\b(?:a|an|the)\b\s+(?=(report|essay|document|brief|summary|paper|article)\b)", "", text, flags=re.IGNORECASE)
+        text = re.sub(r"\b(report|essay|document|brief|summary|paper|article|markdown|pdf)\b", " ", text, flags=re.IGNORECASE)
+        text = re.sub(r"\b(?:and|then)\s+(?:write|create|generate|draft|prepare|make|compose|build|save)\b.*$", "", text, flags=re.IGNORECASE)
+        text = re.sub(r"\bwith sources?\b.*$", "", text, flags=re.IGNORECASE)
+        text = re.sub(r"\b(?:as|into|for)\s+(?:a|an|the)?\s*(?:report|essay|document|brief|summary|paper|article)\b.*$", "", text, flags=re.IGNORECASE)
+        about_match = re.search(r"\b(?:about|on|regarding)\s+(.+)$", text, flags=re.IGNORECASE)
+        if about_match:
+            text = str(about_match.group(1) or "").strip()
+        text = re.sub(r"\b(?:with|including|include)\b.*$", "", text, flags=re.IGNORECASE)
+        text = re.sub(r"\s+", " ", text).strip(" -:.,")
+        return text or str(prompt or "").strip()
+
+    def _infer_report_title(self, prompt: str, query: str = "") -> str:
+        lower = str(prompt or "").lower()
+        suffix = "Report"
+        if "essay" in lower:
+            suffix = "Essay"
+        elif "summary" in lower or "brief" in lower:
+            suffix = "Summary"
+        elif "document" in lower:
+            suffix = "Document"
+        topic = str(query or prompt or "").strip()
+        topic = re.sub(r"\b(write|create|generate|draft|prepare|make|compose|build|report|essay|document|brief|summary|paper|article|markdown|pdf)\b", " ", topic, flags=re.IGNORECASE)
+        topic = re.sub(r"\s+", " ", topic).strip(" -:.,")
+        if not topic:
+            return f"Automation {suffix}"
+        titled = " ".join(word[:1].upper() + word[1:] if word.islower() else word for word in topic.split())[:80].strip()
+        if suffix.lower() in titled.lower():
+            return titled
+        return f"{titled} {suffix}"
+
+    @staticmethod
+    def _infer_report_format(prompt: str) -> str:
+        lower = str(prompt or "").lower()
+        if "markdown" in lower or ".md" in lower:
+            return "md"
+        if "text file" in lower or ".txt" in lower or "plain text" in lower:
+            return "txt"
+        return "rtf"
+
+    @staticmethod
+    def _compose_report_summary(prompt: str, existing_summary: Any = "", research_placeholder: str = "{{last_result}}") -> str:
+        clean_prompt = str(prompt or "").strip()
+        summary_text = str(existing_summary or "").strip()
+        parts: List[str] = []
+        if clean_prompt:
+            parts.append(f"User request:\n{clean_prompt}")
+        if summary_text and summary_text != clean_prompt and "{{step" not in summary_text and "{{last_result}}" not in summary_text:
+            parts.append(f"Plan notes:\n{summary_text}")
+        if research_placeholder:
+            parts.append(f"Live web research notes:\n{research_placeholder}")
+        return "\n\n".join(part for part in parts if part).strip()
+
+    def _synthesize_skill_plan_actions(
+        self,
+        prompt: str,
+        agent_like: Optional[Any] = None,
+    ) -> List[Dict[str, Any]]:
+        clean_prompt = str(prompt or "").strip()
+        if not clean_prompt:
+            return []
+        tools = set(self._effective_agent_tools(agent_like))
+        if "skill" not in tools:
+            return []
+        wants_document = self._prompt_requests_document(clean_prompt)
+        wants_research = self._prompt_requests_research(clean_prompt)
+        query = self._extract_agent_research_query(clean_prompt) or clean_prompt
+        title = self._infer_report_title(clean_prompt, query=query)
+        report_format = self._infer_report_format(clean_prompt)
+        open_report = "desktop" in tools
+        if wants_document and "browser" in tools and query:
+            return [
+                {"action": "skill.research_web", "query": query, "max_results": 3},
+                {
+                    "action": "skill.write_report",
+                    "title": title,
+                    "summary": self._compose_report_summary(clean_prompt, research_placeholder="{{last_result}}"),
+                    "format": report_format,
+                    "open": open_report,
+                },
+            ]
+        if wants_document:
+            return [
+                {"action": "skill.write_report", "title": title, "summary": clean_prompt, "format": report_format, "open": open_report},
+            ]
+        if wants_research and query:
+            return [
+                {"action": "skill.research_web", "query": query, "max_results": 3},
+            ]
+        return []
+
+    def _normalize_document_plan_actions(
+        self,
+        prompt: str,
+        plan_actions: Optional[List[Dict[str, Any]]],
+        agent_like: Optional[Any] = None,
+    ) -> List[Dict[str, Any]]:
+        clean_prompt = str(prompt or "").strip()
+        actions = [dict(action) for action in list(plan_actions or []) if isinstance(action, dict)]
+        if not clean_prompt:
+            return actions
+        if not self._prompt_requests_document(clean_prompt):
+            return actions
+        tools = set(self._effective_agent_tools(agent_like))
+        if "skill" not in tools or "browser" not in tools:
+            return actions
+        query = self._extract_agent_research_query(clean_prompt) or clean_prompt
+        report_index: Optional[int] = None
+        for idx, action in enumerate(actions):
+            if str(action.get("action", "") or "").strip().lower() == "skill.write_report":
+                report_index = idx
+                break
+        if report_index is None:
+            synthesized = self._synthesize_skill_plan_actions(clean_prompt, agent_like=agent_like)
+            return synthesized or actions
+        report_step = dict(actions[report_index])
+        normalized_report: Dict[str, Any] = {
+            "action": "skill.write_report",
+            "title": str(report_step.get("title") or "").strip() or self._infer_report_title(clean_prompt, query=query),
+            "summary": self._compose_report_summary(clean_prompt, report_step.get("summary"), "{{last_result}}"),
+            "format": str(report_step.get("format") or "").strip() or self._infer_report_format(clean_prompt),
+            "open": bool(report_step.get("open")) if report_step.get("open") is not None else ("desktop" in tools),
+        }
+        for key in ("output_path", "path"):
+            value = str(report_step.get(key) or "").strip()
+            if value:
+                normalized_report[key] = value
+        existing_research = None
+        for idx, action in enumerate(actions[:report_index]):
+            if str(action.get("action", "") or "").strip().lower() == "skill.research_web":
+                existing_research = idx
+        if existing_research is not None:
+            normalized_actions = [dict(action) for action in actions]
+            normalized_actions[report_index] = normalized_report
+            return normalized_actions
+        research_step = {
+            "action": "skill.research_web",
+            "query": query,
+            "max_results": 3,
+        }
+        return actions[:report_index] + [research_step, normalized_report] + actions[report_index + 1 :]
+
+    @classmethod
+    def _resolve_sequence_value(
+        cls,
+        value: Any,
+        goal: str,
+        prior_steps: List[Dict[str, Any]],
+    ) -> Any:
+        if isinstance(value, str):
+            resolved = value
+            replacements: Dict[str, str] = {
+                "{{goal}}": str(goal or ""),
+                "{{last_result}}": str((prior_steps[-1].get("result") if prior_steps else "") or ""),
+            }
+            for idx, step in enumerate(prior_steps, start=1):
+                step_result = str(step.get("result", "") or "")
+                replacements[f"{{{{step{idx}.result}}}}"] = step_result
+                replacements[f"{{{{step_{idx}.result}}}}"] = step_result
+            for token, replacement in replacements.items():
+                if token in resolved:
+                    resolved = resolved.replace(token, replacement)
+            return resolved
+        if isinstance(value, list):
+            return [cls._resolve_sequence_value(item, goal, prior_steps) for item in value]
+        if isinstance(value, dict):
+            return {key: cls._resolve_sequence_value(item, goal, prior_steps) for key, item in value.items()}
+        return value
+
+    @classmethod
+    def _resolve_sequence_command(
+        cls,
+        command: Dict[str, Any],
+        goal: str,
+        prior_steps: List[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        return cls._resolve_sequence_value(dict(command or {}), goal, prior_steps)
+
     def _execute_automation_sequence(
         self,
         action_name: str,
         commands: List[Dict[str, Any]],
         source: str = "sequence",
+        goal: str = "",
+        agent: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         if not commands:
             return {"success": False, "action_name": action_name, "error": "No commands to execute."}
         steps: List[Dict[str, Any]] = []
         for idx, cmd in enumerate(commands, start=1):
             step_name = f"{action_name} step {idx}"
-            step_result = self.run_automation(action_name=step_name, command=cmd)
+            started = time.time()
+            resolved_cmd = self._resolve_sequence_command(cmd, goal=goal, prior_steps=steps)
+            step_result = self.run_automation(action_name=step_name, command=resolved_cmd, agent=agent)
             steps.append(
                 {
                     "index": idx,
-                    "command": cmd,
+                    "action": self._command_label(resolved_cmd),
+                    "command": resolved_cmd,
                     "success": bool(step_result.get("success")),
                     "result": str(step_result.get("result", "") or ""),
+                    "duration_ms": round((time.time() - started) * 1000, 1),
                 }
             )
             if not step_result.get("success"):
@@ -4874,36 +5258,132 @@ class SecretaryService:
         prompt = (
             "Convert the following request into a valid automation JSON using only supported actions "
             "(open_app, browser.open_page, browser.search, browser.click_selector, browser.extract_content, "
-            "desktop.type_text, desktop.click_at, desktop.press_hotkey, desktop.move_mouse, desktop.drag_mouse, "
-            "desktop.right_click, desktop.double_click, desktop.scroll, desktop.move_to_color_target, "
-            "desktop.move_to_corner_color, desktop.move_to_text_target, desktop.move_to_icon_target, "
-            "desktop.move_to_shape_hint, desktop.take_screenshot, desktop.open_file, desktop.close_application, "
-            "desktop.set_volume, desktop.stop_music, desktop.play_music, desktop.create_directory, desktop.take_picture, desktop.copy, desktop.paste, "
-            "desktop.cut, desktop.select_all). "
+            "type_text, click_at, press_hotkey, move_mouse, drag_mouse, "
+            "right_click, double_click, scroll, move_to_color_target, "
+            "move_to_corner_color, move_to_text_target, move_to_icon_target, "
+            "move_to_shape_hint, take_screenshot, open_file, close_application, focus_application, "
+            "set_volume, stop_music, play_music, create_directory, take_picture, copy, paste, "
+            "cut, select_all, wait_for_text, wait_for_app, wait_for_element, assert_text_visible, assert_app_active, check_screen). "
             f"Tool: {tool or 'desktop'} Action: {action} Params: {json.dumps(params)}"
         )
         generated = self.generate_automation_command(prompt=prompt)
         return generated
 
-    def run_automation_from_prompt(self, prompt: str) -> Dict[str, Any]:
+    def run_automation_from_prompt(
+        self,
+        prompt: str,
+        agent: Optional[Dict[str, Any]] = None,
+        approved_plan_actions: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
         # ── Phase 2: Observe-Act Agent Loop for complex tasks ──
         # MUST run BEFORE quick interceptors.  Complex multi-step prompts
         # (e.g. "open spotify and search for piano playlist and play it")
         # would otherwise be swallowed by the regex-based quick paths which
         # only execute the first verb ("open spotify") and ignore the rest.
-        _complex = TASK_AGENT_AVAILABLE and is_complex_task(prompt)
+        _complex = TASK_AGENT_AVAILABLE and (agent is not None or is_complex_task(prompt))
         self._append_activity(
             f"[run_automation_from_prompt] is_complex={_complex}, prompt={prompt[:100]!r}",
             level="info",
         )
+        if _complex and isinstance(approved_plan_actions, list):
+            plan_actions = [dict(step) for step in approved_plan_actions if isinstance(step, dict)]
+            if plan_actions:
+                if any(str(step.get("action", "") or "").strip().lower() == "assistant.respond" for step in plan_actions):
+                    return self._run_agent_assistant_fallback(
+                        prompt=prompt,
+                        agent=agent,
+                        reason="approved_plan_requires_assistant",
+                    )
+                try:
+                    self._append_activity(
+                        f"[run_automation_from_prompt] executing approved plan ({len(plan_actions)} steps)",
+                        level="info",
+                    )
+                except Exception:
+                    pass
+                try:
+                    planned_result = self._execute_plan_actions(goal=prompt, plan_actions=plan_actions, agent=agent)
+                except Exception as exc:
+                    planned_result = {"success": False, "error": str(exc), "steps": [], "source": "approved_plan"}
+                planned_result["source"] = "approved_plan"
+                return planned_result
+        # Procedure replay shortcut: skip planning if a stored procedure exists
+        if _complex and PROCEDURE_MEMORY_AVAILABLE and ProcedureMemory is not None:
+            try:
+                proc = ProcedureMemory()
+                def _exec(cmd: Dict[str, Any]) -> str:
+                    r = self.run_automation(action_name="Procedure step", command=cmd, agent=agent)
+                    return str(r.get("result") or "")
+                replay = proc.generalize_and_replay(goal=prompt, action_executor=_exec, event_emitter=lambda e, d: None)
+            except Exception:
+                replay = None
+            if replay and replay.success:
+                payload = {
+                    "success": True,
+                    "result": f"Replayed learned procedure: {replay.message}",
+                    "steps": [],
+                    "source": "procedure_replay",
+                }
+                return payload
+        if _complex:
+            try:
+                steps = self._decompose_goal_to_subtasks(prompt)
+            except Exception:
+                steps = []
+            if isinstance(steps, list) and len(steps) >= 2:
+                try:
+                    self._append_activity(
+                        "[run_automation_from_prompt] executing decomposed subtasks",
+                        level="info",
+                    )
+                except Exception:
+                    pass
+                try:
+                    decomp_result = self._run_decomposed_goal(prompt, steps)
+                except Exception as exc:
+                    decomp_result = {"success": False, "error": str(exc), "steps": [], "source": "goal_decomposer"}
+                if decomp_result.get("success") or len(decomp_result.get("steps") or []) > 0:
+                    return decomp_result
+        if _complex:
+            try:
+                plan_actions = self._generate_plan_actions(prompt, agent)
+            except Exception:
+                plan_actions = []
+            if plan_actions:
+                try:
+                    self._append_activity(
+                        "[run_automation_from_prompt] executing planned steps",
+                        level="info",
+                    )
+                except Exception:
+                    pass
+                try:
+                    planned_result = self._execute_plan_actions(goal=prompt, plan_actions=plan_actions, agent=agent)
+                except Exception as exc:
+                    planned_result = {"success": False, "error": str(exc), "steps": [], "source": "planner_executor"}
+                if planned_result.get("success") or len(planned_result.get("steps") or []) > 0:
+                    try:
+                        self._append_activity(
+                            f"[run_automation_from_prompt] planner executor returned success={planned_result.get('success')}",
+                            level="info",
+                        )
+                    except Exception:
+                        pass
+                    return planned_result
         if _complex:
             try:
                 self._append_activity(
                     "[run_automation_from_prompt] dispatching to _run_task_agent (agent loop)",
                     level="info",
                 )
-                agent_result = self._run_task_agent(prompt)
+                agent_result = self._run_task_agent(prompt, agent=agent)
                 if agent_result is not None:
+                    if agent is not None and (not agent_result.get("success")) and not (agent_result.get("steps") or []):
+                        return self._run_agent_assistant_fallback(
+                            prompt=prompt,
+                            agent=agent,
+                            reason="task_agent_unavailable_for_goal",
+                        )
                     self._append_activity(
                         f"[run_automation_from_prompt] agent returned success={agent_result.get('success')}",
                         level="info",
@@ -4930,6 +5410,8 @@ class SecretaryService:
                 action_name="Quick automation sequence",
                 commands=quick_sequence,
                 source="quick_sequence",
+                goal=prompt,
+                agent=agent,
             )
 
         # Prioritize quick commands for screenshot requests to ensure Desktop path works reliably
@@ -4940,7 +5422,7 @@ class SecretaryService:
                 level="info",
             )
             try:
-                return self.run_automation(action_name="Quick automation", command=quick_command)
+                return self.run_automation(action_name="Quick automation", command=quick_command, agent=agent)
             except Exception:
                 pass
 
@@ -4956,7 +5438,7 @@ class SecretaryService:
                 command = self._augment_automation_command_from_prompt(prompt, command)
             except Exception:
                 pass
-            result = self.run_automation(action_name=generated.get("action_name", "Automation action"), command=command)
+            result = self.run_automation(action_name=generated.get("action_name", "Automation action"), command=command, agent=agent)
             result["command"] = command
             result["source"] = generated.get("source")
             try:
@@ -4972,6 +5454,8 @@ class SecretaryService:
                 action_name="Automation workaround sequence",
                 commands=commands,
                 source=str(workaround.get("source", "workaround")),
+                goal=prompt,
+                agent=agent,
             )
             sequence_result["commands"] = commands
             sequence_result["source"] = workaround.get("source", "workaround")
@@ -4986,6 +5470,13 @@ class SecretaryService:
             text = str(item or "").strip()
             if text and text not in merged_clarifications:
                 merged_clarifications.append(text)
+
+        if agent is not None:
+            return self._run_agent_assistant_fallback(
+                prompt=prompt,
+                agent=agent,
+                reason="automation_path_could_not_handle_goal",
+            )
 
         return {
             "success": False,
@@ -5025,11 +5516,432 @@ class SecretaryService:
             return {"error": str(exc)}
         return result
 
+    def get_cache_stats(self) -> Dict[str, Any]:
+        stats: Dict[str, Any] = {}
+        try:
+            plan_cache = getattr(self, "_plan_cache", {})
+            items = []
+            for k, v in (plan_cache or {}).items():
+                ts = float(v[0]) if isinstance(v, tuple) and len(v) >= 1 else 0.0
+                age = max(0, time.time() - ts)
+                items.append({"key": str(k), "age_sec": age, "size": len(v[1]) if isinstance(v, tuple) and len(v) >= 2 and isinstance(v[1], list) else 0})
+            stats["plan_cache"] = {"count": len(items), "items": items[:50]}
+        except Exception:
+            stats["plan_cache"] = {"count": 0, "items": []}
+        try:
+            dispatcher = self._get_dispatcher()
+            if hasattr(dispatcher, "get_skill_cache_stats"):
+                stats["skill_cache"] = dispatcher.get_skill_cache_stats()
+            else:
+                stats["skill_cache"] = {"count": 0, "items": []}
+        except Exception:
+            stats["skill_cache"] = {"count": 0, "items": []}
+        return stats
+
+    def clear_plan_cache(self) -> Dict[str, Any]:
+        try:
+            self._plan_cache = {}
+            return {"success": True}
+        except Exception as exc:
+            return {"success": False, "error": str(exc)}
+
+    def clear_skill_cache(self) -> Dict[str, Any]:
+        try:
+            dispatcher = self._get_dispatcher()
+            if hasattr(dispatcher, "clear_skill_cache"):
+                dispatcher.clear_skill_cache()
+                return {"success": True}
+            return {"success": False, "error": "Dispatcher does not support skill cache"}
+        except Exception as exc:
+            return {"success": False, "error": str(exc)}
+
     # ------------------------------------------------------------------
     # Phase 2: Observe-Act Agent Loop — glue code
     # ------------------------------------------------------------------
 
-    def _run_task_agent(self, prompt: str) -> Optional[Dict[str, Any]]:
+    @dataclass
+    class WorldState:
+        current_app: str = ""
+        active_window: str = ""
+        visible_elements: List[str] = field(default_factory=list)
+        ocr_excerpt: str = ""
+        last_updated: float = 0.0
+
+    def _capture_world_state(self, lightweight: bool = True) -> "SecretaryService.WorldState":
+        if not SCREEN_STATE_AVAILABLE or ScreenStateCapture is None:
+            return SecretaryService.WorldState()
+        try:
+            dispatcher = self._get_dispatcher()
+            desktop_controller = getattr(dispatcher, "desktop", None)
+            capture = ScreenStateCapture(
+                desktop_controller=desktop_controller,
+                enable_ocr=True,
+                enable_yolo=bool(desktop_controller),
+                enable_ai_description=False,
+            )
+            state = capture.capture_lightweight() if lightweight else capture.capture()
+            elements: List[str] = []
+            try:
+                ocr = (state.ocr_text or "").splitlines()
+                for line in ocr:
+                    s = str(line or "").strip()
+                    if s:
+                        elements.append(s[:80])
+                elements = elements[:50]
+            except Exception:
+                elements = []
+            try:
+                if dispatcher is not None and hasattr(dispatcher, "get_browser_state_summary"):
+                    bs = dispatcher.get_browser_state_summary()
+                    if isinstance(bs, dict):
+                        for k in ("landmarks", "buttons", "links"):
+                            arr = bs.get(k) or []
+                            for item in arr[:20]:
+                                t = str(item or "").strip()
+                                if t:
+                                    elements.append(t[:80])
+            except Exception:
+                pass
+            ws = SecretaryService.WorldState(
+                current_app=str(state.app_name or ""),
+                active_window=str(state.window_title or ""),
+                visible_elements=elements[:100],
+                ocr_excerpt=(state.ocr_text or "")[:400],
+                last_updated=time.time(),
+            )
+            try:
+                self._world_state = ws
+            except Exception:
+                pass
+            return ws
+        except Exception:
+            return SecretaryService.WorldState()
+
+    def _world_to_prompt_text(self, ws: "SecretaryService.WorldState") -> str:
+        parts: List[str] = []
+        if ws.current_app:
+            parts.append(f"Current app: {ws.current_app}")
+        if ws.active_window:
+            parts.append(f"Active window: {ws.active_window}")
+        if ws.visible_elements:
+            vis = "\n".join(f"- {x}" for x in ws.visible_elements[:20])
+            parts.append(f"Visible elements:\n{vis}")
+        return "\n".join(parts).strip()
+
+    def _refresh_world_state_if_needed(self, cmd: Dict[str, Any]) -> None:
+        try:
+            action = str(cmd.get("action", "")).strip().lower()
+            tool = str(cmd.get("tool", "")).strip().lower()
+            recapture = False
+            if tool == "browser":
+                if action in ("open_page", "click_selector", "click_text", "fill_field", "press_key", "search"):
+                    recapture = True
+            elif tool in ("desktop", "open_app"):
+                if action in ("open_application", "focus_application", "close_application", "type_text", "click_at", "move_to_text_target", "move_to_icon_target"):
+                    recapture = True
+            if recapture:
+                try:
+                    self._capture_world_state(lightweight=True)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def _generate_plan_actions(self, prompt: str, agent: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+        task_agent_ready = bool(TASK_AGENT_AVAILABLE and TaskAgent is not None)
+        effective_tools = self._effective_agent_tools(agent)
+        try:
+            dispatcher = self._get_dispatcher()
+        except Exception:
+            dispatcher = None
+        def llm_generator(prompt_text: str, system_context: Optional[str] = None, format: Optional[str] = None) -> str:
+            chunks: List[str] = []
+            for chunk in self.ollama.generate_response(prompt_text, system_context=system_context, format=format):
+                chunks.append(chunk)
+                if len("".join(chunks)) > 4000:
+                    break
+            return "".join(chunks).strip()
+        if dispatcher is not None:
+            try:
+                dispatcher.set_llm_generator(llm_generator)
+            except Exception:
+                pass
+        desktop_controller = getattr(dispatcher, "desktop", None)
+        browser_state_provider = None
+        if dispatcher is not None and hasattr(dispatcher, "get_browser_state_summary"):
+            browser_state_provider = dispatcher.get_browser_state_summary
+        proc_memory = None
+        if PROCEDURE_MEMORY_AVAILABLE and ProcedureMemory is not None:
+            try:
+                proc_memory = ProcedureMemory()
+            except Exception:
+                proc_memory = None
+        approval_mode = None
+        cloud_pref = None
+        replan_limit_cfg = None
+        planning_enabled_cfg = None
+        risk_override: Optional[float] = None
+        if isinstance(agent, dict):
+            try:
+                cfg = agent.get("taskAgentConfig") or {}
+                if isinstance(cfg, dict):
+                    planning_mode = str(cfg.get("planningMode", "") or "").strip().upper()
+                    if planning_mode:
+                        planning_enabled_cfg = True
+                    if cfg.get("replanLimit") is not None:
+                        try:
+                            replan_limit_cfg = int(cfg.get("replanLimit"))
+                        except Exception:
+                            pass
+                    cloud_pref = str(cfg.get("cloudPreference", "") or "").strip().lower() or None
+                    use_cloud = cfg.get("useCloud")
+                    if use_cloud is False:
+                        cloud_pref = "avoid"
+                policies = agent.get("policies") or {}
+                if isinstance(policies, dict):
+                    approval_mode = str(policies.get("approval_mode", "") or "").strip().lower() or None
+                    if policies.get("risk_threshold") is not None:
+                        try:
+                            risk_override = float(policies.get("risk_threshold"))
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+        if dispatcher is not None and approval_mode:
+            try:
+                dispatcher.governor.mode = approval_mode
+            except Exception:
+                pass
+        if risk_override is not None:
+            try:
+                set_threshold_override(risk_override)
+            except Exception:
+                pass
+        plan_actions: List[Dict[str, Any]] = []
+        if task_agent_ready:
+            try:
+                agent_instance = TaskAgent(
+                    llm_generator=llm_generator,
+                    action_executor=lambda c: "",
+                    desktop_controller=desktop_controller,
+                    max_iterations=int(os.getenv("TASK_AGENT_MAX_ITERATIONS", "12")),
+                    step_delay=float(os.getenv("TASK_AGENT_STEP_DELAY", "1.0")),
+                    enable_vision=os.getenv("SECRETARY_VISION_ENABLED", "false").lower() in ("true", "1", "yes", "on"),
+                    browser_state_provider=browser_state_provider,
+                    governor=getattr(dispatcher, "governor", None),
+                    event_emitter=lambda e, d: None,
+                    procedure_memory=proc_memory,
+                    planning_enabled=planning_enabled_cfg,
+                    replan_limit=replan_limit_cfg,
+                    allowed_tools=effective_tools or None,
+                )
+                st = agent_instance._observe()
+                ws = self._capture_world_state(lightweight=True)
+                ctx = ""
+                try:
+                    cm = getattr(self, "_context_manager", None)
+                    if cm is not None:
+                        ctx = cm.get_context_text(goal=prompt, max_items=12)
+                except Exception:
+                    ctx = ""
+                world_txt = self._world_to_prompt_text(ws)
+                combo_parts: List[str] = [prompt]
+                if ctx:
+                    combo_parts.append(f"Context:\n{ctx}")
+                if world_txt:
+                    combo_parts.append(f"World:\n{world_txt}")
+                combined_goal = "\n\n".join([p for p in combo_parts if p])
+                # Plan caching by combined goal
+                cache_key = f"{hash(combined_goal)}:{','.join(effective_tools)}"
+                cached = None
+                try:
+                    cached = (self._plan_cache or {}).get(cache_key)
+                except Exception:
+                    cached = None
+                if cached and (time.time() - float(cached[0])) < 600:
+                    cached_actions = list(cached[1] or [])
+                    return self._normalize_document_plan_actions(prompt, cached_actions, agent_like=agent)
+                plan_actions = agent_instance._generate_plan(goal=combined_goal, state_text=st.to_prompt_context())
+                plan_actions = self._normalize_document_plan_actions(prompt, plan_actions, agent_like=agent)
+                try:
+                    if plan_actions:
+                        self._plan_cache[cache_key] = (time.time(), list(plan_actions))
+                except Exception:
+                    pass
+            except Exception:
+                plan_actions = []
+        plan_actions = self._normalize_document_plan_actions(prompt, plan_actions, agent_like=agent)
+        executable_actions, _translated = self._extract_executable_plan_actions(plan_actions)
+        if not executable_actions:
+            synthesized = self._synthesize_skill_plan_actions(prompt, agent_like=agent)
+            if synthesized:
+                return synthesized
+        return plan_actions
+
+    def _execute_plan_actions(
+        self,
+        goal: str,
+        plan_actions: List[Dict[str, Any]],
+        agent: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        plan_actions = self._normalize_document_plan_actions(goal, plan_actions, agent_like=agent)
+        executable_actions, translated = self._extract_executable_plan_actions(plan_actions)
+        if not translated:
+            return {"success": False, "result": "", "steps": [], "source": "planner_executor", "error": "No executable steps"}
+        for cmd in translated:
+            try:
+                self._refresh_world_state_if_needed(cmd)
+            except Exception:
+                pass
+        result = self._execute_automation_sequence(
+            action_name="Planner executor",
+            commands=translated,
+            source="planner_executor",
+            goal=goal,
+            agent=agent,
+        )
+        result["goal"] = goal
+        result["plan_actions"] = executable_actions
+        return result
+
+    @staticmethod
+    def _extract_executable_plan_actions(
+        plan_actions: Optional[List[Dict[str, Any]]],
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        executable_actions: List[Dict[str, Any]] = []
+        translated: List[Dict[str, Any]] = []
+        for act in list(plan_actions or []):
+            if not isinstance(act, dict):
+                continue
+            try:
+                cmd = TaskAgent._translate_to_dispatcher_command(act)
+            except Exception:
+                cmd = None
+            if isinstance(cmd, dict):
+                executable_actions.append(dict(act))
+                translated.append(cmd)
+        return executable_actions, translated
+
+    def _run_agent_assistant_fallback(
+        self,
+        prompt: str,
+        agent: Optional[Dict[str, Any]] = None,
+        reason: str = "",
+    ) -> Dict[str, Any]:
+        clean_prompt = str(prompt or "").strip()
+        if not clean_prompt:
+            return {
+                "action_name": "Agent assistant fallback",
+                "success": False,
+                "result": "",
+                "steps": [],
+                "source": "assistant_agent",
+                "error": "Prompt or saved goal is required.",
+            }
+        try:
+            assistant_result = self.ask_secretary(
+                prompt=clean_prompt,
+                use_persona=True,
+                source="gui",
+                publish_user_event=False,
+            )
+            response_text = str(assistant_result.get("response", "") or "").strip()
+            elapsed_ms = int(assistant_result.get("elapsed_ms", 0) or 0)
+            payload: Dict[str, Any] = {
+                "action_name": "Agent assistant fallback",
+                "success": bool(response_text),
+                "result": response_text or "Assistant completed the task.",
+                "steps": [
+                    {
+                        "index": 1,
+                        "action": "assistant.respond",
+                        "success": bool(response_text),
+                        "result": (response_text or "Assistant completed the task.")[:200],
+                        "duration_ms": elapsed_ms,
+                    }
+                ],
+                "source": "assistant_agent",
+                "goal": clean_prompt,
+            }
+            if reason:
+                payload["fallback_reason"] = reason
+            return payload
+        except Exception as exc:
+            payload = {
+                "action_name": "Agent assistant fallback",
+                "success": False,
+                "result": "",
+                "steps": [
+                    {
+                        "index": 1,
+                        "action": "assistant.respond",
+                        "success": False,
+                        "result": str(exc)[:200],
+                        "duration_ms": 0,
+                    }
+                ],
+                "source": "assistant_agent",
+                "goal": clean_prompt,
+                "error": str(exc),
+            }
+            if reason:
+                payload["fallback_reason"] = reason
+            return payload
+
+    def _decompose_goal_to_subtasks(self, goal: str) -> List[Dict[str, Any]]:
+        clean = (goal or "").strip()
+        if not clean:
+            return []
+        system_context = (
+            "Return ONLY a JSON array of subtasks. Each item must have fields: "
+            "index (int), name (string), description (string), hint_tools (array of strings). "
+            "Focus on clear, atomic steps suitable for desktop/browser automation."
+        )
+        text = ""
+        chunks: List[str] = []
+        for chunk in self.ollama.generate_response(clean, system_context=system_context, format=None):
+            chunks.append(chunk)
+            if len("".join(chunks)) > 2000:
+                break
+        text = "".join(chunks).strip()
+        import re, json
+        match = re.search(r"\[[\s\S]*\]", text or "")
+        steps: List[Dict[str, Any]] = []
+        if match:
+            try:
+                arr = json.loads(match.group(0))
+                if isinstance(arr, list):
+                    for i, item in enumerate(arr[:8], start=1):
+                        if isinstance(item, dict):
+                            steps.append({
+                                "index": int(item.get("index", i)),
+                                "name": str(item.get("name", f"step_{i}") or f"step_{i}"),
+                                "description": str(item.get("description", "") or ""),
+                                "hint_tools": list(item.get("hint_tools", []) or []),
+                            })
+            except Exception:
+                steps = []
+        return steps
+
+    def _run_decomposed_goal(self, goal: str, steps: List[Dict[str, Any]]) -> Dict[str, Any]:
+        try:
+            agents = self._agent_manager.list()
+        except Exception:
+            agents = []
+        if not agents:
+            return {"success": False, "result": "", "steps": [], "source": "goal_decomposer", "error": "No agents available"}
+        summary = ""
+        out_steps: List[Dict[str, Any]] = []
+        for i, s in enumerate(steps):
+            step_goal = f"{s.get('name')}: {s.get('description')}".strip() or s.get("name") or f"step_{i+1}"
+            aid = agents[min(i, len(agents) - 1)].id
+            res = self._agent_manager.run_agent(aid, step_goal, origin="decomposition")
+            out_steps.append({"index": i + 1, "agent_id": aid, "action": step_goal, "success": bool(res.get("success")), "result": str(res.get("result") or "")[:200]})
+            summary = f"{summary} {res.get('result') or ''}".strip()
+        payload = {"success": all(x.get("success") for x in out_steps), "result": summary, "steps": out_steps, "source": "goal_decomposer"}
+        return payload
+
+    def _run_task_agent(self, prompt: str, agent: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
         """
         Create a TaskAgent instance, run the observe-act loop, and return
         the result formatted as the standard automation payload dict.
@@ -5075,12 +5987,20 @@ class SecretaryService:
         def action_executor(command: Dict[str, Any]) -> str:
             dispatcher = self._get_dispatcher()
             result = dispatcher.dispatch(command)
-            # Publish to event bus for UI feedback
+            # Publish feedback to renderer directly
+            try:
+                self._emit("ACTION_EXECUTED", {"command": command, "result": result, "source": "task_agent"})
+            except Exception:
+                pass
+            # Also publish to event bus if available
             if self.event_bus is not None:
-                self.event_bus.publish(
-                    "ACTION_EXECUTED",
-                    {"command": command, "result": result, "source": "task_agent"},
-                )
+                try:
+                    self.event_bus.publish(
+                        "ACTION_EXECUTED",
+                        {"command": command, "result": result, "source": "task_agent"},
+                    )
+                except Exception:
+                    pass
             return str(result or "")
 
         # --- Event emitter for agent status ---
@@ -5163,7 +6083,45 @@ class SecretaryService:
                 pass
 
         try:
-            agent = TaskAgent(
+            planning_enabled_cfg = None
+            replan_limit_cfg = None
+            cloud_pref = None
+            approval_mode = None
+            risk_override: Optional[float] = None
+            if isinstance(agent, dict):
+                cfg = agent.get("taskAgentConfig") or {}
+                if isinstance(cfg, dict):
+                    planning_mode = str(cfg.get("planningMode", "") or "").strip().upper()
+                    if planning_mode:
+                        planning_enabled_cfg = True  # keep planning enabled; mode selection affects cloud usage below
+                    if cfg.get("replanLimit") is not None:
+                        try:
+                            replan_limit_cfg = int(cfg.get("replanLimit"))
+                        except Exception:
+                            pass
+                    cloud_pref = str(cfg.get("cloudPreference", "") or "").strip().lower() or None
+                    use_cloud = cfg.get("useCloud")
+                    if use_cloud is False:
+                        cloud_pref = "avoid"
+                policies = agent.get("policies") or {}
+                if isinstance(policies, dict):
+                    approval_mode = str(policies.get("approval_mode", "") or "").strip().lower() or None
+                    if policies.get("risk_threshold") is not None:
+                        try:
+                            risk_override = float(policies.get("risk_threshold"))
+                        except Exception:
+                            pass
+            if approval_mode:
+                try:
+                    dispatcher.governor.mode = approval_mode
+                except Exception:
+                    pass
+            if risk_override is not None:
+                try:
+                    set_threshold_override(risk_override)
+                except Exception:
+                    pass
+            agent_instance = TaskAgent(
                 llm_generator=llm_generator,
                 action_executor=action_executor,
                 desktop_controller=desktop_controller,
@@ -5175,13 +6133,38 @@ class SecretaryService:
                 governor=getattr(dispatcher, "governor", None),
                 event_emitter=agent_event_emitter,
                 procedure_memory=proc_memory,
+                planning_enabled=planning_enabled_cfg,
+                replan_limit=replan_limit_cfg,
+                allowed_tools=self._effective_agent_tools(agent) if isinstance(agent, dict) else None,
             )
+            if cloud_pref == "avoid":
+                try:
+                    setattr(agent_instance._cloud_planner, "can_use_cloud_planning", lambda estimated_tokens=1000: False)
+                except Exception:
+                    pass
+            elif cloud_pref == "prefer":
+                # leave defaults; optionally could tweak budget but not required
+                pass
+            elif cloud_pref == "balanced":
+                # leave defaults; balanced relies on internal budget heuristics
+                pass
         except Exception as exc:
             self._append_activity(f"Task agent init failed: {exc}", level="error")
             return None
 
         try:
-            agent_result = agent.run(goal=prompt)
+            combined_goal = prompt
+            try:
+                ctx = ""
+                cm = getattr(self, "_context_manager", None)
+                if cm is not None:
+                    ctx = cm.get_context_text(goal=prompt, max_items=12)
+                if ctx:
+                    combined_goal = f"{prompt}\n\nContext:\n{ctx}"
+                    self._emit("context_injected", {"goal": prompt, "context": ctx, "source": "context_manager"})
+            except Exception:
+                combined_goal = prompt
+            agent_result = agent_instance.run(goal=combined_goal)
         except Exception as exc:
             self._append_activity(f"[_run_task_agent] agent.run() raised: {exc}", level="error")
             return None
@@ -5237,6 +6220,1246 @@ class SecretaryService:
         except Exception:
             pass
 
+        try:
+            clear_threshold_override()
+        except Exception:
+            pass
+        return payload
+
+    def generate_automation_command(self, prompt: str) -> Dict[str, Any]:
+        clean_prompt = (prompt or "").strip()
+        if not clean_prompt:
+            raise ValueError("Prompt is required.")
+        system_context = (
+            "Return only a JSON object for a single automation command. "
+            "Fields: tool, action, and params (or arguments). "
+            "Allowed tools: open_app, browser, desktop. "
+            "Do not include commentary or markdown."
+        )
+        text = ""
+        try:
+            chunks: List[str] = []
+            for chunk in self.ollama.generate_response(clean_prompt, system_context=system_context):
+                chunks.append(chunk)
+                if len("".join(chunks)) > 1200:
+                    break
+            text = "".join(chunks).strip()
+        except Exception as exc:
+            error = str(exc)
+            return {
+                "success": False,
+                "command": None,
+                "source": "ollama",
+                "clarifications": [
+                    "Provide the tool (open_app, browser, or desktop).",
+                    "Specify action and required parameters."
+                ],
+                "error": error or "LLM generation failed.",
+            }
+        import re, json
+        match = re.search(r"\{[\s\S]*\}", text or "")
+        command = None
+        if match:
+            try:
+                command = json.loads(match.group(0))
+            except Exception:
+                command = None
+        if isinstance(command, dict):
+            tool = str(command.get("tool", "")).strip()
+            action = str(command.get("action", "")).strip()
+            params = command.get("params") or command.get("arguments") or {}
+            if isinstance(params, dict) and tool:
+                return {"success": True, "command": command, "source": "ollama", "clarifications": []}
+        clarifications = [
+            "What kind of action do you want: open app, open URL, search, click, extract, type, hotkey, screenshot, or open file?",
+            "Provide the exact target (app name, URL, selector, text, coordinates, key combo, or file path).",
+        ]
+        return {
+            "success": False,
+            "command": command if isinstance(command, dict) else None,
+            "source": "ollama",
+            "clarifications": clarifications,
+            "error": "Unable to generate a valid automation command.",
+        }
+
+    def _adapt_persona_from_prompt(self, prompt: str, response: str, source: str) -> None:
+        lowered = (prompt or "").lower()
+        if any(k in lowered for k in ("be concise", "short answer", "brief")):
+            self._apply_persona_signal("verbosity", -0.05, confidence=0.95)
+        if any(k in lowered for k in ("explain", "detailed", "elaborate", "why")):
+            self._apply_persona_signal("verbosity", +0.05, confidence=0.95)
+        if source == "voice":
+            self._apply_persona_signal("tone", +0.02, confidence=0.8)
+        if any(k in lowered for k in ("careful", "confirm", "ask before")):
+            self._apply_persona_signal("risk_tolerance", -0.05, confidence=0.95)
+
+    def _is_sensitive_prompt(self, prompt: str) -> bool:
+        if not prompt:
+            return False
+        for group in self.MEMORY_CATEGORY_KEYWORDS.values():
+            if any(key in prompt for key in group):
+                return True
+        sensitive_terms = (
+            "password",
+            "passcode",
+            "2fa",
+            "otp",
+            "ssn",
+            "social security",
+            "bank",
+            "iban",
+            "routing",
+            "credit card",
+            "debit card",
+            "cvv",
+            "account number",
+            "address",
+            "email",
+            "phone",
+            "medical",
+            "health",
+            "resume",
+            "contract",
+            "invoice",
+            "salary",
+        )
+        return any(term in prompt for term in sensitive_terms)
+
+    def _is_privacy_risk(self, prompt: str) -> bool:
+        score = 0
+        text = (prompt or "").lower()
+        if self._is_sensitive_prompt(text):
+            score += 2
+        if re.search(r"\b\d{3}-\d{2}-\d{4}\b", text):
+            score += 2
+        if re.search(r"\b\d{13,19}\b", text):
+            score += 2
+        if re.search(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", text):
+            score += 1
+        if re.search(r"\b\+?\d[\d\s().-]{7,}\b", text):
+            score += 1
+        threshold = self._env_int("PRIVACY_RISK_THRESHOLD", 2, min_value=1, max_value=10)
+        return score >= threshold
+
+    def _redact_text_for_cloud(
+        self,
+        text: str,
+        store: IdentityStore,
+        replacements: Dict[str, str],
+    ) -> str:
+        if not text:
+            return text
+        redacted, repl = map_placeholders(text, store)
+        if repl:
+            replacements.update(repl)
+        return redacted
+
+    def _redact_history_for_cloud(
+        self,
+        history: Optional[List[Dict[str, str]]],
+        store: IdentityStore,
+        replacements: Dict[str, str],
+    ) -> Optional[List[Dict[str, str]]]:
+        if not history:
+            return history
+        redacted_history: List[Dict[str, str]] = []
+        for item in history:
+            role = str(item.get("role", "")).strip()
+            content = str(item.get("content", "")).strip()
+            if not content:
+                continue
+            redacted = self._redact_text_for_cloud(content, store, replacements)
+            redacted_history.append({"role": role, "content": redacted})
+        return redacted_history or history
+
+    @staticmethod
+    def _restore_placeholders(text: str, replacements: Dict[str, str]) -> str:
+        restored = text or ""
+        for entity, code in replacements.items():
+            if code and entity:
+                try:
+                    restored = re.sub(re.escape(code), entity, restored, flags=re.IGNORECASE)
+                except Exception:
+                    restored = restored.replace(code, entity)
+        return restored
+
+    @staticmethod
+    def _apply_placeholders(text: str, replacements: Dict[str, str]) -> str:
+        redacted = text or ""
+        for entity, code in replacements.items():
+            if code and entity:
+                try:
+                    redacted = re.sub(re.escape(entity), code, redacted, flags=re.IGNORECASE)
+                except Exception:
+                    redacted = redacted.replace(entity, code)
+        return redacted
+
+    def _local_privacy_translate(
+        self,
+        prompt: str,
+        store: Optional[IdentityStore] = None,
+    ) -> Tuple[str, bool, List[str], Dict[str, str]]:
+        store = store or IdentityStore(username=self._assistant_memory_user)
+        base_redacted, replacements = map_placeholders(prompt, store)
+        privacy = compute_privacy(prompt)
+        risk_labels = sorted({m.get("label") for m in privacy.get("matched", []) if m.get("label")})
+        allow_cloud = not self._is_privacy_risk(prompt)
+        if re.search(
+            r"\b(do not|don't|never)\s+(share|send|upload)\b.*\b(cloud|external|remote)\b",
+            (prompt or "").lower(),
+        ):
+            allow_cloud = False
+        system_context = (
+            "You are a privacy translation layer. Rewrite the request to remove personal or sensitive data. "
+            "Preserve intent and necessary technical details. Keep any existing placeholders (e.g., <<EMAIL_1>>). "
+            "Return ONLY JSON with keys: redacted_prompt (string), allow_cloud (boolean), risk_labels (array). "
+            "If unsure about safety, set allow_cloud=false."
+        )
+        try:
+            chunks: List[str] = []
+            for chunk in self.local_llm.generate_response(
+                base_redacted,
+                system_context=system_context,
+                history=None,
+                cancel_event=None,
+            ):
+                chunks.append(chunk)
+                if len("".join(chunks)) > 2000:
+                    break
+            raw = "".join(chunks).strip()
+            candidate = raw
+            if raw.startswith("```"):
+                candidate = raw.strip()
+                if candidate.startswith("```json"):
+                    candidate = candidate[len("```json") :]
+                elif candidate.startswith("```"):
+                    candidate = candidate[len("```") :]
+                candidate = candidate.lstrip()
+                if candidate.endswith("```"):
+                    candidate = candidate[: -len("```")].rstrip()
+            try:
+                data = json.loads(candidate)
+            except Exception:
+                data = {}
+            if isinstance(data, dict):
+                redacted_prompt = str(data.get("redacted_prompt") or "").strip() or base_redacted
+                allow_cloud = bool(data.get("allow_cloud", allow_cloud))
+                labels = data.get("risk_labels")
+                if isinstance(labels, list):
+                    risk_labels = sorted({str(x) for x in labels if str(x).strip()}) or risk_labels
+                base_redacted = redacted_prompt
+        except Exception:
+            pass
+        if self._is_privacy_risk(prompt):
+            allow_cloud = False
+        return base_redacted, allow_cloud, risk_labels, replacements
+
+    def _prepare_cloud_payload(
+        self,
+        prompt: str,
+        system_context: Optional[str],
+        history: Optional[List[Dict[str, str]]],
+    ) -> Optional[Dict[str, Any]]:
+        store = IdentityStore(username=self._assistant_memory_user)
+        redacted_prompt, allow_cloud, risk_labels, replacements = self._local_privacy_translate(prompt, store)
+        if not allow_cloud or not redacted_prompt:
+            return None
+        redacted_system = system_context
+        if system_context:
+            redacted_system = self._redact_text_for_cloud(system_context, store, replacements)
+        redacted_history = self._redact_history_for_cloud(history, store, replacements)
+        return {
+            "prompt": redacted_prompt,
+            "system_context": redacted_system,
+            "history": redacted_history,
+            "replacements": replacements,
+            "risk_labels": risk_labels,
+        }
+
+    def _estimate_local_confidence(self, prompt: str, response: str) -> Optional[float]:
+        system_context = (
+            "Rate your confidence in the answer from 0 to 1. "
+            "Return only a number."
+        )
+        payload = f"Question: {prompt}\nAnswer: {response}\nConfidence:"
+        try:
+            chunks: List[str] = []
+            for chunk in self.local_llm.generate_response(
+                payload,
+                system_context=system_context,
+                history=None,
+                cancel_event=None,
+            ):
+                chunks.append(chunk)
+                if len("".join(chunks)) > 16:
+                    break
+            text = "".join(chunks).strip()
+            value = float(re.findall(r"0?\.\d+|1\.0|1", text)[0])
+            return max(0.0, min(1.0, value))
+        except Exception:
+            return None
+
+    def list_agents(self) -> Dict[str, Any]:
+        items = [a.to_dict() for a in self._agent_manager.list()]
+        return {"agents": items, "count": len(items)}
+
+    def save_agent(self, agent_data: Dict[str, Any]) -> Dict[str, Any]:
+        existing = self._agent_manager.get(str(agent_data.get("id", "") or ""))
+        agent = RuntimeAgent.from_dict(agent_data)
+        if existing is not None:
+            agent.state = existing.state
+            agent.permissions = list(existing.permissions or [])
+            agent.memory = list(existing.memory or [])
+            agent.short_term_memory = list(existing.short_term_memory or [])
+            agent.long_term_memory = list(existing.long_term_memory or [])
+            agent.procedures = list(existing.procedures or [])
+            agent.console = list(existing.console or [])
+        self._agent_manager.save(agent)
+        self._agent_manager.persist()
+        try:
+            self._agent_manager.start_schedulers()
+        except Exception:
+            pass
+        return {"saved": True, "agent": agent.to_dict()}
+
+    def delete_agent(self, agent_id: str) -> Dict[str, Any]:
+        ok = self._agent_manager.delete(agent_id)
+        self._agent_manager.persist()
+        return {"deleted": bool(ok)}
+
+    def reorder_agents(self, order_ids: List[str]) -> Dict[str, Any]:
+        self._agent_manager.reorder(order_ids)
+        self._agent_manager.persist()
+        return {"reordered": True, "count": len(self._agent_manager.list())}
+
+    def list_tasks(self) -> Dict[str, Any]:
+        return {"tasks": self._agent_manager.list_tasks(), "paused": self._agent_manager.task_paused()}
+
+    def pause_tasks(self, paused: bool) -> Dict[str, Any]:
+        self._agent_manager.set_task_paused(bool(paused))
+        return {"paused": self._agent_manager.task_paused()}
+
+    def cancel_task(self, index: int) -> Dict[str, Any]:
+        ok = self._agent_manager.cancel_task(int(index))
+        return {"canceled": bool(ok)}
+
+    def update_task_priority(self, index: int, priority: int) -> Dict[str, Any]:
+        ok = self._agent_manager.update_task_priority(int(index), int(priority))
+        return {"updated": bool(ok)}
+
+    def retry_task(self, index: int) -> Dict[str, Any]:
+        ok = self._agent_manager.retry_task(int(index))
+        return {"retried": bool(ok)}
+
+    def run_agent(
+        self,
+        agent_id: str,
+        prompt: str,
+        allowed_tools: Optional[List[str]] = None,
+        approved_plan_actions: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        return self._agent_manager.run_agent(
+            agent_id,
+            prompt,
+            origin="manual",
+            allowed_tools=allowed_tools,
+            approved_plan_actions=approved_plan_actions,
+        )
+
+    def preview_agent_plan(self, agent_id: str, prompt: str) -> Dict[str, Any]:
+        task_agent_ready = bool(TASK_AGENT_AVAILABLE and TaskAgent is not None)
+        agent = self._agent_manager.get(agent_id)
+        if agent is None:
+            return {"success": False, "error": "Agent not found"}
+        effective_tools = self._effective_agent_tools(agent)
+        try:
+            dispatcher = self._get_dispatcher()
+        except Exception as exc:
+            dispatcher = None
+        def llm_generator(prompt_text: str, system_context: Optional[str] = None, format: Optional[str] = None) -> str:
+            chunks: List[str] = []
+            for chunk in self.ollama.generate_response(prompt_text, system_context=system_context, format=format):
+                chunks.append(chunk)
+                if len("".join(chunks)) > 4000:
+                    break
+            return "".join(chunks).strip()
+        if dispatcher is not None:
+            try:
+                dispatcher.set_llm_generator(llm_generator)
+            except Exception:
+                pass
+        desktop_controller = getattr(dispatcher, "desktop", None)
+        browser_state_provider = None
+        if dispatcher is not None and hasattr(dispatcher, "get_browser_state_summary"):
+            browser_state_provider = dispatcher.get_browser_state_summary
+        proc_memory = None
+        if PROCEDURE_MEMORY_AVAILABLE and ProcedureMemory is not None:
+            try:
+                proc_memory = ProcedureMemory()
+            except Exception:
+                proc_memory = None
+        approval_mode = None
+        cloud_pref = None
+        replan_limit_cfg = None
+        planning_enabled_cfg = None
+        risk_override: Optional[float] = None
+        try:
+            cfg = agent.builder_state if isinstance(agent.builder_state, dict) else {}
+            ta_cfg = (agent.to_dict().get("taskAgentConfig") if hasattr(agent, "to_dict") else None) or {}
+            if isinstance(ta_cfg, dict):
+                planning_mode = str(ta_cfg.get("planningMode", "") or "").strip().upper()
+                if planning_mode:
+                    planning_enabled_cfg = True
+                cloud_pref = str(ta_cfg.get("cloudPreference", "") or "").strip().lower() or None
+                use_cloud = ta_cfg.get("useCloud")
+                if use_cloud is False:
+                    cloud_pref = "avoid"
+                if ta_cfg.get("replanLimit") is not None:
+                    try:
+                        replan_limit_cfg = int(ta_cfg.get("replanLimit"))
+                    except Exception:
+                        pass
+            policies = agent.policies if isinstance(agent.policies, dict) else {}
+            approval_mode = str(policies.get("approval_mode", "") or "").strip().lower() or None
+            if policies.get("risk_threshold") is not None:
+                try:
+                    risk_override = float(policies.get("risk_threshold"))
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+        prior_mode = None
+        has_prior_mode = False
+        if dispatcher is not None:
+            try:
+                prior_mode = getattr(dispatcher.governor, "mode", None)
+                has_prior_mode = True
+            except Exception:
+                prior_mode = None
+                has_prior_mode = False
+
+        payload: Dict[str, Any] = {
+            "success": False,
+            "steps": [],
+            "plan_actions": [],
+            "source": "plan_preview",
+            "goal": str(prompt or "") or str(agent.goal or ""),
+            "error": "No executable plan could be generated.",
+        }
+        agent_snapshot = agent.to_dict()
+
+        try:
+            if approval_mode and dispatcher is not None:
+                try:
+                    dispatcher.governor.mode = approval_mode
+                except Exception:
+                    pass
+            if risk_override is not None:
+                try:
+                    set_threshold_override(risk_override)
+                except Exception:
+                    pass
+
+            combined_goal = str(prompt or "").strip() or str(agent.goal or "")
+            if not combined_goal:
+                payload["error"] = "Prompt or saved goal is required."
+                return payload
+
+            ctx = ""
+            cm = getattr(self, "_context_manager", None)
+            if cm is not None:
+                try:
+                    ctx = cm.get_context_text(goal=combined_goal, max_items=12)
+                except Exception:
+                    ctx = ""
+            if ctx:
+                combined_goal = f"{combined_goal}\n\nContext:\n{ctx}"
+
+            plan_actions: List[Dict[str, Any]] = []
+            if task_agent_ready:
+                try:
+                    agent_instance = TaskAgent(
+                        llm_generator=llm_generator,
+                        action_executor=lambda c: "",
+                        desktop_controller=desktop_controller,
+                        max_iterations=int(os.getenv("TASK_AGENT_MAX_ITERATIONS", "12")),
+                        step_delay=float(os.getenv("TASK_AGENT_STEP_DELAY", "1.0")),
+                        enable_vision=os.getenv("SECRETARY_VISION_ENABLED", "false").lower() in ("true", "1", "yes", "on"),
+                        browser_state_provider=browser_state_provider,
+                        governor=getattr(dispatcher, "governor", None),
+                        event_emitter=lambda e, d: None,
+                        procedure_memory=proc_memory,
+                        planning_enabled=planning_enabled_cfg,
+                        replan_limit=replan_limit_cfg,
+                        allowed_tools=effective_tools or None,
+                    )
+                    if cloud_pref == "avoid":
+                        try:
+                            setattr(agent_instance._cloud_planner, "can_use_cloud_planning", lambda estimated_tokens=1000: False)
+                        except Exception:
+                            pass
+                    st = agent_instance._observe()
+                    plan_actions = agent_instance._generate_plan(goal=combined_goal, state_text=st.to_prompt_context())
+                except Exception:
+                    plan_actions = []
+
+            plan_actions = self._normalize_document_plan_actions(
+                str(prompt or "") or str(agent.goal or ""),
+                plan_actions,
+                agent_like=agent,
+            )
+            executable_actions, _translated = self._extract_executable_plan_actions(plan_actions)
+            if not executable_actions:
+                plan_actions = self._synthesize_skill_plan_actions(
+                    str(prompt or "") or str(agent.goal or ""),
+                    agent_like=agent,
+                )
+                executable_actions, _translated = self._extract_executable_plan_actions(plan_actions)
+            if not executable_actions:
+                return payload
+
+            steps: List[Dict[str, Any]] = []
+            for idx, act in enumerate(executable_actions[:8], start=1):
+                desc = str(act.get("action", "unknown") or "unknown")
+                params = {k: v for k, v in act.items() if k != "action"}
+                steps.append({"index": idx, "action": desc, "params": params})
+
+            payload = {
+                "success": True,
+                "steps": steps,
+                "plan_actions": executable_actions,
+                "source": "plan_preview",
+                "goal": str(prompt or "") or str(agent.goal or ""),
+            }
+
+            try:
+                with self._agent_manager._lock:
+                    agent.console.append({
+                        "timestamp": datetime.now().strftime("%H:%M:%S"),
+                        "level": "INFO",
+                        "event_type": "PLAN_PREVIEW",
+                        "message": f"steps={len(steps)}",
+                        "metadata": {"steps": steps},
+                    })
+                    agent.console = agent.console[-500:]
+                    agent_snapshot = agent.to_dict()
+            except Exception:
+                agent_snapshot = agent.to_dict()
+
+            return payload
+        finally:
+            try:
+                clear_threshold_override()
+            except Exception:
+                pass
+            if dispatcher is not None and has_prior_mode:
+                try:
+                    dispatcher.governor.mode = prior_mode
+                except Exception:
+                    pass
+            payload["agent"] = agent_snapshot
+
+    def _quick_automation_sequence(self, prompt: str) -> Optional[List[Dict[str, Any]]]:
+        raw = (prompt or "").strip()
+        if not raw:
+            return None
+        return None
+
+    def _quick_automation_command(self, prompt: str) -> Optional[Dict[str, Any]]:
+        raw = (prompt or "").strip()
+        if not raw:
+            return None
+        return None
+
+    def _generate_automation_workaround_sequence(self, prompt: str) -> Dict[str, Any]:
+        clean_prompt = (prompt or "").strip()
+        if not clean_prompt:
+            return {"success": False, "commands": [], "source": "workaround", "clarifications": ["Prompt required"], "error": "Prompt is required."}
+        return {"success": False, "commands": [], "source": "workaround", "clarifications": ["Specify action and parameters"], "error": "No workaround available"}
+
+@dataclass
+class RuntimeAgent:
+    id: str
+    name: str
+    goal: str = ""
+    strategy: str = ""
+    state: str = "idle"
+    tools: List[str] = field(default_factory=list)
+    permissions: List[str] = field(default_factory=list)
+    policies: Dict[str, Any] = field(default_factory=dict)
+    builder_state: Dict[str, Any] = field(default_factory=dict)
+    triggers: List[Any] = field(default_factory=list)
+    skills: List[Dict[str, Any]] = field(default_factory=list)
+    memory: List[Dict[str, Any]] = field(default_factory=list)
+    short_term_memory: List[Dict[str, Any]] = field(default_factory=list)
+    long_term_memory: List[Dict[str, Any]] = field(default_factory=list)
+    procedures: List[Dict[str, Any]] = field(default_factory=list)
+    console: List[Dict[str, Any]] = field(default_factory=list)
+    auto_run_interval_sec: Optional[int] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "goal": self.goal,
+            "strategy": self.strategy,
+            "state": self.state,
+            "tools": list(self.tools or []),
+            "permissions": list(self.permissions or []),
+            "policies": dict(self.policies or {}),
+            "builder_state": dict(self.builder_state or {}),
+            "triggers": list(self.triggers or []),
+            "skills": list(self.skills or []),
+            "memory": list(self.memory or []),
+            "short_term_memory": list(self.short_term_memory or []),
+            "long_term_memory": list(self.long_term_memory or []),
+            "procedures": list(self.procedures or []),
+            "console": list(self.console or []),
+            "auto_run_interval_sec": self.auto_run_interval_sec,
+        }
+
+    @staticmethod
+    def from_dict(data: Dict[str, Any]) -> "RuntimeAgent":
+        return RuntimeAgent(
+            id=str(data.get("id", "") or f"agent_{int(time.time()*1000)}"),
+            name=str(data.get("name", "") or "Agent"),
+            goal=str(data.get("goal", "") or ""),
+            strategy=str(data.get("strategy", "") or ""),
+            state=str(data.get("state", "") or "idle"),
+            tools=list(data.get("tools", []) or []),
+            permissions=list(data.get("permissions", []) or []),
+            policies=dict(data.get("policies", {}) or {}),
+            builder_state=dict(data.get("builder_state", {}) or {}),
+            triggers=list(data.get("triggers", []) or []),
+            skills=list(data.get("skills", []) or []),
+            memory=list(data.get("memory", []) or []),
+            short_term_memory=list(data.get("short_term_memory", []) or []),
+            long_term_memory=list(data.get("long_term_memory", []) or []),
+            procedures=list(data.get("procedures", []) or []),
+            console=list(data.get("console", []) or []),
+            auto_run_interval_sec=data.get("auto_run_interval_sec"),
+        )
+
+class AgentManager:
+    def __init__(self, service: SecretaryService) -> None:
+        self._service = service
+        self._agents: Dict[str, RuntimeAgent] = {}
+        self._lock = threading.Lock()
+        self._scheduler_threads: Dict[str, threading.Thread] = {}
+        self._trigger_threads: Dict[str, threading.Thread] = {}
+        self._task_queue: List[Dict[str, Any]] = []
+        self._task_thread: Optional[threading.Thread] = None
+        self._task_paused: bool = False
+        home = os.path.expanduser("~")
+        self._store_path = os.path.join(home, ".secretary_agents.json")
+
+    def list(self) -> List[RuntimeAgent]:
+        with self._lock:
+            return list(self._agents.values())
+
+    def reorder(self, order_ids: List[str]) -> None:
+        ordered = [str(x) for x in (order_ids or []) if str(x)]
+        with self._lock:
+            if not ordered:
+                return
+            current = dict(self._agents)
+            next_agents: Dict[str, RuntimeAgent] = {}
+            for aid in ordered:
+                if aid in current:
+                    next_agents[aid] = current[aid]
+            for aid, agent in current.items():
+                if aid not in next_agents:
+                    next_agents[aid] = agent
+            self._agents = next_agents
+
+    def get(self, agent_id: str) -> Optional[RuntimeAgent]:
+        with self._lock:
+            return self._agents.get(str(agent_id))
+
+    def save(self, agent: RuntimeAgent) -> None:
+        with self._lock:
+            self._agents[agent.id] = agent
+
+    def delete(self, agent_id: str) -> bool:
+        with self._lock:
+            return self._agents.pop(str(agent_id), None) is not None
+
+    def load(self) -> None:
+        try:
+            if not os.path.exists(self._store_path):
+                return
+            with open(self._store_path, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            agents = raw.get("agents", [])
+            with self._lock:
+                self._agents = {}
+                for item in agents:
+                    try:
+                        a = RuntimeAgent.from_dict(item)
+                        self._agents[a.id] = a
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    def persist(self) -> None:
+        try:
+            with self._lock:
+                data = {"agents": [a.to_dict() for a in self._agents.values()]}
+            with open(self._store_path, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+        except Exception:
+            pass
+
+    def run_agent(
+        self,
+        agent_id: str,
+        prompt: str,
+        origin: str = "manual",
+        allowed_tools: Optional[List[str]] = None,
+        approved_plan_actions: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        agent = self.get(agent_id)
+        if agent is None:
+            return {"success": False, "error": "Agent not found"}
+        use_goal = str(agent.goal or "").strip()
+        manual_prompt = str(prompt or "").strip()
+        effective_prompt = manual_prompt or use_goal
+        if not effective_prompt:
+            return {"success": False, "error": "Prompt or saved goal is required.", "agent": agent.to_dict()}
+        try:
+            with self._lock:
+                agent.state = "running"
+        except Exception:
+            pass
+        agent_payload = agent.to_dict()
+        if isinstance(allowed_tools, list) and allowed_tools:
+            cleaned = []
+            for t in allowed_tools:
+                s = str(t or "").strip()
+                if s:
+                    cleaned.append(s)
+            if cleaned:
+                agent_payload["tools"] = cleaned
+                agent_payload["tool_restriction_active"] = True
+        else:
+            agent_payload["tools"] = self._service._effective_agent_tools(agent_payload)
+        result = self._service.run_automation_from_prompt(
+            prompt=effective_prompt,
+            agent=agent_payload,
+            approved_plan_actions=approved_plan_actions,
+        )
+        agent_snapshot = agent.to_dict()
+        try:
+            with self._lock:
+                agent.console.append({
+                    "timestamp": datetime.now().strftime("%H:%M:%S"),
+                    "level": "SUCCESS" if result.get("success") else "ERROR",
+                    "event_type": "AGENT_RUN_RESULT",
+                    "message": str(result.get("result") or result.get("error") or ""),
+                    "metadata": {
+                        "source": result.get("source"),
+                        "steps_count": len(result.get("steps") or []),
+                        "goal": effective_prompt or None,
+                        "origin": origin,
+                    },
+                })
+                entry = {
+                    "timestamp": datetime.now().strftime("%H:%M:%S"),
+                    "level": "INFO",
+                    "event_type": "PLAN_CREATED",
+                    "message": f"steps={len(result.get('steps') or [])}",
+                    "metadata": {"steps": result.get("steps") or []},
+                }
+                agent.console.append(entry)
+                mem_entry = {
+                    "goal": effective_prompt,
+                    "summary": result.get("result"),
+                    "success": bool(result.get("success")),
+                    "time": datetime.now().isoformat(timespec="seconds"),
+                }
+                agent.short_term_memory.append(mem_entry)
+                if mem_entry["success"]:
+                    agent.long_term_memory.append(mem_entry)
+                if result.get("learned_procedure"):
+                    agent.procedures.append(result["learned_procedure"])
+                agent.console = agent.console[-500:]
+                agent.short_term_memory = agent.short_term_memory[-200:]
+                agent.long_term_memory = agent.long_term_memory[-200:]
+                agent.procedures = agent.procedures[-50:]
+                agent.state = "idle" if result.get("success") else "error"
+                agent_snapshot = agent.to_dict()
+        except Exception:
+            pass
+        result["agent"] = agent_snapshot
+        try:
+            self._reflect_and_enqueue(agent, result)
+        except Exception:
+            pass
+        try:
+            self._apply_on_success_triggers(agent, result, origin=origin)
+        except Exception:
+            pass
+        return result
+
+    def start_schedulers(self) -> None:
+        with self._lock:
+            agents = list(self._agents.values())
+        for a in agents:
+            try:
+                interval = a.auto_run_interval_sec
+                prompt = str((a.builder_state or {}).get("prompt", "")).strip()
+                if interval and interval > 0 and prompt:
+                    if a.id in self._scheduler_threads and self._scheduler_threads[a.id].is_alive():
+                        continue
+                    th = threading.Thread(target=self._scheduler_worker, args=(a.id, interval, prompt), daemon=True)
+                    th.start()
+                    self._scheduler_threads[a.id] = th
+            except Exception:
+                pass
+        self._start_triggers()
+        self._start_task_worker()
+
+    def _scheduler_worker(self, agent_id: str, interval: int, prompt: str) -> None:
+        while True:
+            try:
+                a = self.get(agent_id)
+                g = str(a.goal or "").strip() if a else ""
+                self._run_agent_autonomous(agent_id, g or prompt, origin="interval")
+            except Exception:
+                pass
+            time.sleep(max(1, int(interval)))
+
+    def _run_agent_autonomous(self, agent_id: str, prompt: str, origin: str = "autonomous") -> Dict[str, Any]:
+        agent = self.get(agent_id)
+        if agent is None:
+            return {"success": False, "error": "Agent not found"}
+        review_required = bool((agent.policies or {}).get("require_plan_review"))
+        if review_required:
+            if self._would_be_dangerous(prompt, tools=agent.tools):
+                with self._lock:
+                    agent.console.append({
+                        "timestamp": datetime.now().strftime("%H:%M:%S"),
+                        "level": "ERROR",
+                        "event_type": "PLAN_REVIEW_BLOCKED",
+                        "message": "Autonomous execution blocked due to safety review.",
+                        "metadata": {"prompt": prompt},
+                    })
+                    agent.state = "error"
+                return {"success": False, "error": "Blocked by autonomous safety review"}
+        return self.run_agent(agent_id, prompt, origin=origin)
+
+    def _would_be_dangerous(self, prompt: str, tools: List[str]) -> bool:
+        p = (prompt or "").lower()
+        if any(term in p for term in ["delete", "remove", "format", "rm -rf", "shutdown"]):
+            if "desktop" in tools or "file_system" in tools:
+                return True
+        return False
+
+    def _start_triggers(self) -> None:
+        with self._lock:
+            agents = list(self._agents.values())
+        for a in agents:
+            for trig in list(a.triggers or []):
+                try:
+                    if isinstance(trig, dict) and trig.get("type") == "file_created":
+                        path = str(trig.get("path", "")).strip()
+                        if not path or not os.path.isdir(path):
+                            continue
+                        key = f"file_created:{a.id}:{path}"
+                        if key in self._trigger_threads and self._trigger_threads[key].is_alive():
+                            continue
+                        th = threading.Thread(target=self._file_created_worker, args=(a.id, path), daemon=True)
+                        th.start()
+                        self._trigger_threads[key] = th
+                    if isinstance(trig, dict) and trig.get("type") == "cron":
+                        schedule = str(trig.get("schedule", "")).strip()
+                        if not schedule:
+                            continue
+                        prompt = str(trig.get("prompt", "")).strip()
+                        require_last_success = bool(trig.get("require_last_success"))
+                        trig_id = str(trig.get("id", "")).strip()
+                        key = f"cron:{a.id}:{trig_id or schedule}"
+                        if key in self._trigger_threads and self._trigger_threads[key].is_alive():
+                            continue
+                        th = threading.Thread(
+                            target=self._cron_worker,
+                            args=(a.id, schedule, prompt, require_last_success),
+                            daemon=True,
+                        )
+                        th.start()
+                        self._trigger_threads[key] = th
+                except Exception:
+                    pass
+
+    def _file_created_worker(self, agent_id: str, path: str) -> None:
+        seen: set[str] = set()
+        try:
+            seen = set(os.listdir(path))
+        except Exception:
+            seen = set()
+        while True:
+            try:
+                current = set(os.listdir(path))
+                new_files = [f for f in current if f not in seen]
+                if new_files:
+                    prompt = f"New files detected in {path}: {', '.join(new_files)}. Organize or process as per goal."
+                    self._run_agent_autonomous(agent_id, prompt, origin="file_created")
+                seen = current
+            except Exception:
+                pass
+            time.sleep(3)
+
+    def enqueue_task(self, agent_id: str, prompt: str, priority: int = 5, max_retries: int = 1, origin: str = "task") -> None:
+        item = {
+            "agent_id": str(agent_id),
+            "prompt": str(prompt),
+            "priority": int(priority),
+            "retries": 0,
+            "max_retries": int(max_retries),
+            "time": time.time(),
+            "origin": str(origin or "task"),
+        }
+        with self._lock:
+            self._task_queue.append(item)
+            self._task_queue.sort(key=lambda x: (-int(x["priority"]), float(x["time"])))
+
+    def _start_task_worker(self) -> None:
+        if self._task_thread and self._task_thread.is_alive():
+            return
+        th = threading.Thread(target=self._task_worker, daemon=True)
+        th.start()
+        self._task_thread = th
+
+    def _task_worker(self) -> None:
+        while True:
+            try:
+                if self._task_paused:
+                    time.sleep(0.5)
+                    continue
+                task = None
+                with self._lock:
+                    if self._task_queue:
+                        task = self._task_queue.pop(0)
+                if not task:
+                    time.sleep(0.2)
+                    continue
+                result = self._run_agent_autonomous(task["agent_id"], task["prompt"], origin=str(task.get("origin") or "task"))
+                if not result.get("success") and task["retries"] < task["max_retries"]:
+                    task["retries"] += 1
+                    task["priority"] = max(1, int(task["priority"]) - 1)
+                    task["time"] = time.time()
+                    with self._lock:
+                        self._task_queue.append(task)
+                        self._task_queue.sort(key=lambda x: (-int(x["priority"]), float(x["time"])))
+                else:
+                    a = self.get(task["agent_id"])
+                    if a:
+                        with self._lock:
+                            a.console.append({
+                                "timestamp": datetime.now().strftime("%H:%M:%S"),
+                                "level": "INFO",
+                                "event_type": "TASK_COMPLETED",
+                                "message": str(result.get("result") or result.get("error") or ""),
+                                "metadata": {"success": bool(result.get("success"))},
+                            })
+                            a.console = a.console[-500:]
+            except Exception:
+                time.sleep(0.5)
+
+    def list_tasks(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            items = []
+            for idx, t in enumerate(self._task_queue):
+                try:
+                    items.append({
+                        "index": idx,
+                        "agent_id": t.get("agent_id"),
+                        "prompt": t.get("prompt"),
+                        "priority": int(t.get("priority", 5)),
+                        "retries": int(t.get("retries", 0)),
+                        "max_retries": int(t.get("max_retries", 1)),
+                        "origin": str(t.get("origin") or "task"),
+                    })
+                except Exception:
+                    pass
+            return items
+
+    def task_paused(self) -> bool:
+        return bool(self._task_paused)
+
+    def set_task_paused(self, paused: bool) -> None:
+        self._task_paused = bool(paused)
+
+    def cancel_task(self, index: int) -> bool:
+        with self._lock:
+            if 0 <= index < len(self._task_queue):
+                self._task_queue.pop(index)
+                return True
+        return False
+
+    def update_task_priority(self, index: int, priority: int) -> bool:
+        with self._lock:
+            if 0 <= index < len(self._task_queue):
+                try:
+                    self._task_queue[index]["priority"] = int(priority)
+                    self._task_queue.sort(key=lambda x: (-int(x["priority"]), float(x["time"])))
+                    return True
+                except Exception:
+                    return False
+        return False
+
+    def retry_task(self, index: int) -> bool:
+        with self._lock:
+            if 0 <= index < len(self._task_queue):
+                t = dict(self._task_queue[index])
+                try:
+                    t["retries"] = 0
+                    t["time"] = time.time()
+                    self._task_queue.append(t)
+                    self._task_queue.sort(key=lambda x: (-int(x["priority"]), float(x["time"])))
+                    return True
+                except Exception:
+                    return False
+        return False
+
+    def _apply_on_success_triggers(self, agent: RuntimeAgent, result: Dict[str, Any], origin: str) -> None:
+        if origin == "on_success":
+            return
+        if not bool(result.get("success")):
+            return
+        triggers = list(agent.triggers or [])
+        for trig in triggers:
+            if not isinstance(trig, dict) or trig.get("type") != "on_success":
+                continue
+            prompt = str(trig.get("prompt", "")).strip()
+            if not prompt:
+                continue
+            cooldown_sec = int(trig.get("cooldown_sec") or 60)
+            trig_id = str(trig.get("id", "")).strip() or "on_success"
+            now = time.time()
+            try:
+                with self._lock:
+                    state = dict(agent.builder_state or {})
+                    trig_state = dict(state.get("trigger_state") or {})
+                    key = f"on_success:{trig_id}"
+                    last = float(trig_state.get(key) or 0.0)
+                    if cooldown_sec > 0 and (now - last) < float(cooldown_sec):
+                        continue
+                    trig_state[key] = now
+                    state["trigger_state"] = trig_state
+                    agent.builder_state = state
+            except Exception:
+                pass
+            self.enqueue_task(agent.id, prompt, priority=5, max_retries=0, origin="on_success")
+
+    @staticmethod
+    def _parse_cron_field(field: str, min_val: int, max_val: int) -> Optional[set[int]]:
+        text = str(field or "").strip()
+        if not text:
+            return None
+        out: set[int] = set()
+        parts = [p.strip() for p in text.split(",") if p.strip()]
+        for part in parts:
+            step = None
+            base = part
+            if "/" in part:
+                base, step_txt = part.split("/", 1)
+                base = base.strip()
+                step_txt = step_txt.strip()
+                try:
+                    step = int(step_txt)
+                except Exception:
+                    return None
+                if step <= 0:
+                    return None
+            if base == "*" or base == "":
+                start = min_val
+                end = max_val
+            elif "-" in base:
+                a_txt, b_txt = base.split("-", 1)
+                try:
+                    start = int(a_txt.strip())
+                    end = int(b_txt.strip())
+                except Exception:
+                    return None
+            else:
+                try:
+                    start = int(base)
+                except Exception:
+                    return None
+                end = start if step is None else max_val
+            if start < min_val or end > max_val or start > end:
+                return None
+            inc = step or 1
+            for v in range(start, end + 1, inc):
+                if min_val <= v <= max_val:
+                    out.add(v)
+        return out
+
+    @classmethod
+    def _parse_cron(cls, schedule: str) -> Optional[Dict[str, Any]]:
+        parts = [p for p in str(schedule or "").strip().split() if p]
+        if len(parts) != 5:
+            return None
+        mins = cls._parse_cron_field(parts[0], 0, 59)
+        hrs = cls._parse_cron_field(parts[1], 0, 23)
+        dom = cls._parse_cron_field(parts[2], 1, 31)
+        mon = cls._parse_cron_field(parts[3], 1, 12)
+        dow = cls._parse_cron_field(parts[4], 0, 6)
+        if mins is None or hrs is None or dom is None or mon is None or dow is None:
+            return None
+        return {
+            "mins": mins,
+            "hrs": hrs,
+            "dom": dom,
+            "mon": mon,
+            "dow": dow,
+            "dom_any": parts[2] == "*",
+            "dow_any": parts[4] == "*",
+        }
+
+    def _cron_worker(self, agent_id: str, schedule: str, prompt: str, require_last_success: bool) -> None:
+        parsed = self._parse_cron(schedule)
+        last_key = ""
+        while True:
+            try:
+                if parsed is None:
+                    time.sleep(30)
+                    parsed = self._parse_cron(schedule)
+                    continue
+                now = datetime.now()
+                key = now.strftime("%Y%m%d%H%M")
+                if key == last_key:
+                    time.sleep(1)
+                    continue
+                minute_ok = now.minute in parsed["mins"]
+                hour_ok = now.hour in parsed["hrs"]
+                mon_ok = now.month in parsed["mon"]
+                dom_ok = now.day in parsed["dom"]
+                dow_ok = ((now.weekday() + 1) % 7) in parsed["dow"]
+                day_ok = True
+                if not parsed["dom_any"] and not parsed["dow_any"]:
+                    day_ok = dom_ok or dow_ok
+                elif not parsed["dom_any"]:
+                    day_ok = dom_ok
+                elif not parsed["dow_any"]:
+                    day_ok = dow_ok
+                if minute_ok and hour_ok and mon_ok and day_ok:
+                    last_key = key
+                    a = self.get(agent_id)
+                    if a:
+                        if require_last_success:
+                            try:
+                                last = None
+                                if isinstance(a.short_term_memory, list) and a.short_term_memory:
+                                    last = a.short_term_memory[-1]
+                                if not (isinstance(last, dict) and bool(last.get("success"))):
+                                    time.sleep(1)
+                                    continue
+                            except Exception:
+                                time.sleep(1)
+                                continue
+                        st_prompt = str((a.builder_state or {}).get("prompt", "")).strip()
+                        g = str(a.goal or "").strip()
+                        use_prompt = prompt or g or st_prompt
+                        if use_prompt:
+                            self._run_agent_autonomous(agent_id, use_prompt, origin="cron")
+            except Exception:
+                pass
+            time.sleep(1)
+
+    def _reflect_and_enqueue(self, agent: RuntimeAgent, result: Dict[str, Any]) -> None:
+        try:
+            success = bool(result.get("success"))
+            steps = result.get("steps") or []
+            used_browser = any((s.get("action") or "").startswith("browser.") or (s.get("action") == "open_url") for s in steps)
+            used_skill = any((s.get("action") or "").startswith("skill.") for s in steps)
+            used_desktop = any(
+                not (s.get("action") or "").startswith("browser.")
+                and not (s.get("action") or "").startswith("skill.")
+                and s.get("action") not in ("open_url", "done")
+                for s in steps
+            )
+            hint = ""
+            if not success:
+                if "browser" in (agent.tools or []) and used_desktop:
+                    hint = "If desktop actions failed, try browser actions."
+                elif "desktop" in (agent.tools or []) and used_browser:
+                    hint = "If browser actions failed, switch to desktop actions."
+            if hint:
+                p = f"{agent.goal or ''}. {hint}"
+                self.enqueue_task(agent.id, p, priority=6, max_retries=1)
+            # Agent reflection: store brief analysis in memory
+            failures = [s for s in steps if not bool(s.get("success"))]
+            successes = [s for s in steps if bool(s.get("success"))]
+            improvement = ""
+            if not success and used_browser:
+                improvement = "Consider switching to Chrome driver or using browser skill actions."
+            elif not success and used_skill:
+                improvement = "Skill workflow failed; inspect generated sources, summaries, or output paths."
+            elif not success and used_desktop:
+                improvement = "Prefer browser-driven actions or skill.research when navigating web content."
+            elif success and used_browser:
+                improvement = "Web-first approach worked; capture selectors or sources for reuse."
+            elif success and used_skill:
+                improvement = "Skill workflow succeeded; capture reusable research/report patterns."
+            elif success and used_desktop:
+                improvement = "Desktop flow succeeded; record key shortcuts and app states."
+            reflection_text = (
+                f"Reflection:\n"
+                f"- failed: {len(failures)}\n"
+                f"- succeeded: {len(successes)}\n"
+                f"- improvement: {improvement or 'None'}"
+            )
+            with self._lock:
+                agent.long_term_memory.append({
+                    "goal": agent.goal or "",
+                    "reflection": reflection_text,
+                    "time": datetime.now().isoformat(timespec="seconds"),
+                })
+                agent.console.append({
+                    "timestamp": datetime.now().strftime("%H:%M:%S"),
+                    "level": "INFO",
+                    "event_type": "REFLECTION_NOTE",
+                    "message": improvement or "No improvement recorded",
+                    "metadata": {"failed": len(failures), "succeeded": len(successes)},
+                })
+                agent.console = agent.console[-500:]
+                agent.long_term_memory = agent.long_term_memory[-200:]
+            with self._lock:
+                agent.console.append({
+                    "timestamp": datetime.now().strftime("%H:%M:%S"),
+                    "level": "INFO",
+                    "event_type": "REFLECTION",
+                    "message": "Recorded outcome and scheduled improvement if needed.",
+                    "metadata": {"success": success, "steps_count": len(steps)},
+                })
+                agent.console = agent.console[-500:]
+        except Exception:
+            pass
+
+    def run_pipeline(self, coordinator_id: str, agent_ids: List[str], goal: str) -> Dict[str, Any]:
+        summary = ""
+        pipeline_success = True
+        for idx, aid in enumerate(agent_ids):
+            step_prompt = f"{goal}. Context: {summary}" if summary else goal
+            with self._lock:
+                a = self.get(coordinator_id)
+                if a:
+                    a.console.append({
+                        "timestamp": datetime.now().strftime("%H:%M:%S"),
+                        "level": "INFO",
+                        "event_type": "COORDINATOR_STEP",
+                        "message": f"Dispatching to agent {aid}",
+                        "metadata": {"index": idx},
+                    })
+                    a.console = a.console[-500:]
+            result = self.run_agent(aid, step_prompt)
+            pipeline_success = pipeline_success and bool(result.get("success"))
+            summary = f"{summary} {result.get('result') or ''}".strip()
+        payload = {"success": pipeline_success, "result": summary}
         return payload
 
     # ------------------------------------------------------------------

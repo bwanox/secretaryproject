@@ -1,9 +1,14 @@
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 import os
 import pathlib
 import json
 import platform
+import re
 import subprocess
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
 
 try:
     from app.automation.browser import BrowserManager
@@ -63,6 +68,8 @@ class ActionDispatcher:
         self.browser = None
         self.desktop = DesktopController()
         self.governor = SafetyGovernor()
+        self._llm_generator = None
+        self._skill_cache: Dict[str, Tuple[float, Any]] = {}
         self._fallback_engine: Optional[Any] = None
         self._init_fallback_engine()
 
@@ -77,8 +84,431 @@ class ActionDispatcher:
 
     def set_llm_generator(self, generator) -> None:
         """Set LLM generator for smart fallback reasoning."""
+        self._llm_generator = generator
         if self._fallback_engine:
             self._fallback_engine.set_llm_generator(generator)
+
+    @staticmethod
+    def _normalize_report_format(raw_format: str, output_path: str = "") -> str:
+        suffix = pathlib.Path(str(output_path or "")).suffix.lower()
+        if suffix in (".md", ".markdown"):
+            return "md"
+        if suffix == ".txt":
+            return "txt"
+        if suffix in (".rtf", ".doc", ".docx", ".pdf"):
+            return "rtf"
+        fmt = str(raw_format or "").strip().lower()
+        if fmt in ("md", "markdown"):
+            return "md"
+        if fmt in ("txt", "text", "plain", "plain_text"):
+            return "txt"
+        if fmt in ("rtf", "doc", "docx", "word", "document", "pdf"):
+            return "rtf"
+        return "rtf"
+
+    @staticmethod
+    def _report_extension(format_name: str) -> str:
+        if format_name == "md":
+            return ".md"
+        if format_name == "txt":
+            return ".txt"
+        return ".rtf"
+
+    @staticmethod
+    def _rtf_escape(text: str) -> str:
+        escaped = str(text or "")
+        escaped = escaped.replace("\\", r"\\").replace("{", r"\{").replace("}", r"\}")
+        escaped = escaped.replace("\t", "    ")
+        return escaped
+
+    @classmethod
+    def _markdown_to_plain_text(cls, markdown_text: str) -> str:
+        lines: List[str] = []
+        for raw_line in str(markdown_text or "").splitlines():
+            line = raw_line.rstrip()
+            stripped = line.strip()
+            if not stripped:
+                lines.append("")
+                continue
+            if re.match(r"^\s*#{1,6}\s+", stripped):
+                stripped = re.sub(r"^\s*#{1,6}\s+", "", stripped)
+            elif re.match(r"^\s*[-*+]\s+", stripped):
+                stripped = re.sub(r"^\s*[-*+]\s+", "• ", stripped)
+            elif re.match(r"^\s*\d+\.\s+", stripped):
+                stripped = re.sub(r"^\s*(\d+)\.\s+", r"\1. ", stripped)
+            stripped = re.sub(r"\*\*(.+?)\*\*", r"\1", stripped)
+            stripped = re.sub(r"__(.+?)__", r"\1", stripped)
+            stripped = re.sub(r"`(.+?)`", r"\1", stripped)
+            stripped = re.sub(r"\[(.+?)\]\((.+?)\)", r"\1 (\2)", stripped)
+            lines.append(stripped)
+        return "\n".join(lines).strip()
+
+    @classmethod
+    def _markdown_to_rtf(cls, markdown_text: str) -> str:
+        body: List[str] = [r"{\rtf1\ansi\deff0", r"{\fonttbl{\f0 Arial;}}", r"\viewkind4\uc1", r"\f0\fs24"]
+        for raw_line in str(markdown_text or "").splitlines():
+            stripped = raw_line.strip()
+            if not stripped:
+                body.append(r"\par")
+                continue
+            heading = re.match(r"^(#{1,6})\s+(.*)$", stripped)
+            bullet = re.match(r"^[-*+]\s+(.*)$", stripped)
+            numbered = re.match(r"^(\d+)\.\s+(.*)$", stripped)
+            if heading:
+                level = len(heading.group(1))
+                text = cls._markdown_to_plain_text(heading.group(2))
+                size = {1: 36, 2: 32, 3: 28, 4: 26, 5: 24, 6: 24}.get(level, 24)
+                body.append(rf"\pard\sa180\b\fs{size} {cls._rtf_escape(text)}\b0\fs24\par")
+                continue
+            if bullet:
+                text = cls._markdown_to_plain_text(bullet.group(1))
+                body.append(rf"\pard\li720\fi-360\tx720 \bullet\tab {cls._rtf_escape(text)}\par")
+                continue
+            if numbered:
+                text = cls._markdown_to_plain_text(numbered.group(2))
+                num = cls._rtf_escape(numbered.group(1))
+                body.append(rf"\pard\li720\fi-360\tx720 {num}.\tab {cls._rtf_escape(text)}\par")
+                continue
+            text = cls._markdown_to_plain_text(stripped)
+            body.append(rf"\pard\sa120 {cls._rtf_escape(text)}\par")
+        body.append("}")
+        return "\n".join(body)
+
+    @classmethod
+    def _render_report_document(cls, markdown_text: str, format_name: str) -> str:
+        fmt = cls._normalize_report_format(format_name)
+        if fmt == "md":
+            return str(markdown_text or "").strip()
+        if fmt == "txt":
+            return cls._markdown_to_plain_text(markdown_text)
+        return cls._markdown_to_rtf(markdown_text)
+
+    @staticmethod
+    def _split_search_results(results: Any) -> Tuple[List[str], List[str]]:
+        urls: List[str] = []
+        errors: List[str] = []
+        seen = set()
+        for item in list(results or []):
+            text = str(item or "").strip()
+            if not text:
+                continue
+            if text.lower().startswith("error"):
+                if text not in errors:
+                    errors.append(text)
+                continue
+            if not text.startswith(("http://", "https://")) or text in seen:
+                continue
+            seen.add(text)
+            urls.append(text)
+        return urls, errors
+
+    @staticmethod
+    def _extract_scraped_source_text(raw_scrape: Any) -> str:
+        raw_text = str(raw_scrape or "").strip()
+        if not raw_text or raw_text.lower().startswith("error"):
+            return ""
+        try:
+            payload = json.loads(raw_text)
+        except Exception:
+            return raw_text
+        if not isinstance(payload, dict):
+            return raw_text
+        items = payload.get("items")
+        if not isinstance(items, list):
+            return raw_text
+        parts: List[str] = []
+        for item in items[:3]:
+            if not isinstance(item, dict):
+                continue
+            title = str(item.get("title") or "").strip()
+            lead = str(item.get("lead") or "").strip()
+            body = str(item.get("body") or item.get("text") or "").strip()
+            if title:
+                parts.append(f"Title: {title}")
+            if lead and lead != body:
+                parts.append(lead)
+            if body:
+                parts.append(body)
+        return "\n\n".join(part for part in parts if part).strip() or raw_text
+
+    @staticmethod
+    def _is_usable_source_text(text: str) -> bool:
+        clean = str(text or "").strip()
+        if not clean:
+            return False
+        lower = clean.lower()
+        blocked_markers = (
+            "error opening page:",
+            "error scraping:",
+            "this site can’t be reached",
+            "this site can't be reached",
+            "access denied",
+            "enable javascript",
+            "please enable javascript",
+            "security check",
+            "captcha",
+            "privacy error",
+            "verify you are human",
+            "unusual traffic",
+            "detected unusual traffic",
+            "press and hold",
+            "checking if the site connection is secure",
+        )
+        if any(marker in lower for marker in blocked_markers):
+            return False
+        compact = re.sub(r"\s+", " ", clean)
+        return len(compact) >= 140
+
+    @staticmethod
+    def _looks_like_live_research_failure(text: str) -> bool:
+        lower = str(text or "").strip().lower()
+        if not lower:
+            return True
+        failure_markers = (
+            "source_fetch_failed",
+            "no live web sources",
+            "no live web source",
+            "no live sources were accessible",
+            "unable to provide the requested",
+            "unable to access",
+            "no source content could be collected",
+            "due to the error encountered while attempting to retrieve",
+            "as an alternative",
+            "based on general knowledge",
+            "hypothetical concise",
+        )
+        return any(marker in lower for marker in failure_markers)
+
+    @staticmethod
+    def _ensure_markdown_sources(markdown_text: str, source_urls: List[str]) -> str:
+        body = str(markdown_text or "").strip()
+        urls = [str(url or "").strip() for url in list(source_urls or []) if str(url or "").strip()]
+        if not body or not urls or any(url in body for url in urls):
+            return body
+        sources_block = "\n".join(f"- {url}" for url in urls)
+        heading_match = re.search(r"(?im)^#{1,6}\s+sources\s*:?\s*$", body)
+        if not heading_match:
+            return f"{body}\n\n## Sources\n{sources_block}".strip()
+        start = heading_match.start()
+        after_heading = heading_match.end()
+        next_heading = re.search(r"(?im)^#{1,6}\s+\S", body[after_heading:])
+        prefix = body[:start].rstrip()
+        if next_heading:
+            suffix_start = after_heading + next_heading.start()
+            suffix = body[suffix_start:].lstrip("\n")
+            parts = [prefix, "## Sources", sources_block, suffix]
+            return "\n\n".join(part for part in parts if part)
+        parts = [prefix, "## Sources", sources_block]
+        return "\n\n".join(part for part in parts if part)
+
+    @staticmethod
+    def _is_freshness_query(query: str) -> bool:
+        lower = str(query or "").strip().lower()
+        freshness_terms = (
+            "latest",
+            "current",
+            "recent",
+            "today",
+            "this week",
+            "breaking",
+            "news",
+            "update",
+            "2026",
+            "2025",
+        )
+        return any(term in lower for term in freshness_terms)
+
+    @staticmethod
+    def _http_fetch_text(
+        url: str,
+        *,
+        method: str = "GET",
+        headers: Optional[Dict[str, str]] = None,
+        body: Optional[bytes] = None,
+        timeout: int = 15,
+    ) -> str:
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers=headers or {"User-Agent": "SecretaryAgent/1.0 (+local research helper)"},
+            method=method,
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read().decode("utf-8", "ignore")
+
+    def _search_with_google_news_rss(self, query: str, max_results: int = 5) -> Optional[Dict[str, Any]]:
+        try:
+            rss_url = (
+                "https://news.google.com/rss/search?"
+                f"q={urllib.parse.quote_plus(str(query or '').strip())}&hl=en-US&gl=US&ceid=US:en"
+            )
+            raw_xml = self._http_fetch_text(rss_url, timeout=15)
+            root = ET.fromstring(raw_xml)
+            items = root.findall(".//item")
+            urls: List[str] = []
+            source_blocks: List[str] = []
+            for item in items[: max(1, int(max_results or 5))]:
+                title = str(item.findtext("title") or "").strip()
+                link = str(item.findtext("link") or "").strip()
+                pub_date = str(item.findtext("pubDate") or "").strip()
+                description = str(item.findtext("description") or "").strip()
+                source_name = ""
+                source_node = item.find("{*}source")
+                if source_node is not None:
+                    source_name = str(source_node.text or "").strip()
+                if not link:
+                    continue
+                urls.append(link)
+                parts = [f"URL: {link}"]
+                if title:
+                    parts.append(f"Title: {title}")
+                if source_name:
+                    parts.append(f"Source: {source_name}")
+                if pub_date:
+                    parts.append(f"Published: {pub_date}")
+                if description:
+                    parts.append(f"Summary: {re.sub(r'<[^>]+>', ' ', description).strip()}")
+                source_blocks.append("\n".join(part for part in parts if part))
+            if not urls:
+                return None
+            return {
+                "provider": "google_news_rss",
+                "urls": urls,
+                "errors": [],
+                "source_blocks": source_blocks,
+            }
+        except Exception as exc:
+            return {"provider": "google_news_rss", "urls": [], "errors": [f"Google News RSS failed: {exc}"], "source_blocks": []}
+
+    def _search_with_tavily(self, query: str, max_results: int = 5) -> Optional[Dict[str, Any]]:
+        api_key = str(os.getenv("TAVILY_API_KEY", "") or "").strip()
+        if not api_key:
+            return None
+        payload = {
+            "api_key": api_key,
+            "query": str(query or "").strip(),
+            "max_results": max(1, int(max_results or 5)),
+            "include_answer": False,
+            "include_raw_content": False,
+        }
+        try:
+            raw = self._http_fetch_text(
+                "https://api.tavily.com/search",
+                method="POST",
+                headers={"Content-Type": "application/json", "User-Agent": "SecretaryAgent/1.0 (+local research helper)"},
+                body=json.dumps(payload).encode("utf-8"),
+                timeout=20,
+            )
+            data = json.loads(raw)
+            urls: List[str] = []
+            source_blocks: List[str] = []
+            for item in list(data.get("results") or [])[: max(1, int(max_results or 5))]:
+                if not isinstance(item, dict):
+                    continue
+                url = str(item.get("url") or "").strip()
+                title = str(item.get("title") or "").strip()
+                content = str(item.get("content") or "").strip()
+                if not url:
+                    continue
+                urls.append(url)
+                parts = [f"URL: {url}"]
+                if title:
+                    parts.append(f"Title: {title}")
+                if content:
+                    parts.append(f"Summary: {content}")
+                source_blocks.append("\n".join(part for part in parts if part))
+            if not urls:
+                return {"provider": "tavily", "urls": [], "errors": ["Tavily returned no results"], "source_blocks": []}
+            return {"provider": "tavily", "urls": urls, "errors": [], "source_blocks": source_blocks}
+        except Exception as exc:
+            return {"provider": "tavily", "urls": [], "errors": [f"Tavily search failed: {exc}"], "source_blocks": []}
+
+    def _search_with_serpapi(self, query: str, max_results: int = 5) -> Optional[Dict[str, Any]]:
+        api_key = str(os.getenv("SERPAPI_API_KEY", "") or "").strip()
+        if not api_key:
+            return None
+        params = {
+            "engine": "google",
+            "q": str(query or "").strip(),
+            "api_key": api_key,
+            "num": max(1, int(max_results or 5)),
+            "hl": "en",
+            "gl": "us",
+        }
+        try:
+            raw = self._http_fetch_text(
+                f"https://serpapi.com/search.json?{urllib.parse.urlencode(params)}",
+                timeout=20,
+            )
+            data = json.loads(raw)
+            urls: List[str] = []
+            source_blocks: List[str] = []
+            for item in list(data.get("organic_results") or [])[: max(1, int(max_results or 5))]:
+                if not isinstance(item, dict):
+                    continue
+                url = str(item.get("link") or "").strip()
+                title = str(item.get("title") or "").strip()
+                snippet = str(item.get("snippet") or "").strip()
+                if not url:
+                    continue
+                urls.append(url)
+                parts = [f"URL: {url}"]
+                if title:
+                    parts.append(f"Title: {title}")
+                if snippet:
+                    parts.append(f"Summary: {snippet}")
+                source_blocks.append("\n".join(part for part in parts if part))
+            if not urls:
+                return {"provider": "serpapi", "urls": [], "errors": ["SerpAPI returned no results"], "source_blocks": []}
+            return {"provider": "serpapi", "urls": urls, "errors": [], "source_blocks": source_blocks}
+        except Exception as exc:
+            return {"provider": "serpapi", "urls": [], "errors": [f"SerpAPI search failed: {exc}"], "source_blocks": []}
+
+    def _search_live_web(self, query: str, max_results: int = 5, prefer_fresh: bool = False) -> Dict[str, Any]:
+        clean_query = str(query or "").strip()
+        limit = max(1, min(5, int(max_results or 5)))
+        providers: List[Dict[str, Any]] = []
+        errors: List[str] = []
+
+        for provider in (
+            self._search_with_tavily(clean_query, limit),
+            self._search_with_serpapi(clean_query, limit),
+            self._search_with_google_news_rss(clean_query, limit) if prefer_fresh or self._is_freshness_query(clean_query) else None,
+        ):
+            if not provider:
+                continue
+            urls, provider_errors = self._split_search_results(provider.get("urls") or [])
+            source_blocks = [str(block or "").strip() for block in list(provider.get("source_blocks") or []) if str(block or "").strip()]
+            if urls:
+                return {
+                    "provider": str(provider.get("provider") or "api"),
+                    "urls": urls[:limit],
+                    "errors": list(provider.get("errors") or []),
+                    "source_blocks": source_blocks[:limit],
+                }
+            errors.extend(list(provider.get("errors") or []))
+            errors.extend(provider_errors)
+
+        br = None
+        try:
+            br = self.browser
+            if br is None and BrowserManager is not None:
+                br = BrowserManager()
+                self.browser = br
+        except Exception as exc:
+            errors.append(f"Browser search unavailable: {exc}")
+            br = None
+        if br is None:
+            return {"provider": "none", "urls": [], "errors": errors or ["No search provider available"], "source_blocks": []}
+        search_results = br.google_search(clean_query) or []
+        urls, browser_errors = self._split_search_results(search_results)
+        errors.extend(browser_errors)
+        return {
+            "provider": "browser",
+            "urls": urls[:limit],
+            "errors": errors,
+            "source_blocks": [],
+        }
 
     def dispatch(self, command: Dict[str, Any]) -> str:
         tool = command.get("tool")
@@ -87,8 +517,104 @@ class ActionDispatcher:
         if params is None:
             params = command.get("arguments", {})
 
+        # normalize legacy namespaced actions like "desktop.open_file"
+        try:
+            if isinstance(action, str) and "." in action:
+                prefix, rest = action.split(".", 1)
+                if prefix in ("desktop", "browser", "skill") and rest:
+                    action = rest
+                    command["action"] = action
+            # normalize when tool is namespaced like "browser.open_page"
+            if isinstance(tool, str) and "." in tool:
+                tprefix, trest = tool.split(".", 1)
+                if tprefix in ("desktop", "browser", "skill") and trest:
+                    tool = tprefix
+                    command["tool"] = tool
+                    if not action or not isinstance(action, str) or not action.strip():
+                        action = trest
+                        command["action"] = action
+        except Exception:
+            pass
+        # alias mapping for convenience (LLM quirks)
+        try:
+            alias = str(action or "").strip().lower()
+            if alias in ("create_documentation", "create_doc", "write_documentation"):
+                tool = "skill"
+                command["tool"] = "skill"
+                action = "write_report"
+                command["action"] = "write_report"
+                # map params to expected skill inputs
+                p = params or {}
+                if "summary" not in p:
+                    text = p.get("text") or p.get("content") or p.get("body") or p.get("notes") or p.get("goal") or ""
+                    p["summary"] = text
+                if "title" not in p:
+                    p["title"] = p.get("title") or "Documentation"
+                params = p
+                command["params"] = params
+            if alias in ("create_content", "compose_content", "write_content", "generate_content", "create_essay", "write_essay"):
+                tool = "skill"
+                command["tool"] = "skill"
+                action = "write_report"
+                command["action"] = "write_report"
+                p = params or {}
+                text = p.get("summary") or p.get("text") or p.get("content") or p.get("body") or p.get("notes") or p.get("goal") or ""
+                p["summary"] = text
+                p["title"] = p.get("title") or ("Essay" if "essay" in alias else "Content")
+                params = p
+                command["params"] = params
+            if alias in ("gather_user_instructions", "capture_user_instructions", "collect_user_instructions"):
+                tool = "skill"
+                command["tool"] = "skill"
+                action = "write_report"
+                command["action"] = "write_report"
+                p = params or {}
+                text = p.get("summary") or p.get("text") or p.get("content") or p.get("body") or p.get("notes") or p.get("goal") or ""
+                p["summary"] = text
+                p["title"] = p.get("title") or "User Instructions"
+                params = p
+                command["params"] = params
+            # desktop action alias
+            if alias == "launch":
+                tool = "desktop"
+                action = "open_application"
+                command["tool"] = tool
+                command["action"] = action
+                params = params or {}
+                command["params"] = params
+        except Exception:
+            pass
         if tool == "open_app" and not action:
             action = "open_application"
+
+        # infer tool from action if missing
+        try:
+            if not tool or not str(tool).strip():
+                a = str(action or "").strip().lower()
+                browser_actions = {
+                    "open_page", "extract_content", "scrape", "click_selector", "click_text",
+                    "fill_field", "press_key", "set_file_input", "search"
+                }
+                desktop_actions = {
+                    "type_text", "click_at", "press_hotkey", "open_application", "close_application",
+                    "focus_application", "take_screenshot", "open_file", "set_volume", "create_directory",
+                    "stop_music", "play_music", "take_picture", "move_to_color_target", "move_to_corner_color",
+                    "move_to_text_target", "move_to_icon_target", "move_to_shape_hint", "move_mouse", "drag_mouse",
+                    "right_click", "double_click", "scroll", "copy", "paste", "cut", "select_all",
+                    "wait_for_text", "wait_for_app", "wait_for_change", "wait_for_element",
+                    "assert_text_visible", "assert_app_active", "check_screen"
+                }
+                skill_actions = {"web_search", "summarize", "research_ai_news", "research_web", "write_report"}
+                if a in browser_actions:
+                    tool = "browser"
+                elif a in desktop_actions:
+                    tool = "desktop"
+                elif a in skill_actions:
+                    tool = "skill"
+                if tool:
+                    command["tool"] = tool
+        except Exception:
+            pass
 
         # sanitize string params to avoid accidental policy hits and malformed inputs
         try:
@@ -133,6 +659,10 @@ class ActionDispatcher:
                 result = self._handle_browser(action, params)
             elif tool in ("desktop", "open_app"):
                 result = self._handle_desktop(action, params)
+            elif tool == "n8n":
+                result = self._handle_n8n(action, params)
+            elif tool == "skill":
+                result = self._handle_skill(action, params)
             else:
                 result = f"Unknown tool: {tool}"
             ok = "Error" not in str(result) and "Denied" not in str(result)
@@ -233,6 +763,341 @@ class ActionDispatcher:
             return self.browser.google_search(params.get("query"))
         else:
             return f"Unknown browser action: {action}"
+
+    def _handle_n8n(self, action: str, params: Dict[str, Any]) -> str:
+        a = str(action or "").strip()
+        if a != "run_workflow":
+            return f"Unknown n8n action: {a}"
+        workflow = str((params or {}).get("workflow", "")).strip()
+        if not workflow:
+            return "Error: workflow is required"
+        url = str((params or {}).get("url", "")).strip()
+        if not url:
+            base = os.getenv("N8N_WEBHOOK_BASE_URL", "").strip() or os.getenv("N8N_BASE_URL", "").strip()
+            if not base:
+                return "Error: N8N_WEBHOOK_BASE_URL (or N8N_BASE_URL) is not configured"
+            url = f"{base.rstrip('/')}/webhook/{workflow}"
+        payload = (params or {}).get("input", None)
+        if payload is None:
+            payload = {}
+        if not isinstance(payload, dict):
+            return "Error: input must be an object"
+        headers: Dict[str, str] = {"Content-Type": "application/json"}
+        token = os.getenv("N8N_API_KEY", "").strip()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        try:
+            req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                raw = resp.read().decode("utf-8", "ignore")
+            return raw.strip() or "n8n workflow executed"
+        except urllib.error.HTTPError as exc:
+            try:
+                body = exc.read().decode("utf-8", "ignore")
+            except Exception:
+                body = ""
+            return f"Error: n8n HTTP {getattr(exc, 'code', '')} {body}".strip()
+        except Exception as exc:
+            return f"Error: n8n request failed: {exc}"
+
+    def _handle_skill(self, action: str, params: Dict[str, Any]) -> str:
+        a = str(action or "").strip().lower()
+        if not a:
+            return "Error: skill action required"
+        # Ensure browser is available for web-oriented skills
+        def ensure_browser() -> Optional[Any]:
+            if self.browser is None:
+                if BrowserManager is None:
+                    return None
+                self.browser = BrowserManager()
+            return self.browser
+        if a == "web_search":
+            query = str((params or {}).get("query", "")).strip()
+            if not query:
+                return "Error: query is required"
+            key = f"web_search:{query.lower()}"
+            cached = self._skill_cache.get(key)
+            if cached and (time.time() - float(cached[0])) < 900:
+                try:
+                    import json as _json
+                    return _json.dumps({"query": query, "results": cached[1]}, ensure_ascii=False)
+                except Exception:
+                    return "; ".join([str(u) for u in (cached[1] or [])])
+            search_data = self._search_live_web(query, max_results=5, prefer_fresh=self._is_freshness_query(query))
+            urls = list(search_data.get("urls") or [])
+            errors = list(search_data.get("errors") or [])
+            payload: Dict[str, Any] = {
+                "query": query,
+                "results": urls,
+                "provider": str(search_data.get("provider") or ""),
+            }
+            if errors:
+                payload["errors"] = errors
+            self._skill_cache[key] = (time.time(), list(urls or []))
+            try:
+                import json as _json
+                return _json.dumps(payload, ensure_ascii=False)
+            except Exception:
+                return "; ".join([str(u) for u in urls])
+        if a == "summarize":
+            text = str((params or {}).get("text", "") or (params or {}).get("content", "") or (params or {}).get("body", "") or (params or {}).get("notes", "")).strip()
+            if not text:
+                return "Error: text is required"
+            if not self._llm_generator:
+                return "Error: no LLM available for summarize"
+            prompt = f"Summarize the following content in 5-7 bullets with sources preserved if present:\n\n{text}"
+            try:
+                return str(self._llm_generator(prompt, None) or "").strip()
+            except Exception as exc:
+                return f"Error: summarize failed: {exc}"
+        if a == "research_ai_news":
+            query = str((params or {}).get("query", "")).strip() or "latest AI news"
+            key = f"research_ai_news:{query.lower()}"
+            cached = self._skill_cache.get(key)
+            if cached and (time.time() - float(cached[0])) < 1800:
+                if not self._llm_generator:
+                    return str(cached[1] or "")
+                prompt = (
+                    "You are a news analyst. Given multiple scraped article bodies (possibly noisy), "
+                    "produce a concise summary of the top AI news items in the last 24-48 hours. "
+                    "Return 6-10 bullets with headlines, a one-sentence description, and source site names if detectable. "
+                    "Focus on concrete announcements, releases, policy/regulation, notable research results."
+                    "\n\nArticles:\n" + str(cached[1] or "")
+                )
+                try:
+                    return str(self._llm_generator(prompt, None) or "").strip()
+                except Exception as exc:
+                    return f"Error: research_ai_news summary failed: {exc}"
+            search_data = self._search_live_web(query, max_results=3, prefer_fresh=True)
+            urls = list(search_data.get("urls") or [])
+            search_errors = list(search_data.get("errors") or [])
+            if not urls:
+                detail = search_errors[0] if search_errors else f"no live search results found for '{query}'"
+                return f"Error: live AI news search failed: {detail}"
+            articles: list[str] = [str(block or "").strip() for block in list(search_data.get("source_blocks") or []) if str(block or "").strip()]
+            if not articles:
+                br = ensure_browser()
+                if br is None:
+                    return "Error: browser not available"
+                for u in urls[:3]:
+                    try:
+                        time.sleep(0.6)
+                        content = br.scrape(url=u, fields={"title": "h1", "lead": "p"}, item_selector=None, max_items=5)
+                        articles.append(str(content or ""))
+                    except Exception:
+                        try:
+                            txt = br.extract_content("body")
+                            articles.append(str(txt or ""))
+                        except Exception:
+                            continue
+            joined = "\n\n---\n\n".join(articles)[:6000]
+            self._skill_cache[key] = (time.time(), joined)
+            if not self._llm_generator:
+                return joined or "No articles found."
+            prompt = (
+                "You are a news analyst. Given multiple scraped article bodies (possibly noisy), "
+                "produce a concise summary of the top AI news items in the last 24-48 hours. "
+                "Return 6-10 bullets with headlines, a one-sentence description, and source site names if detectable. "
+                "Focus on concrete announcements, releases, policy/regulation, notable research results."
+                "\n\nArticles:\n" + joined
+            )
+            try:
+                return str(self._llm_generator(prompt, None) or "").strip()
+            except Exception as exc:
+                return f"Error: research_ai_news summary failed: {exc}"
+        if a == "research_web":
+            query = str(
+                (params or {}).get("query", "") or
+                (params or {}).get("topic", "") or
+                (params or {}).get("goal", "")
+            ).strip()
+            if not query:
+                return "Error: query is required"
+            try:
+                max_results = int((params or {}).get("max_results", 3) or 3)
+            except Exception:
+                max_results = 3
+            max_results = max(1, min(5, max_results))
+            key = f"research_web:{query.lower()}:{max_results}"
+            cached = self._skill_cache.get(key)
+            if cached and (time.time() - float(cached[0])) < 1800:
+                return str(cached[1] or "")
+            search_data = self._search_live_web(
+                query,
+                max_results=max_results,
+                prefer_fresh=bool((params or {}).get("prefer_fresh")) or self._is_freshness_query(query),
+            )
+            urls = list(search_data.get("urls") or [])
+            search_errors = list(search_data.get("errors") or [])
+            if not urls:
+                detail = search_errors[0] if search_errors else f"no live search results found for '{query}'"
+                return f"Error: live web search failed: {detail}"
+            source_blocks: list[str] = []
+            source_urls: list[str] = []
+            initial_blocks = [str(block or "").strip() for block in list(search_data.get("source_blocks") or []) if str(block or "").strip()]
+            for idx, url in enumerate(urls[:max_results]):
+                source_urls.append(url)
+                if idx < len(initial_blocks):
+                    source_blocks.append(initial_blocks[idx][:3500])
+            if len(source_blocks) < min(max_results, 2):
+                br = ensure_browser()
+                if br is None and not source_blocks:
+                    return "Error: browser not available"
+                if br is not None:
+                    for url in urls[:max_results]:
+                        if any(url in block for block in source_blocks):
+                            continue
+                        text = ""
+                        try:
+                            time.sleep(0.6)
+                            scraped = br.scrape(
+                                url=url,
+                                fields={"title": "h1", "body": "body"},
+                                item_selector=None,
+                                max_items=1,
+                            )
+                            text = self._extract_scraped_source_text(scraped)
+                        except Exception:
+                            text = ""
+                        if not text:
+                            try:
+                                br.open_page(url)
+                                text = str(br.extract_content("body") or "").strip()
+                            except Exception:
+                                text = ""
+                        if not self._is_usable_source_text(text):
+                            continue
+                        source_blocks.append(f"URL: {url}\n{text[:3500]}")
+            if not source_blocks:
+                if search_errors:
+                    return f"Error: no source content could be collected after live search: {search_errors[0]}"
+                return "Error: no source content could be collected from live search results"
+            corpus = "\n\n---\n\n".join(source_blocks)[:14000]
+            if not self._llm_generator:
+                result = (
+                    f"Research query: {query}\n\n"
+                    f"Collected sources:\n" + "\n".join(f"- {u}" for u in source_urls) + "\n\n"
+                    + corpus
+                )
+                self._skill_cache[key] = (time.time(), result)
+                return result
+            prompt = (
+                "You are a research agent. Use only the live web source material below to produce a concise factual briefing. "
+                f"Today's date: {time.strftime('%Y-%m-%d')}. "
+                "Return markdown with these sections:\n"
+                "- Overview\n"
+                "- Key Findings\n"
+                "- Sources\n\n"
+                "Rules:\n"
+                "- Base claims only on the supplied source material.\n"
+                "- Preserve concrete names, dates, and figures when present.\n"
+                "- In Sources, list only the exact source URLs you were given.\n"
+                "- If freshness matters, state that findings reflect the live search results collected during execution.\n\n"
+                "- If the supplied source material is insufficient, return exactly SOURCE_FETCH_FAILED.\n"
+                "- Do not use background knowledge, placeholders, or hypothetical fallback content.\n\n"
+                f"Query: {query}\n\n"
+                f"Source material:\n{corpus}"
+            )
+            try:
+                result = str(self._llm_generator(prompt, None) or "").strip()
+            except Exception as exc:
+                return f"Error: research_web synthesis failed: {exc}"
+            if not result:
+                return "Error: research_web synthesis returned no content"
+            if self._looks_like_live_research_failure(result):
+                return "Error: live source synthesis failed"
+            result = self._ensure_markdown_sources(result, source_urls)
+            if not any(url in result for url in source_urls):
+                return "Error: live source synthesis failed to preserve collected URLs"
+            self._skill_cache[key] = (time.time(), result)
+            return result
+        if a == "write_report":
+            title = str((params or {}).get("title", "")).strip() or "Automation Report"
+            summary = str(
+                (params or {}).get("summary", "") or
+                (params or {}).get("text", "") or
+                (params or {}).get("content", "") or
+                (params or {}).get("body", "") or
+                (params or {}).get("notes", "") or
+                (params or {}).get("goal", "")
+            ).strip()
+            if not summary:
+                return "Error: summary is required"
+            if not self._llm_generator:
+                md = f"# {title}\n\n{summary}"
+            else:
+                prompt = (
+                    f"Write a brief markdown report titled '{title}'. "
+                    "Include:\n- Executive Summary (120-180 words)\n- Key Findings (bulleted)\n- Sources (list)\n\n"
+                    f"Content basis:\n{summary}"
+                )
+                try:
+                    md = str(self._llm_generator(prompt, None) or "").strip()
+                    if not md:
+                        md = f"# {title}\n\n{summary}"
+                except Exception:
+                    md = f"# {title}\n\n{summary}"
+            out = str((params or {}).get("output_path", "") or (params or {}).get("path", "") or "").strip()
+            try:
+                format_name = self._normalize_report_format(str((params or {}).get("format", "") or ""), out)
+                ext = self._report_extension(format_name)
+                if not out:
+                    home = pathlib.Path(os.path.expanduser("~")).resolve()
+                    ts = time.strftime("%Y%m%d-%H%M%S")
+                    safe_name = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in title).strip("_") or "Report"
+                    out_dir = home / "Documents" / "SecretaryReports"
+                    out = str((out_dir / f"{safe_name}_{ts}{ext}").resolve())
+                p = pathlib.Path(out).expanduser().resolve()
+                if p.suffix.lower() != ext:
+                    p = p.with_suffix(ext)
+                home = pathlib.Path(os.path.expanduser("~")).resolve()
+                allowed_roots = [home]
+                try:
+                    allowed_roots.append(pathlib.Path.cwd().resolve())
+                except Exception:
+                    pass
+                try:
+                    allowed_roots.append(pathlib.Path("/tmp").resolve())
+                except Exception:
+                    pass
+                if not any(str(p).startswith(str(root)) for root in allowed_roots):
+                    p = home / "Documents" / p.name
+                    if p.suffix.lower() != ext:
+                        p = p.with_suffix(ext)
+                p.parent.mkdir(parents=True, exist_ok=True)
+                rendered = self._render_report_document(md, format_name)
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write(rendered)
+                should_open = bool((params or {}).get("open", True))
+                if should_open:
+                    try:
+                        if self.desktop is not None:
+                            res = self.desktop.open_file(str(p))
+                            return str(res or f"Report saved to {str(p)}")
+                    except Exception:
+                        pass
+                return f"Report saved to {str(p)}"
+            except Exception as exc:
+                return f"Error: failed to save report: {exc}"
+        return f"Unknown skill action: {a}"
+
+    def get_skill_cache_stats(self) -> Dict[str, Any]:
+        items = []
+        try:
+            for k, v in (self._skill_cache or {}).items():
+                ts = float(v[0]) if isinstance(v, tuple) and len(v) >= 1 else 0.0
+                age = max(0, time.time() - ts)
+                items.append({"key": str(k), "age_sec": age})
+        except Exception:
+            items = []
+        return {"count": len(items), "items": items[:50]}
+
+    def clear_skill_cache(self) -> None:
+        try:
+            self._skill_cache = {}
+        except Exception:
+            pass
+        return None
 
     def get_browser_state_summary(self) -> Dict[str, Any]:
         """Return a lightweight DOM + accessibility summary if the browser is active."""
@@ -739,6 +1604,18 @@ function run() {
                 return f"Click element: {params.get('selector', '')}"
             if action == "extract_content":
                 return f"Extract content from selector: {params.get('selector', 'body')}"
+        elif tool == "skill":
+            a = str(action or "").strip()
+            if a == "web_search":
+                return f"Skill: web_search '{params.get('query', '')}'"
+            if a == "summarize":
+                return "Skill: summarize text"
+            if a == "research_ai_news":
+                return "Skill: research AI news and summarize"
+            if a == "research_web":
+                return f"Skill: research_web '{params.get('query', '')}'"
+            if a == "write_report":
+                return f"Skill: write_report '{params.get('title', '')}'"
         elif tool in ("desktop", "open_app"):
             if action == "type_text":
                 return f"Type text: '{params.get('text', '')}'"
@@ -811,6 +1688,10 @@ function run() {
                 return f"Assert app '{params.get('app', '') or params.get('application', '')}' is active"
             if action == "check_screen":
                 return "Check current screen state"
+        elif tool == "n8n":
+            if action == "run_workflow":
+                wf = str((params or {}).get("workflow", "")).strip()
+                return f"Run n8n workflow: {wf}"
         return f"{tool} {action} with params {params}"
 
     def _log(self, tool, action, params, outcome):
@@ -819,10 +1700,23 @@ function run() {
                 print(f"[ActionDispatcher] Log write skipped: {DB_IMPORT_ERROR}")
             return
         try:
+            payload_params = params
+            if str(tool or "").strip() == "n8n":
+                safe = {}
+                try:
+                    if isinstance(params, dict):
+                        safe = dict(params)
+                except Exception:
+                    safe = {}
+                if "input" in safe:
+                    safe["input"] = "<redacted>"
+                if "headers" in safe:
+                    safe["headers"] = "<redacted>"
+                payload_params = safe
             log_event(
                 "info",
                 f"automation_{tool}_{action}",
-                {"params": params, "outcome": outcome},
+                {"params": payload_params, "outcome": outcome},
             )
         except Exception as exc:
             print(f"[ActionDispatcher] Log write failed: {exc}")

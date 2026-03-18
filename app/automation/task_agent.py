@@ -36,6 +36,13 @@ from pydantic import ValidationError, TypeAdapter
 from app.automation.actions import AutomationAction
 from app.automation.screen_state import ScreenState, ScreenStateCapture
 from app.automation.semantic_actions import is_semantic_action, expand_semantic_action
+from app.automation.capability_groups import (
+    CapabilityGroup,
+    CapabilityGroupManager,
+    capability_manager
+)
+from app.cloud import CloudPlanner, PlanningMode, get_cloud_planner
+from app.routing import IntentRouter, IntentType, get_intent_router
 
 try:
     from app.automation.wait_conditions import (
@@ -154,6 +161,11 @@ ALLOWED_ACTIONS: Tuple[str, ...] = (
     "upload_file",
     "fill_form",
     "reset_password",
+    "skill.web_search",
+    "skill.summarize",
+    "skill.research_ai_news",
+    "skill.research_web",
+    "skill.write_report",
     "done",
     "stuck",
     "run_procedure",
@@ -213,6 +225,10 @@ AVAILABLE ACTIONS:
 - Browser press a key: {{"action": "browser.press_key", "key": "Enter"}}
 - Browser upload a file: {{"action": "browser.set_file_input", "path": "/path/file.pdf", "field": "Upload"}}
 - Browser scrape a page: {{"action": "browser.scrape", "url": "https://example.com", "item_selector": ".result", "fields": {{"title": "h2", "link": "a"}},"max_items": 10}}
+- Search the live web and collect sources: {{"action": "skill.research_web", "query": "latest AI coding agents", "max_results": 3}}
+- Run a web search and return result URLs: {{"action": "skill.web_search", "query": "OpenAI latest announcements"}}
+- Summarize provided content: {{"action": "skill.summarize", "text": "content to summarize"}}
+- Write and save a report/document: {{"action": "skill.write_report", "title": "AI Agents Report", "summary": "research notes and findings", "format": "rtf", "open": true}}
 - Get weather: {{"action": "get_weather", "location": "San Francisco"}}
 - Resume/toggle music (NO specific content): {{"action": "play_music", "application": "Spotify"}}
 - Stop music: {{"action": "stop_music", "application": "Spotify"}}
@@ -251,6 +267,10 @@ TOOLS REGISTRY:
 - browser.fill_field(field, value) → fill a browser input by label/placeholder
 - browser.press_key(key) → press a key in the browser
  - browser.set_file_input(path, field|selector) → upload a file via input[type=file]
+- skill.research_web(query, max_results) → search the web, scrape top sources, and return cited research notes
+- skill.web_search(query) → search the web and return result URLs
+- skill.summarize(text) → summarize provided content with sources preserved when present
+- skill.write_report(title, summary, format?, output_path?, open?) → save a generated document to disk (RTF by default)
 Think: map sub-goals to tools explicitly before choosing the next action.
 
 LEARNED MACRO TOOLS:
@@ -1002,6 +1022,19 @@ class ContactsDriver(AppDriver):
             return "Driver executed: Contacts search"
         return "Driver executed: Contacts"
 
+class N8nDriver(AppDriver):
+    app_name = "n8n"
+    def supported_actions(self) -> Tuple[str, ...]:
+        return ("n8n.run_workflow",)
+    def can_handle(self, action: Dict[str, Any], goal: str, app_lock: str) -> bool:
+        a = str(action.get("action", "")).strip().lower()
+        return a.startswith("n8n.")
+    def execute(self, action: Dict[str, Any]) -> str:
+        cmd = self._p._translate_to_dispatcher_command(action)
+        if cmd is not None:
+            return self._p._execute(cmd)
+        return "Driver executed: n8n"
+
 class DriverRouter:
     def __init__(self, parent: "TaskAgent") -> None:
         self._p = parent
@@ -1017,6 +1050,7 @@ class DriverRouter:
             NotesDriver(parent),
             RemindersDriver(parent),
             ContactsDriver(parent),
+            N8nDriver(parent),
             PhotosDriver(parent),
             PreviewDriver(parent),
             SystemSettingsDriver(parent),
@@ -1060,6 +1094,22 @@ class ExecutionAgent:
             return res, cmd
         res = self._p._handle_agent_action(parsed)
         return res, None
+    def run(
+        self,
+        goal: str,
+        initial_state: Optional[ScreenState],
+        planner_agent: Optional["PlannerAgent"],
+        verifier_agent: Optional["VerifierAgent"] = None,
+    ) -> "AgentResult":
+        if verifier_agent is None:
+            verifier_agent = VerifierAgent(self._p)
+        return self._p._execute_loop(
+            goal=goal,
+            initial_state=initial_state,
+            planner_agent=planner_agent,
+            exec_agent=self,
+            verifier_agent=verifier_agent,
+        )
 
 class VerifierAgent:
     def __init__(self, parent: "TaskAgent") -> None:
@@ -1125,6 +1175,7 @@ class TaskAgent:
         procedure_memory: Any = None,
         planning_enabled: Optional[bool] = None,
         replan_limit: Optional[int] = None,
+        allowed_tools: Optional[List[str]] = None,
     ) -> None:
         self._llm = llm_generator
         self._execute = action_executor
@@ -1139,6 +1190,7 @@ class TaskAgent:
         self._planning_enabled = DEFAULT_PLANNING_ENABLED if planning_enabled is None else bool(planning_enabled)
         self._replan_limit = REPLAN_MAX_ATTEMPTS if replan_limit is None else max(0, int(replan_limit))
         self._replan_attempts = 0
+        self._allowed_tools: Optional[set[str]] = set([t.strip() for t in (allowed_tools or [])]) if allowed_tools else None
         self._screen_capture = ScreenStateCapture(
             desktop_controller=desktop_controller,
             enable_ocr=True,
@@ -1159,6 +1211,12 @@ class TaskAgent:
         self._stuck_recovery_attempted: bool = False
         self._target_app_lock: str = ""
         self._last_action_time: float = 0.0
+        # Track capability group usage for analytics
+        self._capability_group_usage: Dict[CapabilityGroup, int] = {}
+        # Track current capability group for logging
+        self._current_capability_group: Optional[CapabilityGroup] = None
+        self._cloud_planner: CloudPlanner = get_cloud_planner()
+        self._intent_router: IntentRouter = get_intent_router()
 
     def _attempt_self_healing(self, parsed: Dict[str, Any], error_msg: str) -> Tuple[bool, str]:
         """
@@ -1243,9 +1301,7 @@ class TaskAgent:
         if shortcut_result is not None:
             return shortcut_result
 
-        # --- Full observe-act loop ---
-        steps: List[AgentStep] = []
-        start_time = time.time()
+        # --- Planner → Executor pipeline ---
         # Reset per-run tracking state
         self._state_hashes = []
         self._completed_actions = []
@@ -1261,622 +1317,44 @@ class TaskAgent:
 
         self._emit_event("task_agent_started", {"goal": goal})
 
-        action_success = False  # initialize before loop to avoid reference-before-assignment
         planner_agent = PlannerAgent(self)
         exec_agent = ExecutionAgent(self)
         verifier_agent = VerifierAgent(self)
         self._driver_router = DriverRouter(self)
         self._current_goal = goal
 
-        for iteration in range(1, self._max_iterations + 1):
-            step_start = time.time()
-
-            # 1) OBSERVE — capture current screen state
-            use_full_capture = (
-                iteration == 1
-                or self._screen_capture is not None
-                and getattr(self._screen_capture, "_enable_ai_description", False)
-                or self._consecutive_dupes >= 1
-                or (iteration % self._full_capture_interval == 0)
-            )
-            if use_full_capture:
-                try:
-                    screen_state = self._screen_capture.capture(include_screenshot_b64=True)
-                except Exception:
-                    screen_state = self._observe()
-            else:
-                screen_state = self._observe()
-            state_text = screen_state.to_prompt_context()
-
-            if (
-                iteration == 1
-                and self._target_app_lock
-                and (screen_state.app_name or "").strip().lower() in ("electron", "unknown", "")
-                and re.search(r"\bopen\s+" + re.escape(self._target_app_lock.lower()) + r"\b", (goal or "").lower())
-                and not self._planned_actions
-                and not self._completed_actions
-            ):
-                self._planned_actions = [
-                    {"action": "open_app", "application": self._target_app_lock},
-                    {"action": "wait_for_app", "app": self._target_app_lock, "timeout": 10},
-                    {"action": "screenshot"},
-                ]
-
-            if iteration == 1 and not self._planned_actions and self._planning_enabled:
-                try:
-                    plan = planner_agent.generate_plan(goal, state_text)
-                except Exception:
-                    plan = []
-                if plan:
-                    self._planned_actions = list(plan)
-                    self._emit_event("task_agent_plan_generated", {
-                        "goal": goal,
-                        "steps_count": len(plan),
-                        "plan": self._format_plan(self._planned_actions),
-                    })
-
-            # Stuck detection: if screen hasn't changed 3 times in a row
-            state_hash = self._hash_state(screen_state)
-            self._state_hashes.append(state_hash)
-            if self._is_stuck():
-                if not self._stuck_recovery_attempted:
-                    self._stuck_recovery_attempted = True
-                    try:
-                        # Try bringing the most relevant app to foreground
-                        target_app = ""
-                        for prev in reversed(steps):
-                            pa = prev.parsed_action or {}
-                            act = pa.get("action", "")
-                            if act in ("open_app", "focus_app"):
-                                nm = pa.get("application", "")
-                                if nm:
-                                    target_app = nm
-                                    break
-                        if not target_app:
-                            target_app = self._target_app_lock or ""
-                        if target_app:
-                            try:
-                                focus_cmd = self._translate_to_dispatcher_command(
-                                    {"action": "focus_app", "application": target_app}
-                                )
-                                if focus_cmd is not None:
-                                    self._execute(focus_cmd)
-                                if WAIT_CONDITIONS_AVAILABLE:
-                                    try:
-                                        wait_for_app(
-                                            target_app,
-                                            capture=self._screen_capture,
-                                    timeout=8.0,
-                                            interval=0.5,
-                                        )
-                                    except Exception:
-                                        pass
-                            except Exception:
-                                pass
-                            try:
-                                open_cmd = self._translate_to_dispatcher_command(
-                                    {"action": "open_app", "application": target_app}
-                                )
-                                if open_cmd is not None:
-                                    self._execute(open_cmd)
-                                if WAIT_CONDITIONS_AVAILABLE:
-                                    try:
-                                        wait_for_app(
-                                            target_app,
-                                            capture=self._screen_capture,
-                                            timeout=8.0,
-                                            interval=0.5,
-                                        )
-                                    except Exception:
-                                        pass
-                            except Exception:
-                                pass
-                        if WAIT_CONDITIONS_AVAILABLE:
-                            try:
-                                wait_for_change(reference_state=screen_state, capture=self._screen_capture, timeout=3.5, interval=0.5)
-                            except Exception:
-                                pass
-                        try:
-                            self._execute({"tool": "desktop", "action": "scroll", "params": {"amount": -220}})
-                            if WAIT_CONDITIONS_AVAILABLE:
-                                try:
-                                    wait_for_change(reference_state=None, capture=self._screen_capture, timeout=2.5, interval=0.4)
-                                except Exception:
-                                    pass
-                        except Exception:
-                            pass
-                    except Exception:
-                        pass
-                    continue
-                else:
-                    step = AgentStep(
-                        iteration=iteration,
-                        screen_state_summary=f"[{screen_state.app_name}] {screen_state.window_title}",
-                        llm_response="",
-                        parsed_action={"action": "stuck", "reason": "screen unchanged"},
-                        action_result="Stuck: screen unchanged for 3 iterations",
-                        success=False,
-                        time=datetime.now().strftime("%H:%M:%S"),
-                        duration_ms=(time.time() - step_start) * 1000,
-                    )
-                    steps.append(step)
-                    result = AgentResult(
-                        success=False,
-                        summary=f"Agent stuck — screen unchanged for 3 iterations. Last app: {screen_state.app_name}",
-                        steps=steps,
-                        total_iterations=iteration,
-                        total_duration_ms=(time.time() - start_time) * 1000,
-                        goal=goal,
-                    )
-                    self._emit_event("task_agent_stuck", {"goal": goal, "iteration": iteration})
-                    return result
-
-            history_text = self._format_history(steps)
-            dedup_warning = self._build_dedup_warning()
-            time_since_last_action = time.time() - self._last_action_time if self._last_action_time > 0 else 0.0
-            plan_text = self._format_plan(self._planned_actions)
-            
-            llm_response = ""
-            parsed: Optional[Dict[str, Any]] = None
-            if self._planned_actions:
-                try:
-                    parsed = self._planned_actions.pop(0)
-                    llm_response = json.dumps(parsed)
-                except Exception:
-                    parsed = None
-            if parsed is None:
-                prompt = AGENT_SYSTEM_PROMPT.format(
-                    screen_state=state_text,
-                    goal=goal,
-                    history=history_text or "(none yet)",
-                    max_iterations=self._max_iterations,
-                    dedup_warning=dedup_warning,
-                    target_app_context=self._target_app_lock or "the same application",
-                    time_since_last_action=time_since_last_action,
-                    plan=plan_text,
-                )
-                try:
-                    llm_response = self._call_llm(prompt)
-                except Exception as exc:
-                    llm_response = f'{{"action": "stuck", "reason": "LLM error: {exc}"}}'
-                parsed = self._parse_action(llm_response)
-            if parsed is not None and parsed.get("action") not in ALLOWED_ACTIONS_SET:
-                try:
-                    if not self._driver_router.supports(parsed, goal, self._target_app_lock):
-                        parsed = None
-                except Exception:
-                    parsed = None
-            if parsed is None:
-                parsed = self._attempt_repair_and_retry(
-                    prev_response=llm_response,
-                    goal=goal,
-                    history=history_text or "(none yet)",
-                    screen_state_text=state_text,
-                )
-                if parsed is None:
-                    parsed = {"action": "stuck", "reason": f"Could not parse LLM response after repair attempts"}
-
-            semantic_origin: Optional[Dict[str, Any]] = None
-            semantic_expansion: List[Dict[str, Any]] = []
-            if parsed is not None and is_semantic_action(parsed.get("action", "")):
-                try:
-                    semantic_origin = dict(parsed)
-                    expanded = expand_semantic_action(parsed, goal=goal, screen_state=screen_state)
-                    if expanded:
-                        parsed = expanded.pop(0)
-                        semantic_expansion = expanded
-                        if semantic_expansion:
-                            self._planned_actions = semantic_expansion + self._planned_actions
-                    else:
-                        parsed = {"action": "stuck", "reason": "Semantic action expansion returned no steps"}
-                except Exception as exc:
-                    parsed = {"action": "stuck", "reason": f"Semantic action expansion failed: {exc}"}
-
-            action_name = parsed.get("action", "")
-            if self._violates_target_app_lock(parsed, goal):
-                reconsidered = self._request_reconsideration(
-                    reason=f"Action '{action_name}' targets an app other than '{self._target_app_lock}'. You must not switch applications unless explicitly required.",
-                    goal=goal,
-                    history=history_text or "(none yet)",
-                    screen_state_text=state_text,
-                )
-                if reconsidered is not None:
-                    parsed = reconsidered
-                    action_name = parsed.get("action", "")
-
-            # --- Duplicate action guard ---
-            # If the LLM suggests an action that already succeeded, replace it
-            # with a smarter alternative (e.g. open_app → focus_app, then proceed).
-            action_key = self._action_key(parsed)
-            if action_key and action_key in self._completed_actions:
-                # The LLM is repeating an already-successful action
-                if action_name == "open_app":
-                    # Replace with focus_app instead of opening again
-                    app_name_for_focus = parsed.get("application", "")
-                    parsed = {"action": "focus_app", "application": app_name_for_focus}
-                    action_name = "focus_app"
-                    action_key = self._action_key(parsed)
-                    # If we already focused it too, skip entirely with a wait
-                    if action_key in self._completed_actions:
-                        parsed = {"action": "wait_for_app", "app": app_name_for_focus, "timeout": 3}
-                        action_name = "wait_for_app"
-                        action_key = self._action_key(parsed)
-
-            # Track consecutive duplicate attempts for faster stuck detection
-            # Use a detailed key that includes all params (not the dedup key)
-            # For click_text, we allow repeats if the screen state changed
-            # (e.g., clicking "YouTube" in a tab vs in search results are different)
-            detail_key = self._detailed_action_key(parsed)
-            if detail_key and detail_key == self._last_action_key:
-                # Check if screen actually changed since last time
-                if len(self._state_hashes) >= 2 and self._state_hashes[-1] != self._state_hashes[-2]:
-                    # Screen changed — this is likely a different context, reset counter
-                    self._consecutive_dupes = 0
-                else:
-                    self._consecutive_dupes += 1
-            else:
-                self._consecutive_dupes = 0
-            self._last_action_key = detail_key
-
-            # If the LLM keeps issuing the exact same action 4+ times with
-            # no screen change, it's truly stuck. Try recovery first.
-            if self._consecutive_dupes >= 3:
-                # Before giving up, try an alternative approach
-                if self._consecutive_dupes == 3:
-                    # Inject a screenshot + wait to give the LLM fresh context
-                    self._emit_event("task_agent_recovering", {
-                        "goal": goal, "iteration": iteration,
-                        "reason": f"repeated {action_name} — attempting recovery",
-                    })
-                    # Override the action with a screenshot to force re-observation
-                    parsed = {"action": "screenshot"}
-                    action_name = "screenshot"
-                    action_key = ""
-                elif self._consecutive_dupes >= 4:
-                    step = AgentStep(
-                        iteration=iteration,
-                        screen_state_summary=f"[{screen_state.app_name}] {screen_state.window_title}",
-                        llm_response=llm_response,
-                        parsed_action=parsed,
-                        action_result=f"Agent stuck: repeated same action {self._consecutive_dupes + 1} times",
-                        success=False,
-                        time=datetime.now().strftime("%H:%M:%S"),
-                        duration_ms=(time.time() - step_start) * 1000,
-                    )
-                    steps.append(step)
-                    result = AgentResult(
-                        success=False,
-                        summary=f"Agent stuck — kept repeating the same action: {action_name}",
-                        steps=steps,
-                        total_iterations=iteration,
-                        total_duration_ms=(time.time() - start_time) * 1000,
-                        goal=goal,
-                    )
-                    self._emit_event("task_agent_stuck", {"goal": goal, "iteration": iteration, "reason": f"repeated {action_name}"})
-                    return result
-
-            # 4) Handle terminal actions
-            if action_name == "done":
-                step = AgentStep(
-                    iteration=iteration,
-                    screen_state_summary=f"[{screen_state.app_name}] {screen_state.window_title}",
-                    llm_response=llm_response,
-                    parsed_action=parsed,
-                    action_result="Task completed",
-                    success=True,
-                    time=datetime.now().strftime("%H:%M:%S"),
-                    duration_ms=(time.time() - step_start) * 1000,
-                )
-                steps.append(step)
-                summary = parsed.get("summary", "Task completed successfully.")
-                result = AgentResult(
-                    success=True,
-                    summary=summary,
-                    steps=steps,
-                    total_iterations=iteration,
-                    total_duration_ms=(time.time() - start_time) * 1000,
-                    goal=goal,
-                    learned_procedure=self._extract_procedure(steps),
-                )
-                # Phase 4: Store learned procedure for future replay
-                self._store_procedure(goal, result)
-                try:
-                    if PROCEDURE_MEMORY_AVAILABLE and self._procedure_memory is not None:
-                        self._procedure_memory.record_episode(
-                            goal=goal,
-                            steps_count=len([s for s in steps if s.success]),
-                            duration_ms=result.total_duration_ms,
-                            success=True,
-                        )
-                except Exception:
-                    pass
-                self._emit_event("task_agent_done", {"goal": goal, "summary": summary, "iterations": iteration})
-                return result
-
-            if action_name == "stuck":
-                step = AgentStep(
-                    iteration=iteration,
-                    screen_state_summary=f"[{screen_state.app_name}] {screen_state.window_title}",
-                    llm_response=llm_response,
-                    parsed_action=parsed,
-                    action_result=f"Agent stuck: {parsed.get('reason', 'unknown')}",
-                    success=False,
-                    time=datetime.now().strftime("%H:%M:%S"),
-                    duration_ms=(time.time() - step_start) * 1000,
-                )
-                steps.append(step)
-                result = AgentResult(
-                    success=False,
-                    summary=f"Agent could not complete task: {parsed.get('reason', 'unknown')}",
-                    steps=steps,
-                    total_iterations=iteration,
-                    total_duration_ms=(time.time() - start_time) * 1000,
-                    goal=goal,
-                )
-                self._emit_event("task_agent_stuck", {"goal": goal, "reason": parsed.get("reason")})
-                return result
-
-            # 5) EXECUTE the action
-            # Ensure target app is foregrounded before input actions
-            foreground_required_actions = {"press_hotkey", "type_text", "click_text", "click_icon", "scroll"}
-            # Track last target app from successful app actions
-            target_app_hint = ""
-            if action_name in ("open_app", "focus_app"):
-                target_app_hint = parsed.get("application", "")
-            elif self._completed_actions:
-                # Find last app we successfully opened/focused
-                for key in reversed(self._completed_actions):
-                    if key.startswith("open_app:") or key.startswith("focus_app:"):
-                        target_app_hint = key.split(":", 1)[-1]
-                        break
-            if action_name in foreground_required_actions and target_app_hint:
-                current_app = (screen_state.app_name or "").strip().lower()
-                if current_app in ("electron", "unknown", "") or current_app != (target_app_hint or "").strip().lower():
-                    try:
-                        pre_focus_cmd = self._translate_to_dispatcher_command({"action": "focus_app", "application": target_app_hint})
-                        if pre_focus_cmd is not None:
-                            _ = self._execute(pre_focus_cmd)
-                        if WAIT_CONDITIONS_AVAILABLE:
-                            try:
-                                wait_for_app(
-                                    target_app_hint,
-                                    capture=self._screen_capture,
-                                    timeout=8.0,
-                                    interval=0.5,
-                                )
-                            except Exception:
-                                time.sleep(0.6)
-                    except Exception:
-                        pass
-            self._emit_event("task_agent_step", {
-                "goal": goal,
-                "iteration": iteration,
-                "action": action_name,
-                "params": {k: v for k, v in parsed.items() if k != "action"},
-            })
-
-            action_result = ""
-            dispatcher_cmd: Optional[Dict[str, Any]] = None
-            timeline_snapshots: Dict[str, Any] = {}
-            try:
-                timeline_snapshots["before_action"] = screen_state.to_dict()
-            except Exception:
-                pass
-            if semantic_origin:
-                timeline_snapshots["semantic_origin"] = semantic_origin
-                if semantic_expansion:
-                    timeline_snapshots["semantic_expansion"] = semantic_expansion
-            try:
-                parsed = self._ground_parameters(parsed, screen_state, goal)
-                parsed = self._apply_cached_click_override(parsed, screen_state)
-                if not self._is_action_semantically_relevant(goal, parsed):
-                    reconsidered = self._request_reconsideration(
-                        reason="The proposed action seems semantically unrelated to the goal. Reconsider.",
-                        goal=goal,
-                        history=history_text or "(none yet)",
-                        screen_state_text=state_text,
-                    )
-                    if reconsidered is not None:
-                        parsed = reconsidered
-                        action_name = parsed.get("action", action_name)
-                action_result, dispatcher_cmd = exec_agent.execute(parsed)
-            except Exception as exc:
-                action_result = f"Error executing action: {exc}"
-            
-            self._last_action_time = time.time()
-            action_success = self._is_success(action_result)
-            if not action_success:
-                healed, heal_msg = self._attempt_self_healing(parsed, action_result)
-                if healed:
-                    action_success = True
-                    action_result = heal_msg
-            try:
-                if action_name in ("open_app", "focus_app", "open_url", "click_text", "click_icon", "click_at", "press_hotkey", "press_key", "scroll", "type_text"):
-                    ok, result_text, verified_state, _conf = verifier_agent.verify(screen_state, parsed, action_result, dispatcher_cmd)
-                    action_success = ok
-                    action_result = result_text
-                    try:
-                        if verified_state is not None:
-                            key = "after_click" if action_name in ("click_text", "click_icon", "click_at") else "after_action"
-                            timeline_snapshots[key] = verified_state.to_dict()
-                    except Exception:
-                        pass
-            except Exception:
-                pass
-
-            # Track successful actions so we don't repeat them
-            if action_success and action_key:
-                self._completed_actions.append(action_key)
-
-            # Track failed actions so LLM can avoid retrying them
-            if not action_success:
-                fail_desc = self._detailed_action_key(parsed)
-                if fail_desc:
-                    error_short = (action_result or "")[:100]
-                    self._failed_actions.append(f"{fail_desc} → {error_short}")
-
-            # --- Auto-focus after open_app ---
-            # After opening an app, automatically focus it so the screen
-            # state shows the correct active app on next observation.
-            # This prevents the LLM from seeing "Electron" as active and
-            # re-issuing open_app.
-            if action_success and action_name == "open_app":
-                app_to_focus = parsed.get("application", "")
-                if app_to_focus:
-                    try:
-                        focus_cmd = self._translate_to_dispatcher_command(
-                            {"action": "focus_app", "application": app_to_focus}
-                        )
-                        if focus_cmd is not None:
-                            self._execute(focus_cmd)
-                        if WAIT_CONDITIONS_AVAILABLE:
-                            try:
-                                wait_for_app(
-                                    app_to_focus,
-                                    capture=self._screen_capture,
-                                    timeout=8.0,
-                                    interval=0.5,
-                                )
-                            except Exception:
-                                time.sleep(0.6)
-                        # Also record focus_app as completed
-                        focus_key = self._action_key({"action": "focus_app", "application": app_to_focus})
-                        if focus_key:
-                            self._completed_actions.append(focus_key)
-                    except Exception:
-                        pass  # best-effort
-
-            # --- Auto-focus after click_text if it spawned a new app window ---
-            if action_success and action_name == "click_text":
-                try:
-                    # Brief smart wait, then check active app; if it changed to a non-shell app, focus it.
-                    if WAIT_CONDITIONS_AVAILABLE:
-                        try:
-                            wait_for_change(reference_state=screen_state, capture=self._screen_capture, timeout=2.0, interval=0.4)
-                        except Exception:
-                            pass
-                    new_state = self._screen_capture.capture_lightweight()
-                    new_app = (new_state.app_name or "").strip()
-                    old_app = (screen_state.app_name or "").strip()
-                    if new_app and new_app != old_app and new_app.lower() not in ("electron", "unknown"):
-                        try:
-                            focus_cmd = self._translate_to_dispatcher_command({"action": "focus_app", "application": new_app})
-                            if focus_cmd is not None:
-                                self._execute(focus_cmd)
-                            focus_key = self._action_key({"action": "focus_app", "application": new_app})
-                            if focus_key:
-                                self._completed_actions.append(focus_key)
-                        except Exception:
-                            pass
-                except Exception:
-                    pass
-
-            step = AgentStep(
-                iteration=iteration,
-                screen_state_summary=f"[{screen_state.app_name}] {screen_state.window_title}",
-                llm_response=llm_response,
-                parsed_action=parsed,
-                action_result=action_result,
-                success=action_success,
-                time=datetime.now().strftime("%H:%M:%S"),
-                duration_ms=(time.time() - step_start) * 1000,
-                timeline=timeline_snapshots,
-            )
-            steps.append(step)
-
-            # 6) SMART WAIT — use wait_for_change where possible instead
-            #    of a blind sleep.  This makes the agent faster (proceeds as
-            #    soon as the UI updates) and more reliable (doesn't miss slow
-            #    transitions).
-            if action_name in ("wait", "wait_for_text", "wait_for_app",
-                               "wait_for_change", "assert_text", "assert_app",
-                               "screenshot"):
-                # These already handled their own waiting
-                pass
-            elif WAIT_CONDITIONS_AVAILABLE and action_name in (
-                "open_app", "focus_app", "open_url", "click_text", "click_icon",
-                "play_music", "close_app",
-            ):
-                # Smart wait: poll until screen changes (up to a max)
-                max_wait = 6.0 if action_name in ("open_app", "focus_app", "open_url", "play_music") else 3.0
-                try:
-                    wait_for_change(
-                        reference_state=screen_state,
-                        capture=self._screen_capture,
-                        timeout=max_wait,
-                        interval=0.4,
-                    )
-                except Exception:
-                    time.sleep(self._step_delay)
-                # After open_app / focus_app, also wait for the target app
-                # to become the active foreground app so the next observation
-                # shows the correct app_name.
-                if action_name in ("open_app", "focus_app") and action_success:
-                    target_app = parsed.get("application", "")
-                    if target_app:
-                        try:
-                            wait_for_app(
-                                target_app,
-                                capture=self._screen_capture,
-                                timeout=6.0,
-                                interval=0.5,
-                            )
-                        except Exception:
-                            time.sleep(1.2)
-                try:
-                    after_load_state = self._screen_capture.capture_lightweight()
-                    key = "after_load"
-                    try:
-                        steps[-1].timeline[key] = after_load_state.to_dict()
-                    except Exception:
-                        pass
-                except Exception:
-                    pass
-            else:
-                # Fallback: simple delay
-                time.sleep(self._step_delay)
-            
-            if (
-                not action_success
-                and iteration < self._max_iterations
-                and self._planning_enabled
-                and self._replan_attempts < self._replan_limit
-            ):
-                try:
-                    replan_state = self._observe()
-                    replan = self._generate_plan(goal, replan_state.to_prompt_context())
-                except Exception:
-                    replan = []
-                if replan:
-                    self._planned_actions = list(replan)
-                    self._replan_attempts += 1
-                    self._emit_event("task_agent_plan_regenerated", {
-                        "goal": goal,
-                        "steps_count": len(replan),
-                        "plan": self._format_plan(self._planned_actions),
-                    })
-
-        # Max iterations reached
-        result = AgentResult(
-            success=False,
-            summary=f"Max iterations ({self._max_iterations}) reached without completing the task.",
-            steps=steps,
-            total_iterations=self._max_iterations,
-            total_duration_ms=(time.time() - start_time) * 1000,
-            goal=goal,
-        )
-        self._emit_event("task_agent_max_iterations", {"goal": goal})
+        # Initial observation for planning
+        initial_state: Optional[ScreenState] = None
         try:
-            if PROCEDURE_MEMORY_AVAILABLE and self._procedure_memory is not None:
-                self._procedure_memory.record_episode(
-                    goal=goal,
-                    steps_count=len([s for s in steps]),
-                    duration_ms=result.total_duration_ms,
-                    success=False,
-                )
+            include_b64 = bool(getattr(self._screen_capture, "_enable_ai_description", False))
+            if self._allowed_tools and self._allowed_tools == {"browser"}:
+                include_b64 = False
+            initial_state = self._screen_capture.capture(include_screenshot_b64=include_b64)
         except Exception:
-            pass
-        return result
+            try:
+                initial_state = self._observe()
+            except Exception:
+                initial_state = ScreenState(timestamp=time.time())
+
+        if initial_state is not None and self._planning_enabled and not self._planned_actions:
+            try:
+                plan = planner_agent.generate_plan(goal, initial_state.to_prompt_context())
+            except Exception:
+                plan = []
+            if plan:
+                self._planned_actions = list(plan)
+                self._emit_event("task_agent_plan_generated", {
+                    "goal": goal,
+                    "steps_count": len(plan),
+                    "plan": self._format_plan(self._planned_actions),
+                })
+
+        return exec_agent.run(
+            goal=goal,
+            initial_state=initial_state,
+            planner_agent=planner_agent,
+            verifier_agent=verifier_agent,
+        )
 
     # ------------------------------------------------------------------
     # Observe
@@ -1900,6 +1378,103 @@ class TaskAgent:
         except TypeError:
             response = self._llm(prompt, None)
         return str(response or "").strip()
+
+    def _select_capability_group(self, goal: str, screen_state: str, history: str) -> CapabilityGroup:
+        """
+        Two-step action selection: Step 1 - Choose capability group.
+        
+        Uses capability group manager to suggest the most appropriate group
+        based on the goal, or falls back to LLM-based selection.
+        """
+        # First try to get suggestion from capability manager
+        suggested_group = capability_manager.get_group_for_goal(goal)
+        if suggested_group:
+            return suggested_group
+        
+        # Fallback to LLM-based selection
+        group_prompt = f"""Choose the most appropriate capability group for this task:
+
+Goal: {goal}
+Current screen: {screen_state}
+History: {history}
+
+Available capability groups:
+- chat: Communication and messaging actions (email, chat, messages)
+- automation: Desktop automation and application control (clicks, typing, app control)
+- browser: Web browser specific actions (URLs, browser interactions)
+- memory: Memory and learning actions (notes, calendar, contacts)
+
+Return ONLY the group name: chat, automation, browser, or memory"""
+        
+        try:
+            response = self._call_llm(group_prompt).strip().lower()
+            # Map response to capability group
+            if 'chat' in response:
+                return CapabilityGroup.CHAT
+            elif 'browser' in response:
+                return CapabilityGroup.BROWSER
+            elif 'memory' in response:
+                return CapabilityGroup.MEMORY
+            else:
+                return CapabilityGroup.AUTOMATION  # Default
+        except Exception:
+            return CapabilityGroup.AUTOMATION  # Default fallback
+
+    def _select_action_from_group(self, group: CapabilityGroup, goal: str, screen_state: str, history: str) -> Dict[str, Any]:
+        """
+        Two-step action selection: Step 2 - Choose specific action from group.
+        
+        Generates a targeted prompt based on the selected capability group
+        to choose the most appropriate specific action.
+        """
+        group_def = capability_manager.get_group(group)
+        available_actions = capability_manager.list_actions_in_group(group)
+        
+        # Build action descriptions for the prompt
+        action_descriptions = []
+        for action in available_actions:
+            params_desc = ", ".join([f"{k}: {v}" for k, v in action.parameters.items()])
+            action_descriptions.append(f"- {action.name}: {action.description} ({params_desc})")
+        
+        action_prompt = f"""You are working within the {group_def.name} capability group.
+
+Goal: {goal}
+Current screen: {screen_state}
+History: {history}
+
+Available {group_def.name} actions:
+{"\n".join(action_descriptions)}
+
+Choose the single best action to accomplish the next step toward the goal.
+Return ONLY a JSON object with the action and required parameters.
+
+Examples:
+{self._get_action_examples_for_group(group)}
+"""
+        
+        try:
+            response = self._call_llm(action_prompt)
+            return self._parse_action(response) or {"action": "stuck", "reason": "Could not parse action from group"}
+        except Exception as exc:
+            return {"action": "stuck", "reason": f"Error selecting action from group: {exc}"}
+
+    def _get_action_examples_for_group(self, group: CapabilityGroup) -> str:
+        """Get relevant action examples for a specific capability group."""
+        examples = {
+            CapabilityGroup.CHAT: '''{"action": "send_email", "to": "user@example.com", "subject": "Meeting", "body": "Let's meet tomorrow"}''',
+            CapabilityGroup.AUTOMATION: '''{"action": "click_text", "text": "Sign In"}''',
+            CapabilityGroup.BROWSER: '''{"action": "open_url", "url": "https://google.com"}''',
+            CapabilityGroup.MEMORY: '''{"action": "notes.create_note", "text": "Important reminder"}'''
+        }
+        return f"Example: {examples.get(group, 'See system prompt for examples')}"
+
+    def get_capability_group_stats(self) -> Dict[str, int]:
+        """Get usage statistics for each capability group."""
+        return {group.value: count for group, count in self._capability_group_usage.items()}
+
+    def get_current_capability_group(self) -> Optional[str]:
+        """Get the currently selected capability group."""
+        return self._current_capability_group.value if self._current_capability_group else None
 
     # ------------------------------------------------------------------
     # Action parsing
@@ -2082,6 +1657,14 @@ class TaskAgent:
         """
         action = parsed.get("action", "")
 
+        if isinstance(action, str) and action.startswith("skill."):
+            skill_action = action.split(".", 1)[1]
+            return {
+                "tool": "skill",
+                "action": skill_action,
+                "params": {k: v for k, v in parsed.items() if k != "action"},
+            }
+
         if action == "open_app":
             return {
                 "tool": "open_app",
@@ -2170,6 +1753,14 @@ class TaskAgent:
                 "tool": "browser",
                 "action": "open_page",
                 "params": {"url": parsed.get("url", "")},
+            }
+
+        if isinstance(action, str) and action.startswith("n8n."):
+            n8n_action = action.split(".", 1)[1]
+            return {
+                "tool": "n8n",
+                "action": n8n_action,
+                "params": {k: v for k, v in parsed.items() if k != "action"},
             }
 
         if isinstance(action, str) and action.startswith("browser."):
@@ -2321,10 +1912,129 @@ class TaskAgent:
 
         return f"Unknown agent action: {action}"
 
+    def _map_intent_to_planning_mode(self, intent_type: Optional[IntentType]) -> PlanningMode:
+        if intent_type is None:
+            return PlanningMode.GENERAL
+        if intent_type == IntentType.AUTOMATION:
+            return PlanningMode.AUTOMATION
+        if intent_type == IntentType.BROWSER:
+            return PlanningMode.BROWSER
+        if intent_type == IntentType.CHAT:
+            return PlanningMode.CHAT
+        if intent_type == IntentType.MEMORY:
+            return PlanningMode.MEMORY
+        return PlanningMode.GENERAL
+
+    def _map_cloud_plan_to_actions(self, cloud_plan: Any, placeholder_map: Optional[Dict[str, str]] = None) -> List[Dict[str, Any]]:
+        if cloud_plan is None or not getattr(cloud_plan, "steps", None):
+            return []
+        normalized: List[Dict[str, Any]] = []
+        for step in list(cloud_plan.steps)[:8]:
+            base: Dict[str, Any] = {"action": getattr(step, "action", "")}
+            params = getattr(step, "params", {}) or {}
+            try:
+                if placeholder_map:
+                    params = self._cloud_planner.rehydrate_structure(params, placeholder_map)
+            except Exception:
+                pass
+            if isinstance(params, dict):
+                for k, v in params.items():
+                    if k != "action" and k not in base:
+                        base[k] = v
+            action_obj = TaskAgent._normalize_action(base)
+            if self._allowed_tools:
+                tool_name = self._infer_tool_for_action(action_obj.get("action", ""))
+                if tool_name and tool_name not in self._allowed_tools:
+                    continue
+            normalized.append(action_obj)
+        try:
+            actions = TypeAdapter(List[AutomationAction]).validate_python(normalized)
+            return [a.model_dump() for a in actions]
+        except ValidationError:
+            return [a for a in normalized if a.get("action")]
+
     def _generate_plan(self, goal: str, state_text: str) -> List[Dict[str, Any]]:
-        payload = PLAN_SYSTEM_PROMPT.format(screen_state=state_text, goal=goal)
+        cloud_actions: List[Dict[str, Any]] = []
+        capability_group: Optional[CapabilityGroup] = None
+        planning_mode: PlanningMode = PlanningMode.GENERAL
+        try:
+            intent_router = getattr(self, "_intent_router", None)
+            if intent_router is not None:
+                intent = intent_router.classify_intent(goal, state_text)
+                capability_group = getattr(intent, "capability_group", None)
+                intent_type = getattr(intent, "intent", None)
+                planning_mode = self._map_intent_to_planning_mode(intent_type)
+                requires_planning = bool(getattr(intent, "requires_planning", False))
+                try:
+                    self._emit_event("task_agent_intent_classified", {
+                        "goal": goal,
+                        "intent_type": intent_type.value if intent_type else None,
+                        "capability_group": capability_group.value if capability_group else None,
+                        "planning_mode": planning_mode.value,
+                        "requires_planning": requires_planning,
+                    })
+                except Exception:
+                    pass
+                if intent_type != IntentType.SYSTEM and requires_planning:
+                    cloud_planner = getattr(self, "_cloud_planner", None)
+                    if cloud_planner is not None and cloud_planner.can_use_cloud_planning():
+                        try:
+                            self._emit_event("task_agent_cloud_plan_attempt", {
+                                "goal": goal,
+                                "planning_mode": planning_mode.value,
+                                "capability_group": capability_group.value if capability_group else None,
+                                "token_stats": cloud_planner.get_token_stats(),
+                                "can_use_cloud": True,
+                            })
+                        except Exception:
+                            pass
+                        cloud_plan = cloud_planner.create_plan(
+                            goal=goal,
+                            context=state_text,
+                            capability_group=capability_group,
+                            planning_mode=planning_mode,
+                            force_local=False,
+                        )
+                        if cloud_plan is not None:
+                            ph_map = cloud_planner.get_placeholder_map(goal, capability_group, planning_mode)
+                            cloud_actions = self._map_cloud_plan_to_actions(cloud_plan, ph_map)
+                            if cloud_actions:
+                                self._emit_event("task_agent_cloud_plan_generated", {
+                                    "goal": goal,
+                                    "steps_count": len(cloud_actions),
+                                    "planning_mode": planning_mode.value,
+                                    "capability_group": capability_group.value if capability_group else None,
+                                    "cloud_provider": "gemini",
+                                    "token_stats": cloud_planner.get_token_stats(),
+                                    "sensitive_filtered": bool(getattr(cloud_plan, "sensitive_data_filtered", False)),
+                                    "placeholder_count": len(ph_map or {}),
+                                })
+        except Exception:
+            cloud_actions = []
+        if cloud_actions:
+            return cloud_actions
+        allowed_examples = self._build_allowed_actions_examples()
+        prompt_text = (
+            "You are a desktop automation planner. Produce a concise ordered plan of actions to achieve the goal. "
+            "Return a pure JSON array of action objects, no extra text.\n\n"
+            f"CURRENT SCREEN STATE:\n{state_text}\n\nTASK GOAL: {goal}\n\nALLOWED ACTIONS:\n{allowed_examples}\n"
+        )
+        payload = prompt_text
         text = self._call_llm(payload)
-        return self._parse_plan(text)
+        local_actions = self._parse_plan(text)
+        if self._allowed_tools:
+            local_actions = [a for a in local_actions if self._infer_tool_for_action(a.get("action", "")) in self._allowed_tools]
+        try:
+            self._emit_event("task_agent_local_plan_generated", {
+                "goal": goal,
+                "steps_count": len(local_actions),
+                "planning_mode": planning_mode.value,
+                "capability_group": capability_group.value if capability_group else None,
+                "provider": "local",
+            })
+        except Exception:
+            pass
+        return local_actions
 
     @staticmethod
     def _parse_plan(text: str) -> List[Dict[str, Any]]:
@@ -2356,6 +2066,77 @@ class TaskAgent:
             return [a.model_dump() for a in actions]
         except ValidationError:
             return []
+
+    def _infer_tool_for_action(self, action_name: str) -> Optional[str]:
+        a = str(action_name or "").strip().lower()
+        if not a:
+            return None
+        if a.startswith("browser."):
+            return "browser"
+        if a.startswith("skill."):
+            return "skill"
+        if a.startswith("n8n."):
+            return "n8n"
+        if a in ("open_app", "focus_app", "close_app", "click_text", "click_icon", "click_at", "type_text", "press_key", "press_hotkey", "scroll", "screenshot", "wait_for_text", "wait_for_app", "wait_for_change", "assert_text", "assert_app", "set_volume", "play_music", "stop_music"):
+            return "desktop"
+        if a == "open_url":
+            return "browser"
+        if a == "done":
+            return None
+        return "desktop"
+
+    def _build_allowed_actions_examples(self) -> str:
+        if not self._allowed_tools:
+            return "\n".join([
+                '- {"action": "open_app", "application": "Spotify"}',
+                '- {"action": "focus_app", "application": "Spotify"}',
+                '- {"action": "click_text", "text": "Search"}',
+                '- {"action": "type_text", "text": "violin playlist"}',
+                '- {"action": "press_key", "key": "return"}',
+                '- {"action": "open_url", "url": "https://example.com"}',
+                '- {"action": "browser.click_text", "text": "Sign in"}',
+                '- {"action": "browser.fill_field", "field": "Email", "value": "me@example.com"}',
+                '- {"action": "skill.research_web", "query": "latest AI agents", "max_results": 3}',
+                '- {"action": "skill.write_report", "title": "AI Agents Report", "summary": "findings", "format": "rtf", "open": true}',
+                '- {"action": "n8n.run_workflow", "workflow": "send_email_report", "input": {"subject": "Weekly summary", "body": "..."}}',
+                '- {"action": "wait_for_app", "app": "Spotify", "timeout": 5}',
+                '- {"action": "wait_for_text", "text": "Search", "timeout": 8}',
+                '- {"action": "wait_for_change", "timeout": 6}',
+                '- {"action": "done", "summary": "what was accomplished"}',
+            ])
+        examples: List[str] = []
+        if "open_app" in self._allowed_tools or "desktop" in self._allowed_tools:
+            examples.extend([
+                '- {"action": "open_app", "application": "App"}',
+                '- {"action": "focus_app", "application": "App"}',
+                '- {"action": "click_text", "text": "Button"}',
+                '- {"action": "type_text", "text": "Text"}',
+                '- {"action": "press_key", "key": "return"}',
+                '- {"action": "wait_for_app", "app": "App", "timeout": 5}',
+                '- {"action": "wait_for_text", "text": "Loaded", "timeout": 8}',
+                '- {"action": "wait_for_change", "timeout": 6}',
+            ])
+        if "browser" in self._allowed_tools:
+            examples.extend([
+                '- {"action": "open_url", "url": "https://example.com"}',
+                '- {"action": "browser.click_text", "text": "Sign in"}',
+                '- {"action": "browser.click_selector", "selector": "button[type=submit]"}',
+                '- {"action": "browser.fill_field", "field": "Email", "value": "me@example.com"}',
+                '- {"action": "browser.press_key", "key": "Enter"}',
+            ])
+        if "skill" in self._allowed_tools:
+            examples.extend([
+                '- {"action": "skill.research_web", "query": "latest AI agents", "max_results": 3}',
+                '- {"action": "skill.web_search", "query": "OpenAI latest announcements"}',
+                '- {"action": "skill.summarize", "text": "article text or notes"}',
+                '- {"action": "skill.write_report", "title": "Report", "summary": "findings", "format": "rtf", "open": true}',
+            ])
+        if "n8n" in self._allowed_tools:
+            examples.extend([
+                '- {"action": "n8n.run_workflow", "workflow": "send_email_report", "input": {"subject": "Weekly summary", "body": "..."}}',
+            ])
+        examples.append('- {"action": "done", "summary": "what was accomplished"}')
+        return "\n".join(examples)
 
     # ------------------------------------------------------------------
     # Stuck detection

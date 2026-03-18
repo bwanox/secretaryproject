@@ -47,13 +47,33 @@ _TOOLS: Dict[str, Dict[str, Any]] = {
             "open_application": {"risk": 0.5},
         },
     },
+    "n8n": {
+        "risk": 0.7,
+        "local_only": False,
+        "sensitive_params": ["workflow", "url"],
+        "actions": {
+            "run_workflow": {"risk": 0.7},
+        },
+    },
 }
+
+_RISK_THRESHOLD_OVERRIDE: Any = None
 
 def get_threshold() -> float:
     try:
+        if _RISK_THRESHOLD_OVERRIDE is not None:
+            return float(_RISK_THRESHOLD_OVERRIDE)
         return float(os.getenv("AUTOMATION_RISK_THRESHOLD", "0.6") or "0.6")
     except Exception:
         return 0.6
+
+def set_threshold_override(value: Any) -> None:
+    global _RISK_THRESHOLD_OVERRIDE
+    _RISK_THRESHOLD_OVERRIDE = value
+
+def clear_threshold_override() -> None:
+    global _RISK_THRESHOLD_OVERRIDE
+    _RISK_THRESHOLD_OVERRIDE = None
 
 def evaluate(tool: str, action: str, params: Dict[str, Any]) -> Dict[str, Any]:
     meta = _TOOLS.get(str(tool).strip(), {})
