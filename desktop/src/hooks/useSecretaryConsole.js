@@ -2049,8 +2049,11 @@ function useSecretaryConsole() {
           const result = await invoke("agent_plan", { agent_id, prompt: promptText });
           return result;
         },
-        onEnqueueAgentTask: async (agent_id, promptText, priority = 5, maxRetries = 1) => {
-          const result = await invoke("agent_enqueue", { agent_id, prompt: promptText, priority, max_retries: maxRetries });
+        onEnqueueAgentTask: async (agent_id, promptText, priority = 5, maxRetries = 1, runAt = undefined, repeatIntervalSec = undefined) => {
+          const payload = { agent_id, prompt: promptText, priority, max_retries: maxRetries };
+          if (typeof runAt === "number" && isFinite(runAt) && runAt > 0) payload.run_at = runAt;
+          if (typeof repeatIntervalSec === "number" && isFinite(repeatIntervalSec) && repeatIntervalSec > 0) payload.repeat_interval_sec = repeatIntervalSec;
+          const result = await invoke("agent_enqueue", payload);
           return result;
         },
         onRunCoordinatorPipeline: async (coordinator_id, agent_ids, goalText) => {

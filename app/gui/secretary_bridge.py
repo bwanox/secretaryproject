@@ -399,11 +399,25 @@ class SecretaryBridge:
         prompt = str(params.get("prompt", "")).strip()
         priority = int(params.get("priority", 5))
         max_retries = int(params.get("max_retries", 1))
+        run_at = params.get("run_at")
+        repeat_interval_sec = params.get("repeat_interval_sec")
         if not agent_id:
             raise ValueError("agent_id is required")
         if not prompt:
             raise ValueError("prompt is required")
-        self.service._agent_manager.enqueue_task(agent_id, prompt, priority=priority, max_retries=max_retries)
+        ra = None
+        if run_at is not None:
+            try:
+                ra = float(run_at)
+            except Exception:
+                ra = None
+        rep = None
+        if repeat_interval_sec is not None:
+            try:
+                rep = int(repeat_interval_sec)
+            except Exception:
+                rep = None
+        self.service._agent_manager.enqueue_task(agent_id, prompt, priority=priority, max_retries=max_retries, run_at=ra, repeat_interval_sec=rep)
         return {"enqueued": True}
 
     def _handle_agent_run_pipeline(self, params: Dict[str, Any]) -> Dict[str, Any]:

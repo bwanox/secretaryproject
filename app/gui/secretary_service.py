@@ -7111,19 +7111,23 @@ class AgentManager:
                 pass
             time.sleep(3)
 
-    def enqueue_task(self, agent_id: str, prompt: str, priority: int = 5, max_retries: int = 1, origin: str = "task") -> None:
+    def enqueue_task(self, agent_id: str, prompt: str, priority: int = 5, max_retries: int = 1, origin: str = "task", run_at: Optional[float] = None, repeat_interval_sec: Optional[int] = None) -> None:
+        now_ts = time.time()
+        due_ts = float(run_at) if run_at is not None else now_ts
         item = {
             "agent_id": str(agent_id),
             "prompt": str(prompt),
             "priority": int(priority),
             "retries": 0,
             "max_retries": int(max_retries),
-            "time": time.time(),
+            "time": now_ts,
+            "run_at": float(due_ts),
+            "repeat_interval_sec": int(repeat_interval_sec) if repeat_interval_sec is not None else None,
             "origin": str(origin or "task"),
         }
         with self._lock:
             self._task_queue.append(item)
-            self._task_queue.sort(key=lambda x: (-int(x["priority"]), float(x["time"])))
+            self._task_queue.sort(key=lambda x: (-int(x["priority"]), float(x.get("run_at") or x.get("time") or 0.0)))
 
     def _start_task_worker(self) -> None:
         if self._task_thread and self._task_thread.is_alive():
@@ -7141,7 +7145,10 @@ class AgentManager:
                 task = None
                 with self._lock:
                     if self._task_queue:
-                        task = self._task_queue.pop(0)
+                        top = self._task_queue[0]
+                        due = float(top.get("run_at") or top.get("time") or 0.0)
+                        if due <= time.time():
+                            task = self._task_queue.pop(0)
                 if not task:
                     time.sleep(0.2)
                     continue
@@ -7150,10 +7157,19 @@ class AgentManager:
                     task["retries"] += 1
                     task["priority"] = max(1, int(task["priority"]) - 1)
                     task["time"] = time.time()
+                    task["run_at"] = float(task.get("run_at") or task["time"])
                     with self._lock:
                         self._task_queue.append(task)
-                        self._task_queue.sort(key=lambda x: (-int(x["priority"]), float(x["time"])))
+                        self._task_queue.sort(key=lambda x: (-int(x["priority"]), float(x.get("run_at") or x.get("time") or 0.0)))
                 else:
+                    if task.get("repeat_interval_sec"):
+                        interval = max(1, int(task["repeat_interval_sec"]))
+                        task["time"] = time.time()
+                        task["run_at"] = float(task["time"] + interval)
+                        with self._lock:
+                            self._task_queue.append(task)
+                            self._task_queue.sort(key=lambda x: (-int(x["priority"]), float(x.get("run_at") or x.get("time") or 0.0)))
+                        continue
                     a = self.get(task["agent_id"])
                     if a:
                         with self._lock:
@@ -7180,6 +7196,8 @@ class AgentManager:
                         "priority": int(t.get("priority", 5)),
                         "retries": int(t.get("retries", 0)),
                         "max_retries": int(t.get("max_retries", 1)),
+                        "run_at": float(t.get("run_at") or t.get("time") or 0.0),
+                        "repeat_interval_sec": int(t["repeat_interval_sec"]) if t.get("repeat_interval_sec") is not None else None,
                         "origin": str(t.get("origin") or "task"),
                     })
                 except Exception:

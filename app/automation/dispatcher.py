@@ -773,9 +773,7 @@ class ActionDispatcher:
             return "Error: workflow is required"
         url = str((params or {}).get("url", "")).strip()
         if not url:
-            base = os.getenv("N8N_WEBHOOK_BASE_URL", "").strip() or os.getenv("N8N_BASE_URL", "").strip()
-            if not base:
-                return "Error: N8N_WEBHOOK_BASE_URL (or N8N_BASE_URL) is not configured"
+            base = os.getenv("N8N_WEBHOOK_BASE_URL", "").strip() or os.getenv("N8N_BASE_URL", "").strip() or "http://localhost:5678"
             url = f"{base.rstrip('/')}/webhook/{workflow}"
         payload = (params or {}).get("input", None)
         if payload is None:
@@ -792,11 +790,28 @@ class ActionDispatcher:
                 raw = resp.read().decode("utf-8", "ignore")
             return raw.strip() or "n8n workflow executed"
         except urllib.error.HTTPError as exc:
+            # If production webhook fails (e.g., not activated), try test webhook endpoint
+            code = getattr(exc, "code", None)
+            try:
+                # Attempt fallback to /webhook-test
+                if url.endswith(f"/webhook/{workflow}"):
+                    test_url = url.replace("/webhook/", "/webhook-test/")
+                    req2 = urllib.request.Request(test_url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+                    with urllib.request.urlopen(req2, timeout=30) as resp2:
+                        raw2 = resp2.read().decode("utf-8", "ignore")
+                    return raw2.strip() or "n8n test webhook executed"
+            except Exception as exc2:
+                try:
+                    body2 = getattr(exc2, "read", lambda: b"")()
+                    body2 = body2.decode("utf-8", "ignore") if isinstance(body2, (bytes, bytearray)) else str(body2 or "")
+                except Exception:
+                    body2 = ""
+                return f"Error: n8n test webhook failed: {body2 or exc2}".strip()
             try:
                 body = exc.read().decode("utf-8", "ignore")
             except Exception:
                 body = ""
-            return f"Error: n8n HTTP {getattr(exc, 'code', '')} {body}".strip()
+            return f"Error: n8n HTTP {code or ''} {body}".strip()
         except Exception as exc:
             return f"Error: n8n request failed: {exc}"
 

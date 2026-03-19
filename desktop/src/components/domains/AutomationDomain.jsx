@@ -15,6 +15,13 @@ const defaultAgentModule = () => ({
     appName: "",
     pageUrl: "",
     searchQuery: "",
+    uiCompactOverviewMode: true,
+    uiPanels: { behavior: false, capabilities: false, automation: false, tools: false },
+    researchMaxResults: 3,
+    reportFormat: "rtf",
+    reportTitle: "",
+    reportOpen: true,
+    reportOutputPath: "",
   },
   skills: [
     {
@@ -54,6 +61,13 @@ const defaultWritingAgentModule = () => ({
     customCommandName: "",
     customCommandJson: "",
     n8n_workflow: "generate_pdf_report",
+    uiCompactOverviewMode: true,
+    uiPanels: { behavior: false, capabilities: false, automation: false, tools: false },
+    researchMaxResults: 3,
+    reportFormat: "rtf",
+    reportTitle: "",
+    reportOpen: true,
+    reportOutputPath: "",
   },
   skills: [
     {
@@ -121,6 +135,13 @@ const createAgentModule = () => ({
     appName: "",
     pageUrl: "",
     searchQuery: "",
+    uiCompactOverviewMode: true,
+    uiPanels: { behavior: false, capabilities: false, automation: false, tools: false },
+    researchMaxResults: 3,
+    reportFormat: "rtf",
+    reportTitle: "",
+    reportOpen: true,
+    reportOutputPath: "",
   },
   skills: [],
 });
@@ -163,7 +184,14 @@ function AutomationDomain({
   onSetAutomationPolicyAllow,
   onSetAutomationPolicyPermissive,
 }) {
-  const [mode, setMode] = useState("configure");
+  const [mode, setMode] = useState(() => {
+    try {
+      const saved = typeof window !== "undefined" ? window.localStorage.getItem("agents.uiDefaultTab") : null;
+      return saved || "use";
+    } catch (_e) {
+      return "use";
+    }
+  });
   const [agents, setAgents] = useState(() => [defaultAgentModule(), defaultWritingAgentModule()]);
   const [selectedAgentId, setSelectedAgentId] = useState("AutomationAgent");
   const [newSkillName, setNewSkillName] = useState("");
@@ -209,6 +237,22 @@ function AutomationDomain({
 
   const updateAgent = (id, updater) => {
     setAgents((prev) => prev.map((agent) => (agent.id === id ? updater(agent) : agent)));
+  };
+
+  const setModeAndPersist = (next) => {
+    setMode(next);
+    try {
+      if (typeof window !== "undefined") {
+        window.localStorage.setItem("agents.uiDefaultTab", next);
+      }
+    } catch (_e) {
+      // ignore
+    }
+    try {
+      setBuilderState(selectedAgentId, { uiDefaultTab: next });
+    } catch (_e) {
+      // ignore
+    }
   };
 
   const appendAgentConsoleEntry = (id, entry) => {
@@ -795,6 +839,13 @@ function AutomationDomain({
   const st = selectedAgent.builderState || {};
   const selectedConsole = Array.isArray(selectedAgent.console) ? selectedAgent.console : [];
   const lastConsole = selectedConsole.length > 0 ? selectedConsole[selectedConsole.length - 1] : null;
+  const recentLines = selectedConsole.slice(-5).reverse();
+  const useSuggestions = [
+    "Summarize this page",
+    "Draft an email to the team",
+    "Create weekly report",
+    "Research latest AI agents",
+  ];
   const collapsedAgentConsole = (() => {
     const filtered = selectedConsole.filter((line) => {
       const filterLevel = st.consoleFilterLevel || "";
@@ -908,7 +959,7 @@ function AutomationDomain({
         <h2 style={{ fontSize: "18px", color: "var(--amber)" }}>AGENTS</h2>
         <div style={{ display: "flex", gap: "8px" }}>
           <button
-            onClick={() => setMode("configure")}
+            onClick={() => setModeAndPersist("configure")}
             style={{
               border: "1px solid var(--seam)",
               padding: "6px 10px",
@@ -919,7 +970,7 @@ function AutomationDomain({
             ⚙️ Configure
           </button>
           <button
-            onClick={() => setMode("use")}
+            onClick={() => setModeAndPersist("use")}
             style={{
               border: "1px solid var(--seam)",
               padding: "6px 10px",
@@ -930,7 +981,7 @@ function AutomationDomain({
             ▶️ Use
           </button>
           <button
-            onClick={() => setMode("console")}
+            onClick={() => setModeAndPersist("console")}
             style={{
               border: "1px solid var(--seam)",
               padding: "6px 10px",
@@ -943,35 +994,37 @@ function AutomationDomain({
         </div>
       </div>
 
-      <div style={{ padding: "10px 20px", borderBottom: "1px solid var(--seam)", display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: "12px" }}>
-        <div>
-          <div style={{ fontSize: "12px", color: "var(--dim)" }}>Goal</div>
-          <input
-            value={selectedAgent.goal || ""}
-            onChange={(e) => setAgentFields(selectedAgentId, { goal: e.target.value })}
-            style={{ border: "1px solid var(--seam)", padding: "6px 8px", width: "100%", background: "transparent", color: "var(--bright)", fontFamily: "var(--font-mono)" }}
-          />
-        </div>
-        <div>
-          <div style={{ fontSize: "12px", color: "var(--dim)" }}>Strategy</div>
-          <input
-            value={selectedAgent.strategy || ""}
-            onChange={(e) => setAgentFields(selectedAgentId, { strategy: e.target.value })}
-            style={{ border: "1px solid var(--seam)", padding: "6px 8px", width: "100%", background: "transparent", color: "var(--bright)", fontFamily: "var(--font-mono)" }}
-          />
-        </div>
-        <div>
-          <div style={{ fontSize: "12px", color: "var(--dim)" }}>Next run</div>
-          <div style={{ fontSize: "12px", color: "var(--bright)", fontFamily: "var(--font-mono)" }}>
-            {typeof selectedAgent.auto_run_interval_sec === "number" && selectedAgent.auto_run_interval_sec > 0
-              ? `${Math.round(selectedAgent.auto_run_interval_sec / 60)} min interval`
-              : "-"}
+      {mode === "configure" ? (
+        <div style={{ padding: "10px 20px", borderBottom: "1px solid var(--seam)", display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: "12px" }}>
+          <div>
+            <div style={{ fontSize: "12px", color: "var(--dim)" }}>Goal</div>
+            <input
+              value={selectedAgent.goal || ""}
+              onChange={(e) => setAgentFields(selectedAgentId, { goal: e.target.value })}
+              style={{ border: "1px solid var(--seam)", padding: "6px 8px", width: "100%", background: "transparent", color: "var(--bright)", fontFamily: "var(--font-mono)" }}
+            />
           </div>
-          <div style={{ fontSize: "12px", color: "var(--dim)" }}>
-            {lastConsole ? `Last: ${lastConsole.level} ${lastConsole.message}` : "No recent result"}
+          <div>
+            <div style={{ fontSize: "12px", color: "var(--dim)" }}>Strategy</div>
+            <input
+              value={selectedAgent.strategy || ""}
+              onChange={(e) => setAgentFields(selectedAgentId, { strategy: e.target.value })}
+              style={{ border: "1px solid var(--seam)", padding: "6px 8px", width: "100%", background: "transparent", color: "var(--bright)", fontFamily: "var(--font-mono)" }}
+            />
+          </div>
+          <div>
+            <div style={{ fontSize: "12px", color: "var(--dim)" }}>Next run</div>
+            <div style={{ fontSize: "12px", color: "var(--bright)", fontFamily: "var(--font-mono)" }}>
+              {typeof selectedAgent.auto_run_interval_sec === "number" && selectedAgent.auto_run_interval_sec > 0
+                ? `${Math.round(selectedAgent.auto_run_interval_sec / 60)} min interval`
+                : "-"}
+            </div>
+            <div style={{ fontSize: "12px", color: "var(--dim)" }}>
+              {lastConsole ? `Last: ${lastConsole.level} ${lastConsole.message}` : "No recent result"}
+            </div>
           </div>
         </div>
-      </div>
+      ) : null}
       <div style={{ padding: "8px 20px", borderBottom: "1px solid var(--seam)", display: "flex", alignItems: "center", gap: "16px" }}>
         <div style={{ fontSize: "12px", color: "var(--dim)" }}>Helper</div>
         <div style={{ fontSize: "12px", color: "var(--body)" }}>
@@ -1178,147 +1231,162 @@ function AutomationDomain({
                 ? "var(--red-err)"
                 : "var(--green-ok)";
             return (
-              <div
-                key={agent.id}
-                onClick={() => selectAgent(agent.id)}
-                draggable
-                onDragStart={(e) => {
-                  e.dataTransfer.effectAllowed = "move";
-                  e.dataTransfer.setData("text/plain", agent.id);
-                  setDraggingAgentId(agent.id);
-                }}
-                onDragOver={(e) => {
-                  e.preventDefault();
-                  if (dragOverAgentId !== agent.id) setDragOverAgentId(agent.id);
-                }}
-                onDragLeave={() => {
-                  if (dragOverAgentId === agent.id) setDragOverAgentId("");
-                }}
-                onDrop={(e) => {
-                  e.preventDefault();
-                  const fromId = e.dataTransfer.getData("text/plain");
-                  setDraggingAgentId("");
-                  setDragOverAgentId("");
-                  reorderAgents(fromId, agent.id);
-                }}
-                onDragEnd={() => {
-                  setDraggingAgentId("");
-                  setDragOverAgentId("");
-                }}
-                className={[
-                  "agent-row",
-                  selected ? "selected" : "",
-                  draggingAgentId === agent.id ? "dragging" : "",
-                  dragOverAgentId === agent.id ? "drag-over" : "",
-                ].filter(Boolean).join(" ")}
-                style={{
-                  padding: "10px 12px",
-                  borderTop: "1px solid var(--seam)",
-                  cursor: "pointer",
-                  display: "flex",
-                  alignItems: "center",
-                  gap: "10px",
-                  backgroundColor: selected ? "var(--graphite)" : "transparent",
-                  color: selected ? "var(--amber)" : "var(--body)",
-                  opacity: draggingAgentId === agent.id ? 0.55 : 1,
-                  outline: dragOverAgentId === agent.id ? "1px dashed var(--amber)" : "none",
-                  outlineOffset: "-1px",
-                }}
-              >
-                <span style={{ color: "var(--dim)" }}>{glyph}</span>
-                <span
-                  title={agent.state || "idle"}
-                  className={["agent-status-dot", agent.state === "running" ? "running" : ""].filter(Boolean).join(" ")}
-                  style={{ width: "8px", height: "8px", borderRadius: "50%", backgroundColor: statusColor, display: "inline-block" }}
-                />
-                <input
-                  value={agent.name}
-                  onChange={(e) => renameAgent(agent.id, e.target.value)}
-                  onClick={(e) => e.stopPropagation()}
-                  style={{
-                    flex: 1,
-                    border: "1px solid var(--seam)",
-                    padding: "2px 4px",
-                    background: "transparent",
-                    color: "var(--bright)",
-                    fontFamily: "var(--font-mono)",
-                    fontSize: "12px",
+              <>
+                <div
+                  key={agent.id}
+                  onClick={() => selectAgent(agent.id)}
+                  draggable
+                  onDragStart={(e) => {
+                    e.dataTransfer.effectAllowed = "move";
+                    e.dataTransfer.setData("text/plain", agent.id);
+                    setDraggingAgentId(agent.id);
                   }}
-                />
-                <div style={{ display: "flex", gap: "6px" }}>
-                  <button
-                    onClick={async (e) => {
-                      e.stopPropagation();
-                      if (typeof onRunAgent === "function") {
-                        const stp = agent?.builderState || {};
-                        const promptText = stp.prompt || "";
-                        setAgentFields(agent.id, { state: "running" });
-                        const result = await onRunAgent(agent.id, promptText);
-                        applyAgentRuntimeFromBackend(result?.agent);
-                        setAgentFields(agent.id, { state: result?.success === false ? "error" : "idle" });
-                      }
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    if (dragOverAgentId !== agent.id) setDragOverAgentId(agent.id);
+                  }}
+                  onDragLeave={() => {
+                    if (dragOverAgentId === agent.id) setDragOverAgentId("");
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    const fromId = e.dataTransfer.getData("text/plain");
+                    setDraggingAgentId("");
+                    setDragOverAgentId("");
+                    reorderAgents(fromId, agent.id);
+                  }}
+                  onDragEnd={() => {
+                    setDraggingAgentId("");
+                    setDragOverAgentId("");
+                  }}
+                  className={[
+                    "agent-row",
+                    selected ? "selected" : "",
+                    draggingAgentId === agent.id ? "dragging" : "",
+                    dragOverAgentId === agent.id ? "drag-over" : "",
+                  ].filter(Boolean).join(" ")}
+                  style={{
+                    padding: "10px 12px",
+                    borderTop: "1px solid var(--seam)",
+                    cursor: "pointer",
+                    display: "flex",
+                    alignItems: "center",
+                    gap: "10px",
+                    backgroundColor: selected ? "var(--graphite)" : "transparent",
+                    color: selected ? "var(--amber)" : "var(--body)",
+                    opacity: draggingAgentId === agent.id ? 0.55 : 1,
+                    outline: dragOverAgentId === agent.id ? "1px dashed var(--amber)" : "none",
+                    outlineOffset: "-1px",
+                  }}
+                >
+                  <span style={{ color: "var(--dim)" }}>{glyph}</span>
+                  <span
+                    title={agent.state || "idle"}
+                    className={["agent-status-dot", agent.state === "running" ? "running" : ""].filter(Boolean).join(" ")}
+                    style={{ width: "8px", height: "8px", borderRadius: "50%", backgroundColor: statusColor, display: "inline-block" }}
+                  />
+                  {Array.isArray(agent.tools) && agent.tools.map(normalizeTool).includes("n8n") ? (
+                    <span
+                      title={String(agent?.builderState?.n8n_workflow || "").trim() ? "n8n configured" : "n8n not configured"}
+                      style={{
+                        width: "8px",
+                        height: "8px",
+                        borderRadius: "50%",
+                        backgroundColor: String(agent?.builderState?.n8n_workflow || "").trim() ? "var(--green-ok)" : "var(--red-err)",
+                        display: "inline-block",
+                        outline: "1px solid var(--seam)",
+                      }}
+                    />
+                  ) : null}
+                  <input
+                    value={agent.name}
+                    onChange={(e) => renameAgent(agent.id, e.target.value)}
+                    onClick={(e) => e.stopPropagation()}
+                    style={{
+                      flex: 1,
+                      border: "1px solid var(--seam)",
+                      padding: "2px 4px",
+                      background: "transparent",
+                      color: "var(--bright)",
+                      fontFamily: "var(--font-mono)",
+                      fontSize: "12px",
                     }}
-                    style={{ border: "1px solid var(--seam)", padding: "4px 6px", fontSize: "11px" }}
-                    title="Run"
-                  >
-                    ▶
-                  </button>
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setSelectedAgentId(agent.id);
-                      cloneAgent(agent.id);
-                    }}
-                    style={{ border: "1px solid var(--seam)", padding: "4px 6px", fontSize: "11px" }}
-                    title="Clone"
-                  >
-                    ⧉
-                  </button>
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      moveAgent(agent.id, "up");
-                    }}
-                    style={{ border: "1px solid var(--seam)", padding: "4px 6px", fontSize: "11px" }}
-                    title="Move up"
-                  >
-                    ↑
-                  </button>
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      moveAgent(agent.id, "down");
-                    }}
-                    style={{ border: "1px solid var(--seam)", padding: "4px 6px", fontSize: "11px" }}
-                    title="Move down"
-                  >
-                    ↓
-                  </button>
-                  <button
-                    onClick={async (e) => {
-                      e.stopPropagation();
-                      const ok = window.confirm("Delete this agent?");
-                      if (!ok) return;
-                      try {
-                        if (typeof onDeleteAgent === "function") {
-                          await onDeleteAgent(agent.id);
+                  />
+                  <div style={{ display: "flex", gap: "6px" }}>
+                    <button
+                      onClick={async (e) => {
+                        e.stopPropagation();
+                        if (typeof onRunAgent === "function") {
+                          const stp = agent?.builderState || {};
+                          const promptText = stp.prompt || "";
+                          setAgentFields(agent.id, { state: "running" });
+                          const result = await onRunAgent(agent.id, promptText);
+                          applyAgentRuntimeFromBackend(result?.agent);
+                          setAgentFields(agent.id, { state: result?.success === false ? "error" : "idle" });
                         }
-                      } finally {
-                        setAgents((prev) => {
-                          const next = prev.filter((a) => a.id !== agent.id);
-                          const nextSelected = next[0]?.id || "AutomationAgent";
-                          setSelectedAgentId(nextSelected);
-                          return next;
-                        });
-                      }
-                    }}
-                    style={{ border: "1px solid var(--seam)", padding: "4px 6px", fontSize: "11px", color: "var(--red-err)" }}
-                    title="Delete"
-                  >
-                    ✖
-                  </button>
+                      }}
+                      style={{ border: "1px solid var(--seam)", padding: "4px 6px", fontSize: "11px" }}
+                      title="Run"
+                    >
+                      ▶
+                    </button>
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setSelectedAgentId(agent.id);
+                        cloneAgent(agent.id);
+                      }}
+                      style={{ border: "1px solid var(--seam)", padding: "4px 6px", fontSize: "11px" }}
+                      title="Clone"
+                    >
+                      ⧉
+                    </button>
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        moveAgent(agent.id, "up");
+                      }}
+                      style={{ border: "1px solid var(--seam)", padding: "4px 6px", fontSize: "11px" }}
+                      title="Move up"
+                    >
+                      ↑
+                    </button>
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        moveAgent(agent.id, "down");
+                      }}
+                      style={{ border: "1px solid var(--seam)", padding: "4px 6px", fontSize: "11px" }}
+                      title="Move down"
+                    >
+                      ↓
+                    </button>
+                    <button
+                      onClick={async (e) => {
+                        e.stopPropagation();
+                        const ok = window.confirm("Delete this agent?");
+                        if (!ok) return;
+                        try {
+                          if (typeof onDeleteAgent === "function") {
+                            await onDeleteAgent(agent.id);
+                          }
+                        } finally {
+                          setAgents((prev) => {
+                            const next = prev.filter((a) => a.id !== agent.id);
+                            const nextSelected = next[0]?.id || "AutomationAgent";
+                            setSelectedAgentId(nextSelected);
+                            return next;
+                          });
+                        }
+                      }}
+                      style={{ border: "1px solid var(--seam)", padding: "4px 6px", fontSize: "11px", color: "var(--red-err)" }}
+                      title="Delete"
+                    >
+                      ✖
+                    </button>
+                  </div>
                 </div>
-              </div>
+              </>
             );
           })}
         </div>
@@ -2028,6 +2096,48 @@ function AutomationDomain({
                       {!String(selectedAgent?.builderState?.n8n_workflow || "").trim() && (
                         <div style={{ marginTop: "6px", fontSize: "11px", color: "var(--red-err)" }}>workflow not found: no workflow name set</div>
                       )}
+                      <div style={{ marginTop: "10px", display: "flex", gap: "8px" }}>
+                        <button
+                          onClick={async () => {
+                            const wf = String((selectedAgent?.builderState || {}).n8n_workflow || "").trim();
+                            if (!wf) {
+                              appendAgentConsole(selectedAgentId, "ERROR", "Set a default workflow before testing");
+                              setToastStatus("Workflow required");
+                              window.setTimeout(() => setToastStatus(""), 1200);
+                              return;
+                            }
+                            if (!hasTool("n8n")) {
+                              appendAgentConsole(selectedAgentId, "ERROR", "Add 'n8n' to tools before testing");
+                              setToastStatus("Add n8n tool");
+                              window.setTimeout(() => setToastStatus(""), 1200);
+                              return;
+                            }
+                            try {
+                              setAgentFields(selectedAgentId, { state: "running" });
+                              const plan = [
+                                { action: "n8n.run_workflow", workflow: wf, input: { source: "agents_ui_test" } },
+                              ];
+                              const result = await onRunAgent(selectedAgentId, `Run workflow ${wf}`, undefined, plan);
+                              applyAgentRuntimeFromBackend(result?.agent);
+                              setAgentFields(selectedAgentId, { state: result?.success === false ? "error" : "idle" });
+                              appendAgentConsole(selectedAgentId, result?.success === false ? "ERROR" : "SUCCESS", String(result?.result || result?.error || "n8n executed"));
+                              setToastStatus(result?.success === false ? "n8n failed" : "n8n ok");
+                              window.setTimeout(() => setToastStatus(""), 1200);
+                            } catch (error) {
+                              setAgentFields(selectedAgentId, { state: "error" });
+                              appendAgentConsole(selectedAgentId, "ERROR", `n8n test error: ${error.message}`);
+                              setToastStatus("n8n test error");
+                              window.setTimeout(() => setToastStatus(""), 1500);
+                            }
+                          }}
+                          style={{ border: "1px solid var(--seam)", padding: "6px 10px" }}
+                        >
+                          [TEST WORKFLOW]
+                        </button>
+                        <div style={{ fontSize: "11px", color: "var(--dim)", alignSelf: "center" }}>
+                          Uses http://localhost:5678 by default if not configured
+                        </div>
+                      </div>
                     </div>
                   )}
                   <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
@@ -2323,15 +2433,37 @@ function AutomationDomain({
         ) : mode === "use" ? (
           <div style={{ flex: 1, padding: "20px", overflowY: "auto" }}>
             <div style={{ maxWidth: "800px", margin: "0 auto" }}>
-              <div style={{ textAlign: "center", marginBottom: "30px" }}>
-                <h2 style={{ fontSize: "18px", color: "var(--bright)", marginBottom: "8px" }}>Ready to Use Your Agent</h2>
-                <p style={{ fontSize: "14px", color: "var(--dim)" }}>Select an action below to run your agent</p>
+              <div style={{ textAlign: "center", marginBottom: "8px" }}>
+                <h2 style={{ fontSize: "18px", color: "var(--bright)", marginBottom: "8px" }}>What would you like to do?</h2>
+                <p style={{ fontSize: "14px", color: "var(--dim)" }}>Describe a task or pick a quick action</p>
+              </div>
+              <div style={{ fontSize: "12px", color: "var(--body)", fontFamily: "var(--font-mono)", border: "1px dashed var(--seam)", padding: "6px 10px", borderRadius: "6px", marginBottom: "20px", display: "flex", justifyContent: "space-between", gap: "12px" }}>
+                <div>
+                  Interval: {typeof selectedAgent.auto_run_interval_sec === "number" && selectedAgent.auto_run_interval_sec > 0 ? `${Math.round(selectedAgent.auto_run_interval_sec / 60)}m` : "-"}
+                </div>
+                <div style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: 1, textAlign: "right" }}>
+                  {lastConsole ? `Last: ${lastConsole.timestamp} • ${lastConsole.level} • ${String(lastConsole.message || "").slice(0, 120)}` : "Last: -"}
+                </div>
               </div>
 
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "20px", marginBottom: "30px" }}>
+              <div style={{ display: "flex", gap: "12px", flexWrap: "wrap", marginBottom: "16px", justifyContent: "center" }}>
+                {useSuggestions.map((s, i) => (
+                  <button
+                    key={i}
+                    onClick={async () => {
+                      setBuilderState(selectedAgentId, { prompt: s });
+                      await showApprovalModal(s);
+                    }}
+                    style={{ border: "1px solid var(--seam)", padding: "6px 10px", fontSize: "12px", backgroundColor: "transparent", color: "var(--body)", borderRadius: "16px" }}
+                  >
+                    {s}
+                  </button>
+                ))}
+              </div>
+              <div style={{ display: "grid", gridTemplateColumns: (hasTool("n8n") && String((selectedAgent?.builderState || {}).n8n_workflow || "").trim()) ? "1fr 1fr" : "1fr", gap: "20px", marginBottom: "30px" }}>
                 <div style={{ border: "1px solid var(--seam)", padding: "20px", borderRadius: "6px" }}>
-                  <h3 style={{ fontSize: "16px", color: "var(--bright)", marginBottom: "12px" }}>🚀 Quick Run</h3>
-                  <p style={{ fontSize: "13px", color: "var(--dim)", marginBottom: "16px" }}>Run your agent with the current prompt</p>
+                  <h3 style={{ fontSize: "16px", color: "var(--bright)", marginBottom: "12px" }}>🚀 Run Agent</h3>
+                  <p style={{ fontSize: "13px", color: "var(--dim)", marginBottom: "16px" }}>Preview the plan built from your prompt, then run</p>
                   <button
                     onClick={async () => {
                       const st = selectedAgent?.builderState || {};
@@ -2348,7 +2480,7 @@ function AutomationDomain({
                       cursor: "pointer",
                     }}
                   >
-                    ▶️ Run Agent
+                    ▶️ Preview & Run
                   </button>
                   <label style={{ display: "flex", alignItems: "center", gap: "6px", marginTop: "10px", fontSize: "12px", color: "var(--body)" }}>
                     <input
@@ -2356,42 +2488,47 @@ function AutomationDomain({
                       checked={!!(selectedAgent?.builderState || {}).agentRunBrowserOnly}
                       onChange={(e) => setBuilderState(selectedAgentId, { agentRunBrowserOnly: e.target.checked })}
                     />
-                    Browser-only tools
+                    Restrict to browser tools
                   </label>
                 </div>
-
-                <div style={{ border: "1px solid var(--seam)", padding: "20px", borderRadius: "6px" }}>
-                  <h3 style={{ fontSize: "16px", color: "var(--bright)", marginBottom: "12px" }}>🎯 Agent Run</h3>
-                  <p style={{ fontSize: "13px", color: "var(--dim)", marginBottom: "16px" }}>Run with planner settings</p>
-                  <button
-                    onClick={async () => {
-                      const st = selectedAgent?.builderState || {};
-                      const promptText = st.prompt || "";
-                      setAutomationPrompt(promptText);
-                      await showApprovalModal(promptText);
-                    }}
-                    title="Agent run (uses planner settings)"
-                    style={{
-                      width: "100%",
-                      border: "1px solid var(--seam)",
-                      padding: "12px 16px",
-                      backgroundColor: "var(--graphite)",
-                      color: "var(--bright)",
-                      fontSize: "14px",
-                      cursor: "pointer",
-                    }}
-                  >
-                    ⚡ Agent Run
-                  </button>
-                </div>
+                {(hasTool("n8n") && String((selectedAgent?.builderState || {}).n8n_workflow || "").trim()) ? (
+                  <div style={{ border: "1px solid var(--seam)", padding: "20px", borderRadius: "6px" }}>
+                    <h3 style={{ fontSize: "16px", color: "var(--bright)", marginBottom: "12px" }}>⚙️ Run Default Workflow</h3>
+                    <p style={{ fontSize: "13px", color: "var(--dim)", marginBottom: "12px" }}>{String((selectedAgent?.builderState || {}).n8n_workflow || "")}</p>
+                    <button
+                      onClick={async () => {
+                        const wf = String((selectedAgent?.builderState || {}).n8n_workflow || "").trim();
+                        if (!wf) return;
+                        try {
+                          setAgentFields(selectedAgentId, { state: "running" });
+                          const plan = [{ action: "n8n.run_workflow", workflow: wf, input: {} }];
+                          const result = await onRunAgent(selectedAgentId, `Run workflow ${wf}`, undefined, plan);
+                          applyAgentRuntimeFromBackend(result?.agent);
+                          setAgentFields(selectedAgentId, { state: result?.success === false ? "error" : "idle" });
+                          appendAgentConsole(selectedAgentId, result?.success === false ? "ERROR" : "SUCCESS", String(result?.result || result?.error || "n8n executed"));
+                          setToastStatus(result?.success === false ? "n8n failed" : "n8n ok");
+                          window.setTimeout(() => setToastStatus(""), 1200);
+                        } catch (error) {
+                          setAgentFields(selectedAgentId, { state: "error" });
+                          appendAgentConsole(selectedAgentId, "ERROR", `n8n run error: ${error.message}`);
+                          setToastStatus("n8n run error");
+                          window.setTimeout(() => setToastStatus(""), 1500);
+                        }
+                      }}
+                      style={{ border: "1px solid var(--seam)", padding: "12px 16px" }}
+                    >
+                      [RUN WORKFLOW]
+                    </button>
+                  </div>
+                ) : null}
               </div>
 
               <div style={{ border: "1px solid var(--seam)", padding: "20px", borderRadius: "6px", marginBottom: "20px" }}>
-                <h3 style={{ fontSize: "16px", color: "var(--bright)", marginBottom: "12px" }}>📝 Quick Prompt</h3>
+                <h3 style={{ fontSize: "16px", color: "var(--bright)", marginBottom: "12px" }}>📝 Describe Your Task</h3>
                 <textarea
                   value={selectedAgent?.builderState?.prompt || ""}
                   onChange={(e) => setBuilderState(selectedAgentId, { prompt: e.target.value })}
-                  placeholder="Enter your prompt here..."
+                  placeholder="Describe what you want the agent to do..."
                   rows={3}
                   style={{
                     width: "100%",
@@ -2437,6 +2574,205 @@ function AutomationDomain({
                     }}
                   >
                     🔧 Generate Command
+                  </button>
+                </div>
+                <div style={{ marginTop: "12px", borderTop: "1px dashed var(--seam)", paddingTop: "12px" }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: "8px", marginBottom: "8px" }}>
+                    <input
+                      type="checkbox"
+                      checked={!!((selectedAgent?.builderState || {}).uiScheduleLater)}
+                      onChange={(e) => setBuilderState(selectedAgentId, { uiScheduleLater: e.target.checked })}
+                    />
+                    <div style={{ fontSize: "12px", color: "var(--body)" }}>Schedule for later</div>
+                  </div>
+                  {((selectedAgent?.builderState || {}).uiScheduleLater) ? (
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: "8px", alignItems: "center", marginBottom: "10px" }}>
+                      <div>
+                        <div style={{ fontSize: "12px", color: "var(--dim)", marginBottom: "4px" }}>Date</div>
+                        <input
+                          type="date"
+                          value={String((selectedAgent?.builderState || {}).uiScheduleDate || "")}
+                          onChange={(e) => setBuilderState(selectedAgentId, { uiScheduleDate: e.target.value })}
+                          style={{ border: "1px solid var(--seam)", padding: "6px 8px", width: "100%", background: "transparent", color: "var(--bright)", fontFamily: "var(--font-mono)" }}
+                        />
+                      </div>
+                      <div>
+                        <div style={{ fontSize: "12px", color: "var(--dim)", marginBottom: "4px" }}>Time</div>
+                        <input
+                          type="time"
+                          value={String((selectedAgent?.builderState || {}).uiScheduleTime || "")}
+                          onChange={(e) => setBuilderState(selectedAgentId, { uiScheduleTime: e.target.value })}
+                          style={{ border: "1px solid var(--seam)", padding: "6px 8px", width: "100%", background: "transparent", color: "var(--bright)", fontFamily: "var(--font-mono)" }}
+                        />
+                      </div>
+                      <div>
+                        <div style={{ fontSize: "12px", color: "var(--dim)", marginBottom: "4px" }}>Repeat (mins)</div>
+                        <input
+                          type="number"
+                          min={0}
+                          value={Number((selectedAgent?.builderState || {}).uiScheduleRepeatMins || 0)}
+                          onChange={(e) => setBuilderState(selectedAgentId, { uiScheduleRepeatMins: Math.max(0, Number(e.target.value) || 0) })}
+                          style={{ border: "1px solid var(--seam)", padding: "6px 8px", width: "100%", background: "transparent", color: "var(--bright)", fontFamily: "var(--font-mono)" }}
+                        />
+                      </div>
+                    </div>
+                  ) : null}
+                  <div style={{ display: "flex", gap: "8px" }}>
+                    <button
+                      onClick={async () => {
+                        const st = selectedAgent?.builderState || {};
+                        const promptText = String(st.prompt || "").trim();
+                        if (!promptText) {
+                          appendAgentConsole(selectedAgentId, "ERROR", "Prompt required for scheduling");
+                          setToastStatus("Prompt required");
+                          window.setTimeout(() => setToastStatus(""), 1200);
+                          return;
+                        }
+                        let runAt = undefined;
+                        let repeatSec = undefined;
+                        if (st.uiScheduleLater) {
+                          const d = String(st.uiScheduleDate || "");
+                          const t = String(st.uiScheduleTime || "");
+                          if (d && t) {
+                            const dt = new Date(`${d}T${t}`);
+                            if (!isNaN(dt.getTime())) {
+                              runAt = Math.floor(dt.getTime() / 1000);
+                            }
+                          }
+                          const mins = Number(st.uiScheduleRepeatMins || 0);
+                          if (mins > 0) {
+                            repeatSec = Math.floor(mins * 60);
+                          }
+                        }
+                        if (!runAt) {
+                          appendAgentConsole(selectedAgentId, "INFO", "Scheduling now (no date/time set)");
+                        }
+                        try {
+                          if (typeof onEnqueueAgentTask === "function") {
+                            await onEnqueueAgentTask(selectedAgentId, promptText, 5, 1, runAt, repeatSec);
+                            appendAgentConsole(selectedAgentId, "SUCCESS", runAt ? "Task scheduled." : "Task enqueued.");
+                            setToastStatus(runAt ? "Scheduled" : "Enqueued");
+                            window.setTimeout(() => setToastStatus(""), 1200);
+                          }
+                        } catch (error) {
+                          appendAgentConsole(selectedAgentId, "ERROR", `Schedule failed: ${String(error?.message || error)}`);
+                          setToastStatus("Schedule failed");
+                          window.setTimeout(() => setToastStatus(""), 1500);
+                        }
+                      }}
+                      style={{ border: "1px solid var(--seam)", padding: "10px 12px" }}
+                    >
+                      🗓️ Schedule Task
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <div style={{ border: "1px solid var(--seam)", padding: "20px", borderRadius: "6px", marginBottom: "20px" }}>
+                <h3 style={{ fontSize: "16px", color: "var(--bright)", marginBottom: "12px" }}>🔎 Research + Report</h3>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "12px", marginBottom: "12px" }}>
+                  <div>
+                    <div style={{ fontSize: "12px", color: "var(--dim)", marginBottom: "6px" }}>Max sources</div>
+                    <input
+                      type="number"
+                      min={1}
+                      max={5}
+                      value={(selectedAgent?.builderState?.researchMaxResults ?? 3)}
+                      onChange={(e) => setBuilderState(selectedAgentId, { researchMaxResults: Math.max(1, Math.min(5, Number(e.target.value) || 3)) })}
+                      style={{ border: "1px solid var(--seam)", padding: "6px 8px", width: "100%", background: "transparent", color: "var(--bright)", fontFamily: "var(--font-mono)" }}
+                    />
+                  </div>
+                  <div>
+                    <div style={{ fontSize: "12px", color: "var(--dim)", marginBottom: "6px" }}>Report format</div>
+                    <select
+                      value={(selectedAgent?.builderState?.reportFormat || "rtf")}
+                      onChange={(e) => setBuilderState(selectedAgentId, { reportFormat: e.target.value })}
+                      style={{ border: "1px solid var(--seam)", padding: "6px 8px", width: "100%", background: "transparent", color: "var(--bright)" }}
+                    >
+                      <option value="rtf">rtf</option>
+                      <option value="md">md</option>
+                      <option value="txt">txt</option>
+                    </select>
+                  </div>
+                </div>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "12px", marginBottom: "12px" }}>
+                  <div>
+                    <div style={{ fontSize: "12px", color: "var(--dim)", marginBottom: "6px" }}>Report title</div>
+                    <input
+                      value={(selectedAgent?.builderState?.reportTitle || "")}
+                      onChange={(e) => setBuilderState(selectedAgentId, { reportTitle: e.target.value })}
+                      placeholder="Title (optional)"
+                      style={{ border: "1px solid var(--seam)", padding: "6px 8px", width: "100%", background: "transparent", color: "var(--bright)", fontFamily: "var(--font-mono)" }}
+                    />
+                  </div>
+                  <div>
+                    <div style={{ fontSize: "12px", color: "var(--dim)", marginBottom: "6px" }}>Save path</div>
+                    <input
+                      value={(selectedAgent?.builderState?.reportOutputPath || "")}
+                      onChange={(e) => setBuilderState(selectedAgentId, { reportOutputPath: e.target.value })}
+                      placeholder="Leave blank for default"
+                      style={{ border: "1px solid var(--seam)", padding: "6px 8px", width: "100%", background: "transparent", color: "var(--bright)", fontFamily: "var(--font-mono)" }}
+                    />
+                  </div>
+                </div>
+                <label style={{ display: "flex", alignItems: "center", gap: "8px", marginBottom: "14px", fontSize: "12px", color: "var(--body)" }}>
+                  <input
+                    type="checkbox"
+                    checked={!!(selectedAgent?.builderState?.reportOpen ?? true)}
+                    onChange={(e) => setBuilderState(selectedAgentId, { reportOpen: e.target.checked })}
+                  />
+                  Open report after save
+                </label>
+                <div style={{ display: "flex", gap: "12px" }}>
+                  <button
+                    onClick={async () => {
+                      const st = selectedAgent?.builderState || {};
+                      const promptText = (st.prompt || automationPrompt || "").trim();
+                      if (!promptText) {
+                        appendAgentConsole(selectedAgentId, "ERROR", "Prompt is required");
+                        setToastStatus("Prompt required");
+                        window.setTimeout(() => setToastStatus(""), 1200);
+                        return;
+                      }
+                      const query = promptText;
+                      const maxResults = Math.max(1, Math.min(5, Number(st.researchMaxResults || 3)));
+                      const title = (st.reportTitle || "").trim() || promptText.slice(0, 60);
+                      const fmt = (st.reportFormat || "rtf").trim() || "rtf";
+                      const outputPath = (st.reportOutputPath || "").trim();
+                      const plan = [
+                        { action: "skill.research_web", query, max_results: maxResults },
+                        {
+                          action: "skill.write_report",
+                          title,
+                          summary: "{{last_result}}",
+                          format: fmt,
+                          open: st.reportOpen !== false,
+                          ...(outputPath ? { output_path: outputPath } : {}),
+                        },
+                      ];
+                      setMode("console");
+                      setAgentFields(selectedAgentId, { state: "running" });
+                      try {
+                        const result = await onRunAgent(selectedAgentId, promptText, undefined, plan);
+                        applyAgentRuntimeFromBackend(result?.agent);
+                        setAgentFields(selectedAgentId, { state: result?.success === false ? "error" : "idle" });
+                        if (result?.success === false) {
+                          appendAgentConsole(selectedAgentId, "ERROR", String(result.error || "Run failed"));
+                          setToastStatus("Run failed");
+                        } else {
+                          appendAgentConsole(selectedAgentId, "SUCCESS", String(result.result || "Run completed"));
+                          setToastStatus("Run completed");
+                        }
+                      } catch (error) {
+                        setAgentFields(selectedAgentId, { state: "error" });
+                        appendAgentConsole(selectedAgentId, "ERROR", `Run error: ${error.message}`);
+                        setToastStatus("Run error");
+                      } finally {
+                        window.setTimeout(() => setToastStatus(""), 1500);
+                      }
+                    }}
+                    style={{ border: "1px solid var(--seam)", padding: "10px 14px" }}
+                  >
+                    [RUN RESEARCH + REPORT]
                   </button>
                 </div>
               </div>
