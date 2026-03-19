@@ -932,42 +932,43 @@ class ActionDispatcher:
             if not urls:
                 detail = search_errors[0] if search_errors else f"no live search results found for '{query}'"
                 return f"Error: live web search failed: {detail}"
-            source_blocks: list[str] = []
-            source_urls: list[str] = []
             initial_blocks = [str(block or "").strip() for block in list(search_data.get("source_blocks") or []) if str(block or "").strip()]
+            blocks_by_url: dict[str, str] = {}
             for idx, url in enumerate(urls[:max_results]):
-                source_urls.append(url)
                 if idx < len(initial_blocks):
-                    source_blocks.append(initial_blocks[idx][:3500])
-            if len(source_blocks) < min(max_results, 2):
-                br = ensure_browser()
-                if br is None and not source_blocks:
-                    return "Error: browser not available"
-                if br is not None:
-                    for url in urls[:max_results]:
-                        if any(url in block for block in source_blocks):
-                            continue
+                    blocks_by_url[url] = initial_blocks[idx][:3500]
+            br = ensure_browser()
+            if br is None and not blocks_by_url:
+                return "Error: browser not available"
+            if br is not None:
+                for url in urls[:max_results]:
+                    existing = blocks_by_url.get(url, "")
+                    needs_deep = len(re.sub(r"\s+", " ", existing)) < 500
+                    if not needs_deep:
+                        continue
+                    text = ""
+                    try:
+                        time.sleep(0.6)
+                        scraped = br.scrape(
+                            url=url,
+                            fields={"title": "h1", "body": "body"},
+                            item_selector=None,
+                            max_items=1,
+                        )
+                        text = self._extract_scraped_source_text(scraped)
+                    except Exception:
                         text = ""
+                    if not text:
                         try:
-                            time.sleep(0.6)
-                            scraped = br.scrape(
-                                url=url,
-                                fields={"title": "h1", "body": "body"},
-                                item_selector=None,
-                                max_items=1,
-                            )
-                            text = self._extract_scraped_source_text(scraped)
+                            br.open_page(url)
+                            text = str(br.extract_content("body") or "").strip()
                         except Exception:
                             text = ""
-                        if not text:
-                            try:
-                                br.open_page(url)
-                                text = str(br.extract_content("body") or "").strip()
-                            except Exception:
-                                text = ""
-                        if not self._is_usable_source_text(text):
-                            continue
-                        source_blocks.append(f"URL: {url}\n{text[:3500]}")
+                    if not self._is_usable_source_text(text):
+                        continue
+                    blocks_by_url[url] = f"URL: {url}\n{text[:3500]}"
+            source_urls = [u for u in urls[:max_results] if u in blocks_by_url]
+            source_blocks = [blocks_by_url[u] for u in source_urls]
             if not source_blocks:
                 if search_errors:
                     return f"Error: no source content could be collected after live search: {search_errors[0]}"
