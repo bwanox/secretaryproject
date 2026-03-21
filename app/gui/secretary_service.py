@@ -2627,7 +2627,7 @@ class SecretaryService:
         approx_tokens = float(len(response_text)) / 4.0
         if num_predict and approx_tokens >= (float(num_predict) * 0.9):
             return True
-        if len(response_text) >= 320 and not re.search(r"[.!?][\"'\\]\\)]?\\s*$", response_text):
+        if len(response_text) >= 320 and not re.search(r"[.!?][\"'\]\)]?\\s*$", response_text):
             return True
         return False
 
