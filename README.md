@@ -1517,6 +1517,79 @@ ASSISTANT_PRIVACY_MODE=balanced # strict, balanced, cloud
 
 ---
 
+# Technical Deep Dive: Secretary Project Internals
+
+This section provides a detailed look at the core engines that power the Secretary Project.
+
+---
+
+## 🚦 1. Intelligent Routing Engine
+The routing layer (`app/gui/routing/`) is the brain's "triage" center. Every user request passes through a multi-stage classification process:
+
+1.  **Lightweight Signal Detection**: A fast regex-based check (`classify_high_level_intent_lightweight`) catches unambiguous commands like "open [app]" or "what time is it" to bypass full LLM classification.
+2.  **LLM Intent Classification**: For complex requests, an LLM (running in JSON-mode) categorizes the intent into `reasoning`, `memory_query`, `automation`, `casual`, `coding`, or `analysis`.
+3.  **Decision & Capability Scoring**: The `decision_engine` evaluates the classification against available system capabilities. If multiple tools could handle the task, the `capability_engine` scores them based on feasibility and reliability.
+
+---
+
+## 🧠 2. 3-Lane Memory & Context Budgeting
+The memory system (`app/memory/`) implements a "Three-Lane" architecture to manage context window efficiency:
+
+*   **Raw Lane**: Short-term chat history (7-day default).
+*   **Fact Lane**: Persistent, canonical truths about the user (identity, preferences, work). Facts have confidence scores (0-1) that increase with reconfirmation.
+*   **Summary Lane**: Persistent consolidation of past sessions and daily digests.
+
+### ⚖️ Budgeted Retrieval
+To prevent prompt bloat while maintaining relevance, the `BudgetedRetriever` enforces strict character limits:
+- **Identity/Profile**: 1-2 snippets (~400 chars).
+- **Task-Relevant Facts**: 2-3 snippets (~600 chars).
+- **Conversation Continuity**: 1 recent summary (~800 chars).
+- **Total Budget**: Default 2000 characters.
+
+---
+
+## 🎭 3. Adaptive Persona Engine
+The assistant's personality (`app/persona/`) is modeled on the **Big Five Traits** (Openness, Conscientiousness, Extraversion, Agreeableness, Neuroticism) plus behavioral modifiers like Verbosity and Tone.
+
+### 📈 Adaptation Loop
+The persona is not static; it learns from interaction:
+- **Event Signals**: The `BehaviorAnalyzer` listens to the system's `event_bus` (e.g., `USER_SPOKE`, `ACTION_EXECUTED`).
+- **EMA Smoothing**: Trait updates use an **Exponential Moving Average (EMA)** to ensure personality shifts are gradual and stable.
+- **Drift Protection**: Cooldowns and "drift caps" prevent the persona from swinging too wildly within a single hour.
+
+---
+
+## 🤖 4. Automation & TaskAgent
+The `TaskAgent` (`app/automation/task_agent.py`) implements a human-like **Observe-Act loop**:
+
+1.  **Observe**: Capture `ScreenState` (OCR + YOLOv8 + Active App).
+2.  **Plan**: Ask the LLM for the *next single step* based on the goal and history.
+3.  **Execute**: Dispatch via `ActionDispatcher` using one of the available **App Drivers**.
+4.  **Verify**: Re-examine the screen state to detect if progress was made.
+
+### 🚗 App Drivers
+Drivers provide app-specific, high-reliability automation by leveraging native OS capabilities where possible:
+- **Spotify**: Uses keyboard navigation (Cmd+K) and AppleScript context verification.
+- **Safari/Chrome**: Uses URL schemes and address-bar shortcuts.
+- **Finder**: Uses `open_path` and `reveal_file` logic.
+
+### 🛡️ Safety & Governance
+Every action passes through the `ActionDispatcher` which performs:
+- **Path Restrictions**: Blocks access to system directories (e.g., `/etc/`, `/System/`).
+- **Hazard Detection**: Scans for dangerous terminal commands (e.g., `rm -rf`, `sudo`).
+- **Risk Scoring**: Actions like "Send Email" trigger a `SafetyGovernor` approval prompt.
+
+---
+
+## 🔌 5. Communication Architecture
+The project uses a hybrid IPC (Inter-Process Communication) model:
+
+*   **Python EventBus**: An asynchronous core system that allows disparate modules to communicate via event publishing/subscription.
+*   **Electron Bridge**: A secure IPC layer (`secretary_bridge.py`) that marshals JSON commands between the Node.js main process and the Python backend.
+*   **Global Broadcasting**: The Electron main process can broadcast bridge events to all open windows (Main and Widget) simultaneously, ensuring a synchronized real-time UI.
+
+---
+
 **License**: MIT License - See [LICENSE](LICENSE) file for details
 
 **Contributing**: We welcome contributions. Open an issue or submit a pull request.
