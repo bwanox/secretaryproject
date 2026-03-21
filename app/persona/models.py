@@ -1,4 +1,12 @@
-from pydantic import BaseModel, Field, ConfigDict
+try:
+    from pydantic import BaseModel, Field, ConfigDict
+
+    _PYDANTIC_V2 = True
+except Exception:
+    from pydantic import BaseModel, Field
+
+    ConfigDict = None
+    _PYDANTIC_V2 = False
 from sqlalchemy import Column, Float, Integer, String
 from sqlalchemy.ext.declarative import declarative_base
 
@@ -28,4 +36,8 @@ class UserProfileModel(BaseModel):
     tone: float = Field(0.5, ge=0.0, le=1.0)
     risk_tolerance: float = Field(0.5, ge=0.0, le=1.0)
 
-    model_config = ConfigDict(from_attributes=True)
+    if _PYDANTIC_V2:
+        model_config = ConfigDict(from_attributes=True)
+    else:
+        class Config:
+            orm_mode = True

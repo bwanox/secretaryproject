@@ -1,0 +1,12 @@
+numpy
+opencv-python
+pyautogui
+pyscreeze
+mss
+pillow
+pytesseract
+playwright
+ultralytics
+torch
+transformers
+open_clip_torch

@@ -1,18 +1,26 @@
-from typing import List, Optional
+from typing import Any, List, Optional
 import os
 from urllib.parse import parse_qs, quote_plus, unquote, urlparse
 
-from playwright.sync_api import Browser, Page, sync_playwright
+try:
+    from playwright.sync_api import sync_playwright
+
+    _PLAYWRIGHT_IMPORT_ERROR: Optional[Exception] = None
+except Exception as exc:
+    sync_playwright = None  # type: ignore
+    _PLAYWRIGHT_IMPORT_ERROR = exc
 
 class BrowserManager:
     """
     Controls a headed browser using Playwright. All actions are visible to the user.
     """
     def __init__(self, user_data_dir: str = "./browser_profile"):
+        if sync_playwright is None:
+            raise RuntimeError(f"Playwright is not installed: {_PLAYWRIGHT_IMPORT_ERROR}")
         self.user_data_dir = user_data_dir
         self.playwright = sync_playwright().start()
-        self.browser: Optional[Browser] = None
-        self.page: Optional[Page] = None
+        self.browser: Optional[Any] = None
+        self.page: Optional[Any] = None
         self._launch_browser()
 
     def _launch_browser(self):

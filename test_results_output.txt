@@ -1,14 +1,13 @@
-CRASH:
-Traceback (most recent call last):
-  File "/Users/bilalsahili/aiProjects/secretaryproject/run_tests_v2.py", line 24, in <module>
-    from app.automation.task_agent import TaskAgent, AgentResult, AgentStep, is_complex_task
-  File "/Users/bilalsahili/aiProjects/secretaryproject/app/automation/task_agent.py", line 34, in <module>
-    from pydantic import ValidationError, TypeAdapter
-ImportError: cannot import name 'TypeAdapter' from 'pydantic' (/opt/anaconda3/lib/python3.13/site-packages/pydantic/__init__.cpython-313-darwin.so)
-
-
-Partial results:
-PASS: syntax app/automation/screen_state.py
-PASS: syntax app/automation/task_agent.py
-PASS: syntax secretary_service.py
-PASS: import screen_state
+PASS syntax app/automation/screen_state.py
+PASS syntax app/automation/task_agent.py
+PASS syntax app/gui/secretary_service.py
+PASS import screen_state
+PASS import task_agent
+PASS ScreenState
+PASS is_complex_task
+PASS dedup
+PASS phrase_grouping
+PASS dispatcher_translation
+PASS procedure_extraction
+PASS live_capture app='TRAE'
+TOTAL: 12 passed, 0 failed, 0 skipped

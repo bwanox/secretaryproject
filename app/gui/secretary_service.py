@@ -28,13 +28,6 @@ except Exception as exc:  # pragma: no cover - runtime environment dependent
     MEMORY_MANAGER_IMPORT_ERROR = exc
 
 try:
-    from app.perception.audio import DragonEar
-    DRAGONEAR_IMPORT_ERROR: Optional[Exception] = None
-except Exception as exc:  # pragma: no cover - runtime environment dependent
-    DragonEar = None
-    DRAGONEAR_IMPORT_ERROR = exc
-
-try:
     from app.persona.engine import PersonaManager
     PERSONA_IMPORT_ERROR: Optional[Exception] = None
 except Exception as exc:  # pragma: no cover - runtime environment dependent
@@ -46,10 +39,13 @@ try:
     BEHAVIOR_ANALYZER_IMPORT_ERROR: Optional[Exception] = None
 except Exception as exc:  # pragma: no cover - runtime environment dependent
     BehaviorAnalyzer = None  # type: ignore[assignment]
-from app.gui.routing.classifier import classify_intent
 from app.gui.routing.classifier import classify_intent, classify_high_level_intent_lightweight
 from app.gui.routing.capability_engine import compute_capability_scores
 from app.gui.routing.decision_engine import decide_route
+from app.gui.services.assistant_service import AssistantService
+from app.gui.services.automation_service import AutomationService
+from app.gui.services.memory_service import MemoryService
+from app.gui.services.voice_service import VoiceService
 
 try:
     from app.automation.screen_state import ScreenStateCapture, ScreenState
@@ -243,9 +239,9 @@ class SecretaryService:
         self.dispatcher: Optional[ActionDispatcher] = None
         self.event_bus: Optional[EventBus] = None
         self.event_callbacks: Dict[str, Callable[[dict], None]] = {}
-        self.persona_manager: Optional[PersonaManager] = None
+        self.persona_manager: Optional[Any] = None
         self._persona_username: str = "default"
-        self._behavior_analyzer: Optional[BehaviorAnalyzer] = None
+        self._behavior_analyzer: Optional[Any] = None
 
         self.voice_agent: Optional[Any] = None
         self._voice_running = False
@@ -278,6 +274,10 @@ class SecretaryService:
         self._tts_request_id = 0
         self._tts_process: Optional[subprocess.Popen] = None
         self._tts_process_lock = threading.Lock()
+        self._voice_service = VoiceService(self)
+        self._memory_service = MemoryService(self)
+        self._automation_service = AutomationService(self)
+        self._assistant_service = AssistantService(self)
 
         self._assistant_running = False
         self._assistant_use_persona = True
@@ -394,7 +394,7 @@ class SecretaryService:
             max_value=3000,
         )
         self._assistant_semantic_memory_lock = threading.Lock()
-        self._assistant_semantic_memory: Optional["MemoryManager"] = None
+        self._assistant_semantic_memory: Optional[Any] = None
         self._assistant_semantic_init_attempted = False
         self._assistant_semantic_index_kinds = list(self.ASSISTANT_SEMANTIC_MEMORY_KINDS)
         self._assistant_last_summary_user_count = 0
@@ -1056,7 +1056,7 @@ class SecretaryService:
             if len(self._assistant_memory_cache) > self._assistant_memory_cache_limit:
                 self._assistant_memory_cache = self._assistant_memory_cache[-self._assistant_memory_cache_limit :]
 
-    def _get_semantic_memory_manager(self) -> Optional["MemoryManager"]:
+    def _get_semantic_memory_manager(self) -> Optional[Any]:
         if not self._assistant_semantic_memory_enabled or MemoryManager is None:
             return None
 
@@ -1498,7 +1498,7 @@ class SecretaryService:
 
     def _compose_mode_aware_persona_instruction(
         self,
-        manager: PersonaManager,
+        manager: Any,
         mode_id: str,
     ) -> str:
         mode_spec = get_persona_mode(mode_id)
@@ -1836,57 +1836,7 @@ class SecretaryService:
         }
 
     def get_state(self) -> Dict[str, Any]:
-        with self._activity_lock:
-            activity_tail = self._activity[-250:]
-        with self._pending_voice_lock:
-            pending_count = len(self._pending_voice_prompts)
-        with self._assistant_lock:
-            assistant_running = self._assistant_running
-        with self._assistant_history_lock:
-            history_messages = len(self._assistant_history)
-        ui_history = self.get_recent_assistant_history(limit=self.ASSISTANT_UI_HISTORY_WINDOW)
-        onboarding_state = self.get_onboarding_profile()
-
-        return {
-            "health": self._last_health_results.copy(),
-            "runtime": self.get_runtime_metrics(),
-            "activity": activity_tail,
-            "assistant": {
-                "base_url": (
-                    f"hybrid(local={self.local_llm.base_url},cloud={self.cloud_llm.base_url})"
-                    if self._assistant_llm_mode == "hybrid"
-                    else (self.cloud_llm.base_url if self._assistant_llm_mode == "cloud" else self.local_llm.base_url)
-                ),
-                "model": (
-                    f"local={self.local_llm.model},cloud={self.cloud_llm.model}"
-                    if self._assistant_llm_mode == "hybrid"
-                    else (self.cloud_llm.model if self._assistant_llm_mode == "cloud" else self.local_llm.model)
-                ),
-                "provider": self._assistant_llm_mode,
-                "capability_level": self._system_profile.get("capability_level"),
-                "routing_debug": self._assistant_routing_debug,
-                "running": assistant_running,
-                "use_persona": self._assistant_use_persona,
-                "persona_mode": self._assistant_persona_mode,
-                "persona_modes": self._available_persona_modes(),
-                "last_response": self._last_assistant_response,
-                "history_messages": history_messages,
-                "recent_history": ui_history,
-                "memory_persistent": self._assistant_memory_enabled,
-                "semantic_memory_enabled": self._assistant_semantic_memory_enabled,
-            },
-            "voice": {
-                "running": self._voice_running,
-                "status": self._voice_status,
-                "pending_count": pending_count,
-                "auto_send": self._voice_auto_send,
-                "speak_reply": self._voice_speak_reply,
-                "tts_backend": self._tts_backend,
-                "announce_on_start": self._voice_announce_on_start,
-            },
-            "persona_defaults": self.default_persona_values(),
-            "onboarding": onboarding_state,
-        }
+        return self._assistant_service.get_state()
 
     def set_assistant_options(
         self,
@@ -1895,64 +1845,15 @@ class SecretaryService:
         memory_unrestricted: Optional[bool] = None,
         persona_mode: Optional[str] = None,
     ) -> Dict[str, Any]:
-        if use_persona is not None:
-            self._assistant_use_persona = bool(use_persona)
-        if routing_debug is not None:
-            self._assistant_routing_debug = bool(routing_debug)
-            if self._assistant_settings_enabled:
-                self._set_assistant_setting(
-                    self.ROUTING_DEBUG_SETTING_KEY,
-                    "true" if self._assistant_routing_debug else "false",
-                )
-        if memory_unrestricted is not None:
-            self._assistant_memory_unrestricted = bool(memory_unrestricted)
-            if self._assistant_settings_enabled:
-                self._set_assistant_setting(
-                    self.MEMORY_UNRESTRICTED_SETTING_KEY,
-                    "true" if self._assistant_memory_unrestricted else "false",
-                )
-        if persona_mode is not None:
-            self._assistant_persona_mode = normalize_persona_mode(persona_mode)
-            if self._assistant_settings_enabled:
-                self._set_assistant_setting(
-                    self.PERSONA_MODE_SETTING_KEY,
-                    self._assistant_persona_mode,
-                )
-        return {
-            "use_persona": self._assistant_use_persona,
-            "routing_debug": self._assistant_routing_debug,
-            "memory_unrestricted": self._assistant_memory_unrestricted,
-            "persona_mode": self._assistant_persona_mode,
-            "persona_modes": self._available_persona_modes(),
-        }
+        return self._assistant_service.set_assistant_options(
+            use_persona=use_persona,
+            routing_debug=routing_debug,
+            memory_unrestricted=memory_unrestricted,
+            persona_mode=persona_mode,
+        )
 
     def get_recent_assistant_history(self, limit: int = 60) -> List[Dict[str, Any]]:
-        safe_limit = max(1, min(int(limit), 500))
-        if not self._assistant_memory_enabled:
-            return self._recent_history_from_memory(safe_limit)
-
-        cache_rows = self._get_memory_cache_snapshot()[-safe_limit:]
-        history_rows: List[Dict[str, Any]] = []
-        for row in cache_rows:
-            role = str(row.get("role", "")).strip().lower()
-            content = str(row.get("content", "")).strip()
-            if role not in ("user", "assistant", "system") or not content:
-                continue
-            source = self._normalize_memory_source(row.get("source", "gui"))
-            memory_kind = self._normalize_memory_kind(row.get("memory_kind", "chat"))
-            if memory_kind != "chat" or source == "memory":
-                continue
-            created_at = row.get("created_at")
-            timestamp = created_at.strftime("%H:%M:%S") if isinstance(created_at, datetime) else ""
-            history_rows.append(
-                {
-                    "role": role,
-                    "content": content,
-                    "source": source,
-                    "timestamp": timestamp,
-                }
-            )
-        return history_rows
+        return self._assistant_service.get_recent_assistant_history(limit=limit)
 
     def list_assistant_memory(
         self,
@@ -1963,571 +1864,46 @@ class SecretaryService:
         memory_kind: Optional[str] = None,
         category: Optional[str] = None,
     ) -> Dict[str, Any]:
-        safe_limit = max(1, min(int(limit), 1000))
-        clean_search = (search or "").strip()
-        clean_role = (role or "").strip().lower()
-        clean_source = (source or "").strip().lower()
-        clean_kind = (memory_kind or "").strip().lower()
-        clean_category = re.sub(r"[^a-z0-9_]+", "_", (category or "").strip().lower()).strip("_")
-
-        if clean_role and clean_role not in ("user", "assistant", "system"):
-            raise ValueError("role must be one of: user, assistant, system")
-        if clean_source and clean_source not in self.MEMORY_SOURCE_VALUES:
-            raise ValueError("source must be one of: gui, voice, memory")
-        if clean_kind and clean_kind not in self.MEMORY_KIND_VALUES:
-            raise ValueError("memory_kind must be one of: chat, fact, summary")
-
-        if not self._assistant_memory_enabled:
-            rows = self._recent_history_from_memory(limit=safe_limit)
-            filtered: List[Dict[str, Any]] = []
-            for idx, row in enumerate(reversed(rows), start=1):
-                row_role = str(row.get("role", "")).strip().lower()
-                row_source = self._normalize_memory_source(row.get("source", "gui"))
-                row_content = str(row.get("content", ""))
-                row_kind = "chat"
-                row_categories = self._categorize_text(row_content) if row_role == "user" else []
-                if clean_role and row_role != clean_role:
-                    continue
-                if clean_source and row_source != clean_source:
-                    continue
-                if clean_kind and row_kind != clean_kind:
-                    continue
-                if clean_category and clean_category not in row_categories:
-                    continue
-                if clean_search and clean_search.lower() not in row_content.lower():
-                    continue
-                filtered.append(
-                    {
-                        "id": None,
-                        "local_id": idx,
-                        "role": row_role,
-                        "source": row_source,
-                        "memory_kind": row_kind,
-                        "categories": row_categories,
-                        "summary_key": "",
-                        "importance": 0,
-                        "content": row_content,
-                        "preview": row_content[:220],
-                        "created_at": str(row.get("timestamp", "")),
-                        "timestamp": str(row.get("timestamp", "")),
-                        "mentioned_dates": self._extract_mentioned_dates(row_content),
-                        "first_seen": "",
-                        "last_seen": "",
-                        "metadata": {"source": row_source, "memory_kind": row_kind, "categories": row_categories},
-                    }
-                )
-            return {"items": filtered, "count": len(filtered), "persistent": False}
-
-        snapshot = self._get_memory_cache_snapshot()
-        fact_seen: Dict[str, Dict[str, datetime]] = {}
-        for row in snapshot:
-            row_kind = self._normalize_memory_kind(row.get("memory_kind", "chat"))
-            if row_kind != "fact":
-                continue
-            content = self._collapse_text(str(row.get("content", "")))
-            if not content:
-                continue
-            norm = re.sub(r"\s+", " ", content.lower())
-            ts = self._parse_datetime(row.get("timestamp")) or self._parse_datetime(
-                (row.get("metadata") or {}).get("timestamp")
-                if isinstance(row.get("metadata"), dict)
-                else None
-            )
-            if ts is None:
-                ts = row.get("created_at") if isinstance(row.get("created_at"), datetime) else None
-            if ts is None:
-                continue
-            if norm not in fact_seen:
-                fact_seen[norm] = {"first": ts, "last": ts}
-            else:
-                fact_seen[norm]["first"] = min(fact_seen[norm]["first"], ts)
-                fact_seen[norm]["last"] = max(fact_seen[norm]["last"], ts)
-
-        rows = list(reversed(snapshot))
-        items: List[Dict[str, Any]] = []
-        for row in rows:
-            row_role = str(row.get("role", "")).strip().lower()
-            row_source = self._normalize_memory_source(row.get("source", "gui"))
-            row_kind = self._normalize_memory_kind(row.get("memory_kind", "chat"))
-            row_categories = self._normalize_memory_categories(row.get("categories", []))
-            row_content = str(row.get("content", "")).strip()
-            if row_role not in ("user", "assistant", "system") or not row_content:
-                continue
-            if clean_role and row_role != clean_role:
-                continue
-            if clean_source and row_source != clean_source:
-                continue
-            if clean_kind and row_kind != clean_kind:
-                continue
-            if clean_category and clean_category not in row_categories:
-                continue
-            if clean_search and clean_search.lower() not in row_content.lower():
-                continue
-            created_at = row.get("created_at")
-            ts = self._parse_datetime(row.get("timestamp")) or self._parse_datetime(
-                (row.get("metadata") or {}).get("timestamp")
-                if isinstance(row.get("metadata"), dict)
-                else None
-            )
-            if ts is None:
-                ts = created_at if isinstance(created_at, datetime) else None
-            timestamp_str = self._format_datetime(ts)
-            mentioned_dates = row.get("mentioned_dates")
-            if not isinstance(mentioned_dates, list):
-                mentioned_dates = (
-                    (row.get("metadata") or {}).get("mentioned_dates")
-                    if isinstance(row.get("metadata"), dict)
-                    else []
-                )
-            if not isinstance(mentioned_dates, list):
-                mentioned_dates = []
-            if not mentioned_dates:
-                mentioned_dates = self._extract_mentioned_dates(row_content)
-            try:
-                row_importance = int(row.get("importance", 0) or 0)
-            except Exception:
-                row_importance = 0
-            first_seen = ""
-            last_seen = ""
-            if row_kind == "fact":
-                norm = re.sub(r"\s+", " ", row_content.lower())
-                seen = fact_seen.get(norm)
-                if seen:
-                    first_seen = self._format_datetime(seen.get("first"))
-                    last_seen = self._format_datetime(seen.get("last"))
-            items.append(
-                {
-                    "id": row.get("id"),
-                    "role": row_role,
-                    "source": row_source,
-                    "memory_kind": row_kind,
-                    "categories": row_categories,
-                    "summary_key": str(row.get("summary_key", "")).strip().lower(),
-                    "importance": row_importance,
-                    "content": row_content,
-                    "preview": row_content[:220],
-                    "created_at": created_at.isoformat() if isinstance(created_at, datetime) else "",
-                    "timestamp": timestamp_str,
-                    "mentioned_dates": mentioned_dates,
-                    "first_seen": first_seen,
-                    "last_seen": last_seen,
-                    "metadata": row.get("metadata") if isinstance(row.get("metadata"), dict) else {},
-                }
-            )
-            if len(items) >= safe_limit:
-                break
-        return {"items": items, "count": len(items), "persistent": True}
+        return self._memory_service.list_assistant_memory(
+            limit=limit,
+            search=search,
+            role=role,
+            source=source,
+            memory_kind=memory_kind,
+            category=category,
+        )
 
     def delete_assistant_memory_entry(self, memory_id: int) -> Dict[str, Any]:
-        try:
-            clean_id = int(memory_id)
-        except Exception as exc:
-            raise ValueError("memory_id must be an integer") from exc
-        if clean_id <= 0:
-            raise ValueError("memory_id must be a positive integer")
-        if not self._assistant_memory_enabled:
-            return {"deleted": False, "memory_id": clean_id, "persistent": False}
-
-        session = get_sync_session()
-        try:
-            deleted = (
-                session.query(AssistantMemory)
-                .filter(
-                    AssistantMemory.user_key == self._assistant_memory_user,
-                    AssistantMemory.id == clean_id,
-                )
-                .delete(synchronize_session=False)
-            )
-            session.commit()
-        except Exception as exc:
-            session.rollback()
-            self._assistant_memory_enabled = False
-            self._append_activity(f"Assistant memory delete failed: {exc}", level="error")
-            return {"deleted": False, "memory_id": clean_id, "persistent": False}
-        finally:
-            session.close()
-
-        if deleted:
-            with self._assistant_memory_cache_lock:
-                self._assistant_memory_cache = [
-                    row for row in self._assistant_memory_cache if int(row.get("id") or -1) != clean_id
-                ]
-            self._delete_semantic_memory_entry_async(clean_id)
-            self._refresh_last_assistant_response_from_cache()
-            self._append_activity(f"Assistant memory entry deleted: #{clean_id}")
-        else:
-            self._append_activity(f"Assistant memory entry not found: #{clean_id}")
-        return {"deleted": bool(deleted), "memory_id": clean_id, "persistent": True}
+        return self._memory_service.delete_assistant_memory_entry(memory_id)
 
     def clear_assistant_memory(self) -> Dict[str, Any]:
-        if not self._assistant_memory_enabled:
-            with self._assistant_memory_cache_lock:
-                self._assistant_memory_cache = []
-            self._clear_semantic_memory_async()
-            self._assistant_last_summary_user_count = 0
-            with self._onboarding_profile_lock:
-                self._onboarding_profile = self._empty_onboarding_profile()
-                self._onboarding_completed = False
-            return {"cleared": True, "deleted_count": 0, "persistent": False}
-
-        session = get_sync_session()
-        try:
-            deleted_count = (
-                session.query(AssistantMemory)
-                .filter(AssistantMemory.user_key == self._assistant_memory_user)
-                .delete(synchronize_session=False)
-            )
-            session.commit()
-        except Exception as exc:
-            session.rollback()
-            self._assistant_memory_enabled = False
-            self._append_activity(f"Assistant memory clear failed: {exc}", level="error")
-            return {"cleared": False, "deleted_count": 0, "persistent": False}
-        finally:
-            session.close()
-
-        with self._assistant_memory_cache_lock:
-            self._assistant_memory_cache = []
-        with self._assistant_history_lock:
-            self._assistant_history = []
-        self._clear_semantic_memory_async()
-        self._assistant_last_summary_user_count = 0
-        with self._onboarding_profile_lock:
-            self._onboarding_profile = self._empty_onboarding_profile()
-            self._onboarding_completed = False
-        self._refresh_last_assistant_response_from_cache()
-        self._append_activity("All long-term assistant memory was deleted.")
-        return {"cleared": True, "deleted_count": int(deleted_count), "persistent": True}
+        return self._memory_service.clear_assistant_memory()
 
     def reset_assistant_session(self) -> Dict[str, Any]:
-        with self._assistant_history_lock:
-            self._assistant_history = []
-        self._last_assistant_response = ""
-        self._append_activity("Assistant session context cleared. Long-term memory preserved.")
-        return {"cleared": True, "memory_preserved": True}
+        return self._assistant_service.reset_assistant_session()
 
     def clear_assistant_context(self) -> Dict[str, Any]:
-        session_result = self.reset_assistant_session()
-        store_result = self.clear_assistant_memory()
-        return {
-            "cleared": bool(session_result.get("cleared")),
-            "store_cleared": bool(store_result.get("cleared") and store_result.get("persistent")),
-            "deleted_count": int(store_result.get("deleted_count", 0)),
-        }
+        return self._assistant_service.clear_assistant_context()
 
     def capture_memory_from_chat(self, prompt: str, persona_role: Optional[str] = None) -> Dict[str, Any]:
-        clean_prompt = (prompt or "").strip()
-        if not clean_prompt:
-            raise ValueError("Prompt is required.")
-        role_hint = str(persona_role or "").strip().lower()
-        if role_hint not in ("therapist", "friend", "coach", "assistant", ""):
-            role_hint = "assistant"
-        guidance = ""
-        if role_hint == "therapist":
-            guidance = "Categories: wellbeing, triggers, coping, goals."
-        elif role_hint == "friend":
-            guidance = "Categories: preferences, hobbies, favorites, routines."
-        elif role_hint == "coach":
-            guidance = "Categories: skills, goals, progress, plans."
-        else:
-            guidance = "Categories: preferences, bio, work, goals."
-        system_context = (
-            "Extract structured, concise facts about the USER from the given message.\n"
-            "Return ONLY JSON array: [{\"content\":\"...\",\"categories\":[\"...\"],\"importance\":1-3}].\n"
-            "Keep each fact short (<=160 chars). "
-            + (
-                "Include all details; local-only second brain. "
-                if self._assistant_memory_unrestricted
-                else "Avoid private secrets/credentials. "
-            )
-            + guidance
-        )
-        try:
-            chunks: List[str] = []
-            for chunk in self.local_llm.generate_response(
-                clean_prompt,
-                system_context=system_context,
-                history=None,
-                cancel_event=None,
-            ):
-                chunks.append(chunk)
-                if len("".join(chunks)) > 4000:
-                    break
-            raw = "".join(chunks).strip()
-        except Exception as exc:
-            return {"saved": 0, "error": str(exc)}
-        match = re.search(r"\[[\s\S]*\]", raw)
-        if not match and not self._assistant_memory_unrestricted:
-            return {"saved": 0, "error": "Model did not return JSON array."}
-        if not match and self._assistant_memory_unrestricted:
-            cats = self._categorize_text(clean_prompt) or ["profile"]
-            self._persist_assistant_memory(
-                role="system",
-                content=self._collapse_text(clean_prompt),
-                source="memory",
-                memory_kind="fact",
-                categories=cats,
-                importance=2,
-                summary_key="",
-            )
-            self._append_activity("Captured 1 raw memory fact from chat.", level="success")
-            self._emit("runtime_metrics", self.get_runtime_metrics())
-            return {"saved": 1, "facts": [{"content": clean_prompt, "categories": cats, "importance": 2}], "persona_role": role_hint or "assistant"}
-        snippet = match.group(0)
-        try:
-            data = json.loads(snippet)
-        except Exception as exc:
-            return {"saved": 0, "error": f"Invalid JSON: {exc}"}
-        if not isinstance(data, list):
-            return {"saved": 0, "error": "Expected a JSON array."}
-        saved = 0
-        facts: List[Dict[str, Any]] = []
-        for item in data:
-            if not isinstance(item, dict):
-                continue
-            content = str(item.get("content", "")).strip()
-            if not content:
-                continue
-            cats = item.get("categories", [])
-            categories = self._normalize_memory_categories(cats if isinstance(cats, list) else [])
-            try:
-                importance = int(item.get("importance", 1) or 1)
-            except Exception:
-                importance = 1
-            self._persist_assistant_memory(
-                role="system",
-                content=self._collapse_text(content),
-                source="memory",
-                memory_kind="fact",
-                categories=categories,
-                importance=max(0, importance),
-                summary_key="",
-            )
-            saved += 1
-            facts.append({"content": content, "categories": categories, "importance": max(0, importance)})
-        self._append_activity(f"Captured {saved} memory facts from chat.", level="success")
-        self._emit("runtime_metrics", self.get_runtime_metrics())
-        return {"saved": saved, "facts": facts, "persona_role": role_hint or "assistant"}
+        return self._memory_service.capture_memory_from_chat(prompt, persona_role=persona_role)
 
     def start_memory_session(self, persona_role: Optional[str] = None) -> Dict[str, Any]:
-        """Start an interactive memory learning session where AI asks questions."""
-        role_hint = str(persona_role or "friend").strip().lower()
-        if role_hint not in ("therapist", "friend", "coach"):
-            role_hint = "friend"
-        
-        # Generate initial questions based on persona
-        persona_prompts = {
-            "friend": "As a close friend, ask 3 warm, casual questions to learn about my personality, interests, and daily life. Make it feel natural like catching up.",
-            "therapist": "As a therapist, ask 3 gentle, supportive questions to understand my emotional well-being, stressors, and coping mechanisms. Keep it therapeutic and safe.",
-            "coach": "As a life coach, ask 3 focused questions about my goals, challenges, and progress. Make them action-oriented and motivating."
-        }
-        
-        system_context = (
-            "You are conducting a memory learning session. Return ONLY a JSON array with 3 questions: "
-            "[{\"question\":\"...\",\"category\":\"...\",\"why_asking\":\"...\"}]\n"
-            "Each question should be personal but respectful, with a category (personality, goals, wellbeing, etc.) and brief explanation of why you're asking."
-        )
-        
-        try:
-            chunks: List[str] = []
-            for chunk in self.local_llm.generate_response(
-                persona_prompts[role_hint],
-                system_context=system_context,
-                history=None,
-                cancel_event=None,
-            ):
-                chunks.append(chunk)
-                if len("".join(chunks)) > 2000:
-                    break
-            
-            raw = "".join(chunks).strip()
-            match = re.search(r"\[[\s\S]*\]", raw)
-            
-            if not match:
-                # Fallback questions if AI doesn't return proper JSON
-                fallback_questions = {
-                    "friend": [
-                        {"question": "What's something that always makes you smile, no matter how your day is going?", "category": "joy", "why_asking": "To understand what brings you happiness"},
-                        {"question": "When you have a completely free weekend, how do you usually like to spend it?", "category": "leisure", "why_asking": "To learn about your relaxation preferences"},
-                        {"question": "What's a small thing that people might not notice about you, but you wish they would?", "category": "personality", "why_asking": "To understand your self-perception"}
-                    ],
-                    "therapist": [
-                        {"question": "What helps you feel grounded when you're feeling overwhelmed or stressed?", "category": "coping", "why_asking": "To understand your stress management"},
-                        {"question": "Can you tell me about a time when you felt really proud of how you handled a difficult situation?", "category": "resilience", "why_asking": "To identify your strengths"},
-                        {"question": "What does self-care look like for you, and how often do you make time for it?", "category": "wellbeing", "why_asking": "To understand your self-care practices"}
-                    ],
-                    "coach": [
-                        {"question": "What's a goal you've been thinking about lately, and what's been holding you back from starting?", "category": "goals", "why_asking": "To identify potential obstacles"},
-                        {"question": "When you think about your future, what does success look like to you personally?", "category": "vision", "why_asking": "To understand your definition of success"},
-                        {"question": "What's one skill you'd love to develop, and why is it important to you?", "category": "growth", "why_asking": "To identify learning priorities"}
-                    ]
-                }
-                questions = fallback_questions[role_hint]
-            else:
-                try:
-                    questions = json.loads(match.group(0))
-                    if not isinstance(questions, list) or len(questions) != 3:
-                        questions = fallback_questions[role_hint]
-                except:
-                    questions = fallback_questions[role_hint]
-            
-            return {
-                "session_id": f"memory_session_{int(time.time())}",
-                "persona": role_hint,
-                "questions": questions,
-                "current_question": 0,
-                "status": "active"
-            }
-            
-        except Exception as exc:
-            return {"error": str(exc), "status": "failed"}
+        return self._memory_service.start_memory_session(persona_role=persona_role)
 
     def continue_memory_session(self, session_id: str, answer: str, current_question: int, persona_role: str) -> Dict[str, Any]:
-        """Continue the memory session with user's answer and get next question."""
-        if not answer.strip():
-            return {"error": "Answer is required", "status": "failed"}
-        
-        # First, capture the answer as memory
-        try:
-            # Extract facts from the answer
-            system_context = (
-                "Extract 1-2 key facts about the USER from this answer. Return ONLY JSON array: "
-                "[{\"content\":\"...\",\"categories\":[\"...\"],\"importance\":1-3}]\n"
-                "Keep facts concise (<=120 chars) and relevant to building a personal profile."
-            )
-            
-            chunks: List[str] = []
-            for chunk in self.local_llm.generate_response(
-                answer,
-                system_context=system_context,
-                history=None,
-                cancel_event=None,
-            ):
-                chunks.append(chunk)
-                if len("".join(chunks)) > 1000:
-                    break
-            
-            raw = "".join(chunks).strip()
-            match = re.search(r"\[[\s\S]*\]", raw)
-            
-            saved_facts = []
-            if match:
-                try:
-                    facts = json.loads(match.group(0))
-                    if isinstance(facts, list):
-                        for fact in facts:
-                            if isinstance(fact, dict) and fact.get("content"):
-                                content = str(fact["content"]).strip()
-                                if content:
-                                    categories = fact.get("categories", ["profile"])
-                                    importance = min(3, max(1, int(fact.get("importance", 2))))
-                                    
-                                    self._persist_assistant_memory(
-                                        role="user",
-                                        content=content,
-                                        source="memory_session",
-                                        memory_kind="fact",
-                                        categories=categories if isinstance(categories, list) else ["profile"],
-                                        importance=importance,
-                                        summary_key="",
-                                    )
-                                    saved_facts.append(content)
-                except:
-                    pass
-            
-            # If no facts extracted, save the whole answer
-            if not saved_facts and self._assistant_memory_unrestricted:
-                self._persist_assistant_memory(
-                    role="user",
-                    content=self._collapse_text(answer),
-                    source="memory_session",
-                    memory_kind="fact",
-                    categories=["profile"],
-                    importance=2,
-                    summary_key="",
-                )
-                saved_facts.append(answer[:120] + ("..." if len(answer) > 120 else ""))
-            
-            # Generate follow-up question based on the answer
-            followup_prompts = {
-                "friend": f"Based on this answer: \"{answer[:100]}...\", ask ONE natural follow-up question to learn more about them. Make it conversational and show genuine interest.",
-                "therapist": f"Given this response: \"{answer[:100]}...\", ask ONE gentle, supportive follow-up question that encourages deeper reflection and self-awareness.",
-                "coach": f"Based on this answer: \"{answer[:100]}...\", ask ONE targeted follow-up question that helps identify specific actions, timelines, or next steps."
-            }
-            
-            system_context = (
-                "Return ONLY JSON: {\"question\":\"...\",\"category\":\"...\",\"why_asking\":\"...\"}\n"
-                "Ask ONE thoughtful follow-up question based on their previous answer."
-            )
-            
-            chunks = []
-            for chunk in self.local_llm.generate_response(
-                followup_prompts[persona_role],
-                system_context=system_context,
-                history=None,
-                cancel_event=None,
-            ):
-                chunks.append(chunk)
-                if len("".join(chunks)) > 1500:
-                    break
-            
-            raw = "".join(chunks).strip()
-            match = re.search(r"\{[\s\S]*\}", raw)
-            
-            if match:
-                try:
-                    followup = json.loads(match.group(0))
-                    if isinstance(followup, dict) and followup.get("question"):
-                        return {
-                            "session_id": session_id,
-                            "persona": persona_role,
-                            "next_question": followup,
-                            "current_question": current_question + 1,
-                            "saved_facts": saved_facts,
-                            "status": "active"
-                        }
-                except:
-                    pass
-            
-            # Fallback follow-up if AI fails
-            fallback_followups = {
-                "friend": {"question": "That's really interesting! Can you tell me more about what makes that special to you?", "category": "deeper", "why_asking": "To understand personal significance"},
-                "therapist": {"question": "How does that experience influence the way you approach similar situations now?", "category": "reflection", "why_asking": "To understand learned patterns"},
-                "coach": {"question": "What would be the first small step you'd take to move forward with this?", "category": "action", "why_asking": "To identify concrete next steps"}
-            }
-            
-            return {
-                "session_id": session_id,
-                "persona": persona_role,
-                "next_question": fallback_followups[persona_role],
-                "current_question": current_question + 1,
-                "saved_facts": saved_facts,
-                "status": "active"
-            }
-            
-        except Exception as exc:
-            return {"error": str(exc), "status": "failed"}
+        return self._memory_service.continue_memory_session(
+            session_id=session_id,
+            answer=answer,
+            current_question=current_question,
+            persona_role=persona_role,
+        )
 
     def end_memory_session(self, session_id: str) -> Dict[str, Any]:
-        """End the memory session and return summary."""
-        return {
-            "session_id": session_id,
-            "status": "ended",
-            "message": "Memory learning session completed. I've learned valuable insights about you!"
-        }
+        return self._memory_service.end_memory_session(session_id)
 
     def interrupt_assistant(self) -> Dict[str, Any]:
-        with self._assistant_lock:
-            running = self._assistant_running
-        if not running:
-            return {"interrupted": False, "message": "Assistant is not running."}
-
-        self._assistant_cancel_event.set()
-        self.local_llm.cancel_active_stream()
-        self.cloud_llm.cancel_active_stream()
-        self._emit("assistant_interrupt_requested", {"requested": True})
-        self._append_activity("Assistant interruption requested.")
-        return {"interrupted": True}
+        return self._assistant_service.interrupt_assistant()
 
     def _get_assistant_history_snapshot(self) -> List[Dict[str, str]]:
         with self._assistant_history_lock:
@@ -2626,10 +2002,56 @@ class SecretaryService:
         num_predict = self._env_int_optional("OLLAMA_NUM_PREDICT")
         approx_tokens = float(len(response_text)) / 4.0
         if num_predict and approx_tokens >= (float(num_predict) * 0.9):
-            return True
+            return not re.search(r"[.!?][\"'\]\)]?\s*$", response_text)
         if len(response_text) >= 320 and not re.search(r"[.!?][\"'\]\)]?\\s*$", response_text):
             return True
         return False
+
+    @staticmethod
+    def _collapse_repeated_prefix(text: str) -> str:
+        raw = text or ""
+        if len(raw) < 260:
+            return raw
+        max_k = min(4000, len(raw) // 2)
+        for k in range(max_k, 200, -1):
+            if raw[:k] == raw[k : 2 * k]:
+                return raw[:k] + raw[2 * k :]
+        return raw
+
+    @staticmethod
+    def _merge_continuation(prev_text: str, continuation_text: str) -> str:
+        prev = (prev_text or "").rstrip()
+        cont = (continuation_text or "").lstrip()
+        if not cont:
+            return prev
+        if cont in prev and len(cont) >= 200:
+            return prev
+
+        max_prefix = min(len(prev), len(cont))
+        i = 0
+        while i < max_prefix and prev[i] == cont[i]:
+            i += 1
+        if i >= 200:
+            tail = cont[i:]
+            if not tail:
+                return prev
+            if prev and tail and not prev.endswith((" ", "\n")) and not tail.startswith((" ", "\n")):
+                return f"{prev} {tail}"
+            return f"{prev}{tail}"
+
+        max_overlap = min(len(prev), len(cont), 4000)
+        for k in range(max_overlap, 50, -1):
+            if prev.endswith(cont[:k]):
+                tail = cont[k:]
+                if not tail:
+                    return prev
+                if prev and tail and not prev.endswith((" ", "\n")) and not tail.startswith((" ", "\n")):
+                    return f"{prev} {tail}"
+                return f"{prev}{tail}"
+
+        if prev and not prev.endswith(("\n", " ")) and not cont.startswith(("\n", " ")):
+            return f"{prev}\n{cont}"
+        return f"{prev}{cont}"
 
     @staticmethod
     def _extract_memory_lines_from_context(memory_context: str) -> List[str]:
@@ -3548,7 +2970,7 @@ class SecretaryService:
     # ------------------------------------------------------------------
     # Assistant
     # ------------------------------------------------------------------
-    def _get_persona_manager(self, username: Optional[str] = None) -> PersonaManager:
+    def _get_persona_manager(self, username: Optional[str] = None) -> Any:
         target_username = (username or self._persona_username or "default").strip() or "default"
         username_changed = target_username != self._persona_username
         if self.persona_manager is None or username_changed:
@@ -3560,7 +2982,7 @@ class SecretaryService:
                     self._ensure_behavior_analyzer(manager=self.persona_manager)
         return self.persona_manager
 
-    def _ensure_behavior_analyzer(self, manager: Optional[PersonaManager] = None) -> None:
+    def _ensure_behavior_analyzer(self, manager: Optional[Any] = None) -> None:
         if BehaviorAnalyzer is None:
             return
         if self._behavior_analyzer is not None and self._behavior_analyzer.is_alive():
@@ -3676,239 +3098,43 @@ class SecretaryService:
             analyzer.add_window_event({"app_name": app_name, "timestamp": datetime.now().isoformat()})
 
     def _get_coqui_engine(self) -> Optional[Any]:
-        if self._tts_backend not in ("auto", "coqui"):
-            return None
-
-        with self._tts_engine_lock:
-            if self._coqui_engine is not None:
-                return self._coqui_engine
-            if self._coqui_init_attempted:
-                return None
-            self._coqui_init_attempted = True
-
-            try:
-                from TTS.api import TTS as CoquiTTS  # type: ignore
-            except Exception as exc:
-                self._append_activity(f"Coqui TTS unavailable: {exc}", level="warning")
-                return None
-
-            try:
-                self._coqui_engine = CoquiTTS(model_name=self._tts_coqui_model, progress_bar=False, gpu=False)
-            except Exception as exc:
-                self._append_activity(f"Coqui TTS init failed ({self._tts_coqui_model}): {exc}", level="warning")
-                self._coqui_engine = None
-                return None
-
-            self._append_activity(f"Coqui TTS ready ({self._tts_coqui_model}).", level="success")
-            return self._coqui_engine
+        return self._voice_service._get_coqui_engine()
 
     def _run_tts_process(self, cmd: List[str]) -> bool:
-        try:
-            process = subprocess.Popen(cmd)
-        except Exception:
-            return False
-        with self._tts_process_lock:
-            self._tts_process = process
-        try:
-            process.wait()
-        finally:
-            with self._tts_process_lock:
-                if self._tts_process is process:
-                    self._tts_process = None
-        return True
+        return self._voice_service._run_tts_process(cmd)
 
     def _play_audio_file(self, path: str) -> bool:
-        if not path:
-            return False
-
-        candidates: List[List[str]] = []
-        if shutil.which("afplay"):
-            candidates.append(["afplay", path])
-        if shutil.which("aplay"):
-            candidates.append(["aplay", path])
-        if shutil.which("paplay"):
-            candidates.append(["paplay", path])
-        if shutil.which("ffplay"):
-            candidates.append(["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", path])
-
-        for cmd in candidates:
-            try:
-                if self._run_tts_process(cmd):
-                    return True
-            except Exception:
-                continue
-        return False
+        return self._voice_service._play_audio_file(path)
 
     def _speak_with_system_tts(self, payload: str) -> bool:
-        if shutil.which("say"):
-            try:
-                return self._run_tts_process(["say", payload])
-            except Exception:
-                return False
-        if shutil.which("espeak"):
-            try:
-                return self._run_tts_process(["espeak", payload])
-            except Exception:
-                return False
-        return False
+        return self._voice_service._speak_with_system_tts(payload)
 
     def _speak_with_coqui_tts(self, payload: str) -> bool:
-        output_path = ""
-        try:
-            with tempfile.NamedTemporaryFile(prefix="secretary_tts_", suffix=".wav", delete=False) as handle:
-                output_path = handle.name
-
-            engine = self._get_coqui_engine()
-            if engine is None:
-                if not self._speak_with_coqui_cli(payload=payload, output_path=output_path):
-                    return False
-            else:
-                kwargs: Dict[str, Any] = {}
-                if self._tts_coqui_speaker:
-                    kwargs["speaker"] = self._tts_coqui_speaker
-                if self._tts_coqui_language:
-                    kwargs["language"] = self._tts_coqui_language
-
-                engine.tts_to_file(text=payload, file_path=output_path, **kwargs)
-
-            if self._play_audio_file(output_path):
-                return True
-
-            self._append_activity(
-                "Coqui generated audio but no compatible player was found; trying system TTS fallback.",
-                level="warning",
-            )
-            return False
-        except Exception as exc:
-            self._append_activity(f"Coqui speech generation failed: {exc}", level="warning")
-            return False
-        finally:
-            if output_path:
-                try:
-                    os.remove(output_path)
-                except Exception:
-                    pass
+        return self._voice_service._speak_with_coqui_tts(payload)
 
     def _speak_with_coqui_cli(self, payload: str, output_path: str) -> bool:
-        cli_path = self._tts_coqui_cli
-        if not cli_path:
-            return False
-        if not os.path.isfile(cli_path):
-            self._append_activity(f"Configured Coqui CLI not found: {cli_path}", level="warning")
-            return False
-
-        cmd = [
-            cli_path,
-            "--text",
-            payload,
-            "--model_name",
-            self._tts_coqui_model,
-            "--out_path",
-            output_path,
-        ]
-        if self._tts_coqui_speaker:
-            cmd.extend(["--speaker_idx", self._tts_coqui_speaker])
-        if self._tts_coqui_language:
-            cmd.extend(["--language_idx", self._tts_coqui_language])
-
-        try:
-            result = subprocess.run(cmd, check=False, capture_output=True, text=True)
-        except Exception as exc:
-            self._append_activity(f"Coqui CLI failed to run: {exc}", level="warning")
-            return False
-
-        if result.returncode != 0:
-            stderr = (result.stderr or "").strip()
-            self._append_activity(
-                f"Coqui CLI synthesis failed (code={result.returncode}): {stderr or 'unknown error'}",
-                level="warning",
-            )
-            return False
-        return True
+        return self._voice_service._speak_with_coqui_cli(payload, output_path)
 
     def _ensure_tts_worker(self) -> None:
-        if self._tts_worker_started:
-            return
-        self._tts_worker_started = True
-
-        def worker() -> None:
-            while True:
-                item = self._tts_queue.get()
-                if item is None:
-                    break
-                request_id, payload = item
-                if request_id != self._tts_request_id:
-                    continue
-                try:
-                    spoken = False
-                    if self._tts_backend in ("auto", "coqui"):
-                        spoken = self._speak_with_coqui_tts(payload)
-                    if not spoken and self._tts_backend in ("auto", "coqui", "system"):
-                        spoken = self._speak_with_system_tts(payload)
-                    if not spoken and self._tts_backend != "none":
-                        self._append_activity("No working TTS backend found for speech output.", level="warning")
-                except Exception as exc:
-                    self._append_activity(f"TTS failed: {exc}", level="error")
-
-        threading.Thread(target=worker, daemon=True).start()
+        self._voice_service._ensure_tts_worker()
 
     def _drain_tts_queue_locked(self) -> None:
-        while not self._tts_queue.empty():
-            try:
-                self._tts_queue.get_nowait()
-            except queue.Empty:
-                break
+        self._voice_service._drain_tts_queue_locked()
 
     def _stop_tts_playback(self) -> None:
-        with self._tts_queue_lock:
-            self._tts_request_id += 1
-            self._drain_tts_queue_locked()
-        process = None
-        with self._tts_process_lock:
-            process = self._tts_process
-        if process and process.poll() is None:
-            try:
-                process.terminate()
-                process.wait(timeout=1.0)
-            except Exception:
-                try:
-                    process.kill()
-                except Exception:
-                    pass
+        self._voice_service._stop_tts_playback()
 
     def _is_tts_active(self) -> bool:
-        with self._tts_process_lock:
-            process = self._tts_process
-        if process and process.poll() is None:
-            return True
-        with self._tts_queue_lock:
-            return not self._tts_queue.empty()
+        return self._voice_service._is_tts_active()
 
     def _handle_wake_detected(self) -> None:
-        self._stop_tts_playback()
-        self.interrupt_assistant()
+        self._voice_service._handle_wake_detected()
 
     def _speak_text_async(self, text: str, request_id: Optional[int] = None) -> None:
-        payload = (text or "").strip()
-        if not payload:
-            return
-        payload = payload[: self.TTS_MAX_CHARS]
-        self._ensure_tts_worker()
-        active_request_id = self._tts_request_id if request_id is None else int(request_id)
-        self._tts_queue.put((active_request_id, payload))
+        self._voice_service._speak_text_async(text, request_id=request_id)
 
     def _take_speech_chunk(self, buffer: str) -> Tuple[str, str]:
-        if not buffer:
-            return "", ""
-        if len(buffer) >= self.TTS_STREAM_MAX_CHARS:
-            chunk = buffer[: self.TTS_STREAM_MAX_CHARS]
-            return chunk.strip(), buffer[len(chunk) :].lstrip()
-        match = re.search(r"[.!?]\s", buffer)
-        if match and match.end() >= self.TTS_STREAM_MIN_CHARS:
-            end = match.end()
-            chunk = buffer[:end]
-            return chunk.strip(), buffer[end:].lstrip()
-        return "", buffer
+        return self._voice_service._take_speech_chunk(buffer)
 
     def _run_assistant_request(
         self,
@@ -4333,10 +3559,17 @@ class SecretaryService:
                     continuation_history = list(history or [])
                     continuation_history.append({"role": "user", "content": prompt_for_llm})
                     continuation_history.append({"role": "assistant", "content": response_text})
-                prev_len = len(response_text)
+                prev_text = response_text
+                seed = prev_text[-420:] if len(prev_text) > 420 else prev_text
+                continuation_prompt = (
+                    "Continue the assistant response starting immediately after the following exact text.\n"
+                    "Do not repeat any part of it.\n"
+                    f"{seed}"
+                )
+                continuation_chunks: List[str] = []
                 try:
                     for chunk in selected_llm.generate_response(
-                        "Continue from where you left off. Do not repeat earlier text.",
+                        continuation_prompt,
                         system_context=cloud_system_context if selected_llm is self.cloud_llm else system_context,
                         history=continuation_history,
                         cancel_event=self._assistant_cancel_event,
@@ -4344,7 +3577,7 @@ class SecretaryService:
                         chunk_count += 1
                         if selected_llm is self.cloud_llm and placeholder_map:
                             chunk = self._restore_placeholders(chunk, placeholder_map)
-                        chunks.append(chunk)
+                        continuation_chunks.append(chunk)
                         self._emit(
                             "assistant_chunk",
                             {
@@ -4366,9 +3599,11 @@ class SecretaryService:
                 except GenerationInterrupted:
                     interrupted = True
                     break
-                response_text = "".join(chunks).strip()
-                if len(response_text) <= prev_len:
+                continuation_text = "".join(continuation_chunks).strip()
+                response_text = self._merge_continuation(prev_text, continuation_text)
+                if len(response_text) <= len(prev_text):
                     break
+                response_text = self._collapse_repeated_prefix(response_text)
 
         if self.event_bus is not None and response_text:
             try:
@@ -4387,6 +3622,7 @@ class SecretaryService:
             pass
 
         elapsed_ms = int((datetime.now() - started).total_seconds() * 1000)
+        response_text = self._collapse_repeated_prefix(response_text)
         self._last_assistant_response = response_text
         produced_tokens = float(max(1.0, len(response_text) / 4.0))
         elapsed_s = float(max(0.001, elapsed_ms / 1000.0))
@@ -4488,75 +3724,14 @@ class SecretaryService:
         request_id: Optional[str] = None,
         publish_user_event: bool = True,
     ) -> Dict[str, Any]:
-        clean_prompt = (prompt or "").strip()
-        if not clean_prompt:
-            raise ValueError("Prompt is required.")
-
-        resolved_use_persona = self._assistant_use_persona if use_persona is None else bool(use_persona)
-        resolved_persona_mode = (
-            self._assistant_persona_mode if persona_mode is None else normalize_persona_mode(persona_mode)
+        return self._assistant_service.ask_secretary(
+            prompt=prompt,
+            use_persona=use_persona,
+            persona_mode=persona_mode,
+            source=source,
+            request_id=request_id,
+            publish_user_event=publish_user_event,
         )
-        request_source = source if source in ("gui", "voice") else "gui"
-
-        with self._assistant_lock:
-            if self._assistant_running:
-                raise RuntimeError("Assistant is already generating a response.")
-            self._assistant_running = True
-        self._assistant_cancel_event.clear()
-
-        self._emit(
-            "assistant_status",
-            {
-                "running": True,
-                "request_id": request_id,
-                "source": request_source,
-            },
-        )
-
-        try:
-            result = self._run_assistant_request(
-                prompt=clean_prompt,
-                use_persona=resolved_use_persona,
-                persona_mode=resolved_persona_mode,
-                source=request_source,
-                request_id=request_id,
-                publish_user_event=publish_user_event,
-            )
-            prompt_used = result.get("prompt_used") or clean_prompt
-            self._append_assistant_history(
-                prompt_used,
-                result.get("response", ""),
-                source=request_source,
-            )
-            if result.get("interrupted"):
-                self._append_activity("Assistant generation interrupted.")
-            else:
-                self._append_activity("Assistant generated a response.", level="success")
-            return result
-        except Exception as exc:
-            self._append_activity(f"Assistant request failed: {exc}", level="error")
-            self._emit(
-                "assistant_error",
-                {
-                    "request_id": request_id,
-                    "source": request_source,
-                    "error": str(exc),
-                },
-            )
-            raise
-        finally:
-            with self._assistant_lock:
-                self._assistant_running = False
-            self._assistant_cancel_event.clear()
-            self._emit(
-                "assistant_status",
-                {
-                    "running": False,
-                    "request_id": request_id,
-                    "source": request_source,
-                },
-            )
-            self._drain_pending_voice_prompts()
 
     # ------------------------------------------------------------------
     # Voice
@@ -4566,17 +3741,7 @@ class SecretaryService:
         auto_send: Optional[bool] = None,
         speak_reply: Optional[bool] = None,
     ) -> Dict[str, Any]:
-        if auto_send is not None:
-            self._voice_auto_send = bool(auto_send)
-        if speak_reply is not None:
-            self._voice_speak_reply = bool(speak_reply)
-        with self._pending_voice_lock:
-            pending_count = len(self._pending_voice_prompts)
-        return {
-            "auto_send": self._voice_auto_send,
-            "speak_reply": self._voice_speak_reply,
-            "pending_count": pending_count,
-        }
+        return self._voice_service.set_voice_options(auto_send=auto_send, speak_reply=speak_reply)
 
     def start_voice_interaction(
         self,
@@ -4588,340 +3753,45 @@ class SecretaryService:
         auto_send: Optional[bool] = None,
         speak_reply: Optional[bool] = None,
     ) -> Dict[str, Any]:
-        if self._voice_running:
-            return {"started": False, "message": "Voice engine already running."}
-        if DragonEar is None:
-            err = DRAGONEAR_IMPORT_ERROR or "DragonEar dependencies are unavailable."
-            raise RuntimeError(str(err))
-
-        resolved_open_mic = bool(open_mic) if open_mic is not None else False
-        if resolved_open_mic and auto_send is None:
-            auto_send = True
-        if resolved_open_mic and speak_reply is None:
-            speak_reply = True
-        self.set_voice_options(auto_send=auto_send, speak_reply=speak_reply)
-
-        clean_wake_word = (wake_word or "porcupine").strip() or "porcupine"
-        clean_model_size = (model_size or "small.en").strip() or "small.en"
-        raw_key = porcupine_key or os.getenv("PORCUPINE_KEY", "")
-        clean_key = "".join(raw_key.split())
-
-        if not resolved_open_mic:
-            if not clean_key:
-                raise RuntimeError("Picovoice access key is required.")
-            if not re.fullmatch(r"[A-Za-z0-9_\-+=/.]{20,}", clean_key):
-                raise RuntimeError(
-                    "Invalid Picovoice key format. Paste only the raw key string from Picovoice Console."
-                )
-
-        self._voice_status = "Starting DragonEar..."
-        self._emit("voice_status", {"status": self._voice_status})
-
-        def _status_callback(text: str) -> None:
-            self._voice_status = text
-            self._emit("voice_status", {"status": text})
-
-        ear = DragonEar(
-            wake_word=clean_wake_word,
-            callback=self._on_voice_transcript_from_thread,
-            wake_callback=self._handle_wake_detected,
-            barge_in=not resolved_open_mic,
-            barge_in_check=self._is_tts_active,
-            barge_in_frames=8,
-            barge_in_cooldown=2.5,
-            barge_in_level=1.8,
-            barge_in_min_level=900.0,
-            wake_sensitivity=self._voice_wake_sensitivity,
+        return self._voice_service.start_voice_interaction(
+            wake_word=wake_word,
+            model_size=model_size,
             device_index=device_index,
-            model_size=clean_model_size,
-            porcupine_key=clean_key if not resolved_open_mic else None,
-            listen_mode="open_mic" if resolved_open_mic else "wake_word",
-            silence_threshold=300 if resolved_open_mic else 500,
-            silence_duration=0.8 if resolved_open_mic else 1.5,
-            status_callback=_status_callback,
+            porcupine_key=porcupine_key,
+            open_mic=open_mic,
+            auto_send=auto_send,
+            speak_reply=speak_reply,
         )
-        ear.validate_input_device()
-        ear.start()
-
-        self.voice_agent = ear
-        self._voice_running = True
-        if resolved_open_mic:
-            self._voice_status = f"Open mic listening [{clean_model_size}]"
-        else:
-            self._voice_status = f"Listening for '{clean_wake_word}' [{clean_model_size}]"
-        self._emit("voice_started", {"wake_word": clean_wake_word, "model_size": clean_model_size})
-        self._emit("voice_status", {"status": self._voice_status})
-        self._append_activity("Voice engine started.", level="success")
-        if self._voice_announce_on_start:
-            self._speak_text_async(self._voice_activation_message)
-
-        return {
-            "started": True,
-            "wake_word": clean_wake_word,
-            "model_size": clean_model_size,
-            "device_index": device_index,
-            "status": self._voice_status,
-        }
 
     def stop_voice_interaction(self) -> Dict[str, Any]:
-        if not self._voice_running or self.voice_agent is None:
-            self._voice_status = "Voice idle"
-            self._emit("voice_status", {"status": self._voice_status})
-            return {"stopped": False, "message": "Voice engine is not running."}
-
-        agent = self.voice_agent
-        self.voice_agent = None
-        self._voice_running = False
-        self._voice_status = "Stopping voice engine..."
-        self._emit("voice_status", {"status": self._voice_status})
-
-        try:
-            agent.stop()
-            agent.join(timeout=2.0)
-        except Exception as exc:
-            self._voice_status = "Voice stop failed"
-            self._append_activity(f"Voice stop failed: {exc}", level="error")
-            self._emit("voice_error", {"error": str(exc)})
-            self._emit("voice_status", {"status": self._voice_status})
-            raise
-
-        self._voice_status = "Voice idle"
-        self._emit("voice_status", {"status": self._voice_status})
-        self._emit("voice_stopped", {"stopped": True})
-        self._append_activity("Voice engine stopped.", level="success")
-        return {"stopped": True}
+        return self._voice_service.stop_voice_interaction()
 
     def list_audio_devices(self) -> Dict[str, Any]:
-        try:
-            import pyaudio
-        except Exception as exc:
-            raise RuntimeError("PyAudio is not installed.") from exc
-
-        pa = pyaudio.PyAudio()
-        try:
-            devices: List[str] = []
-            for idx in range(pa.get_device_count()):
-                info = pa.get_device_info_by_index(idx)
-                if info.get("maxInputChannels", 0) > 0:
-                    devices.append(f"[{idx}] {info.get('name', 'Unknown')}")
-        finally:
-            pa.terminate()
-
-        self._emit("audio_devices", {"devices": devices})
-        if devices:
-            self._append_activity("Audio devices loaded.", level="success")
-        else:
-            self._append_activity("No audio input devices found.", level="error")
-        return {"devices": devices}
+        return self._voice_service.list_audio_devices()
 
     def _on_voice_transcript_from_thread(self, transcript: str) -> None:
-        self._handle_voice_transcript(transcript)
+        self._voice_service._on_voice_transcript_from_thread(transcript)
 
     def _handle_voice_transcript(self, transcript: str) -> None:
-        text = (transcript or "").strip()
-        if not text:
-            return
-
-        self._voice_status = "Transcript received"
-        self._emit("voice_status", {"status": self._voice_status})
-        self._emit(
-            "voice_transcript",
-            {
-                "timestamp": datetime.now().strftime("%H:%M:%S"),
-                "text": text,
-            },
-        )
-        self._append_activity("Voice transcript captured.", level="success")
-
-        if self.event_bus is not None:
-            self.event_bus.publish("USER_SPOKE", {"text": text, "source": "voice"})
-
-        if self._voice_auto_send:
-            self._enqueue_voice_prompt(text)
+        self._voice_service._handle_voice_transcript(transcript)
 
     def _enqueue_voice_prompt(self, prompt: str) -> None:
-        with self._assistant_lock:
-            assistant_busy = self._assistant_running
-
-        if assistant_busy:
-            with self._pending_voice_lock:
-                self._pending_voice_prompts.append(prompt)
-                pending_count = len(self._pending_voice_prompts)
-            self._emit("voice_pending", {"pending_count": pending_count})
-            self._voice_status = "Assistant busy. Transcript queued."
-            self._emit("voice_status", {"status": self._voice_status})
-            return
-
-        self._run_voice_prompt_async(prompt)
+        self._voice_service._enqueue_voice_prompt(prompt)
 
     def _drain_pending_voice_prompts(self) -> None:
-        with self._assistant_lock:
-            if self._assistant_running:
-                return
-
-        next_prompt: Optional[str] = None
-        with self._pending_voice_lock:
-            if self._pending_voice_prompts:
-                next_prompt = self._pending_voice_prompts.pop(0)
-            pending_count = len(self._pending_voice_prompts)
-        self._emit("voice_pending", {"pending_count": pending_count})
-
-        if next_prompt:
-            self._run_voice_prompt_async(next_prompt)
+        self._voice_service._drain_pending_voice_prompts()
 
     def _run_voice_prompt_async(self, prompt: str) -> None:
-        def worker() -> None:
-            try:
-                self.ask_secretary(
-                    prompt=prompt,
-                    use_persona=None,
-                    source="voice",
-                    request_id=None,
-                    publish_user_event=False,
-                )
-                self._voice_status = "Voice prompt handled"
-                self._emit("voice_status", {"status": self._voice_status})
-            except Exception as exc:
-                self._voice_status = "Voice prompt failed"
-                self._emit("voice_status", {"status": self._voice_status})
-                self._emit("voice_error", {"error": str(exc)})
-
-        threading.Thread(target=worker, daemon=True).start()
+        self._voice_service._run_voice_prompt_async(prompt)
 
     # ------------------------------------------------------------------
     # Automation
     # ------------------------------------------------------------------
     def _get_dispatcher(self) -> ActionDispatcher:
-        if self.dispatcher is None:
-            self.dispatcher = ActionDispatcher()
-        return self.dispatcher
+        return self._automation_service._get_dispatcher()
 
     def run_automation(self, action_name: str, command: Dict[str, Any], agent: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        if not isinstance(command, dict):
-            raise ValueError("Automation command must be an object.")
-
-        dispatcher = self._get_dispatcher()
-        prior_mode = getattr(dispatcher.governor, "mode", None)
-        try:
-            # Permission enforcement: block tools not allowed by agent
-            if isinstance(agent, dict):
-                requested_tool = str(command.get("tool", "") or "").strip()
-                requested_action = str(command.get("action", "") or "").strip()
-                perms = list(agent.get("permissions", []) or agent.get("tools", []) or [])
-                if perms:
-                    # Map actions to permissions
-                    perm_map = {
-                        "browser": "browser",
-                        "open_app": "desktop",
-                        "desktop": "desktop",
-                        "n8n": "network",
-                        "skill": "skill",
-                        "shell": "terminal",
-                        "terminal": "terminal",
-                        "filesystem": "files",
-                        "file": "files",
-                        "messages": "messages",
-                    }
-                    required = perm_map.get(requested_tool or "", requested_tool or "")
-                    if required not in perms:
-                        return {
-                            "action_name": action_name,
-                            "result": f"Denied by permissions: requires '{required}'",
-                            "success": False,
-                            "error": f"Permission '{required}' not granted",
-                        }
-            if isinstance(agent, dict):
-                policies = agent.get("policies") or {}
-                if isinstance(policies, dict):
-                    mode = str(policies.get("approval_mode", "") or "").strip().lower()
-                    if mode:
-                        try:
-                            dispatcher.governor.mode = mode
-                        except Exception:
-                            pass
-                    if policies.get("risk_threshold") is not None:
-                        try:
-                            set_threshold_override(float(policies.get("risk_threshold")))
-                        except Exception:
-                            try:
-                                set_threshold_override(policies.get("risk_threshold"))
-                            except Exception:
-                                pass
-            result = dispatcher.dispatch(command)
-        finally:
-            try:
-                clear_threshold_override()
-            except Exception:
-                pass
-            if prior_mode is not None:
-                try:
-                    dispatcher.governor.mode = prior_mode
-                except Exception:
-                    pass
-        if self.event_bus is not None:
-            self.event_bus.publish(
-                "ACTION_EXECUTED",
-                {"command": command, "result": result, "source": "electron"},
-            )
-
-        result_str = str(result or "")
-        lowered = result_str.lower()
-        success = "error" not in lowered and "failed" not in lowered and "denied" not in lowered and "unknown" not in lowered
-        try:
-            tool = str(command.get("tool", "") or "desktop").strip()
-            action = str(command.get("action", "")).strip()
-            params = command.get("params")
-            if params is None:
-                params = command.get("arguments", {}) or {}
-            if success and tool == "desktop" and action == "play_music":
-                ok = dispatcher.desktop.verify_music_playing(
-                    application=params.get("application"),
-                    playlist=params.get("playlist"),
-                    query=params.get("query"),
-                )
-                if ok:
-                    result_str = result_str.rstrip() + " Verified."
-                else:
-                    result_str = result_str.rstrip() + " Verification failed."
-                    success = False
-        except Exception:
-            pass
-        if success:
-            self._append_activity(f"{action_name}: {result_str}", level="success")
-        else:
-            self._append_activity(f"{action_name} failed: {result_str}", level="error")
-            if "unknown" in lowered:
-                fallback = self._ai_workaround_for_command(command)
-                if fallback.get("success") and isinstance(fallback.get("command"), dict):
-                    next_cmd = fallback["command"]
-                    next_result = self._get_dispatcher().dispatch(next_cmd)
-                    next_lowered = str(next_result or "").lower()
-                    next_success = "error" not in next_lowered and "failed" not in next_lowered and "denied" not in next_lowered and "unknown" not in next_lowered
-                    payload = {
-                        "action_name": action_name,
-                        "result": str(next_result or ""),
-                        "success": next_success,
-                        "command": next_cmd,
-                        "source": fallback.get("source"),
-                    }
-                    self._emit("automation_result", payload)
-                    try:
-                        self._adapt_persona_from_automation_payload(payload)
-                    except Exception:
-                        pass
-                    return payload
-
-        payload = {
-            "action_name": action_name,
-            "result": result_str,
-            "success": success,
-        }
-        self._emit("automation_result", payload)
-        try:
-            self._adapt_persona_from_automation_payload(payload)
-        except Exception:
-            pass
-        return payload
+        return self._automation_service.run_automation(action_name=action_name, command=command, agent=agent)
 
     @staticmethod
     def _command_label(command: Dict[str, Any]) -> str:
@@ -5275,246 +4145,14 @@ class SecretaryService:
         agent: Optional[Dict[str, Any]] = None,
         approved_plan_actions: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
-        # ── Phase 2: Observe-Act Agent Loop for complex tasks ──
-        # MUST run BEFORE quick interceptors.  Complex multi-step prompts
-        # (e.g. "open spotify and search for piano playlist and play it")
-        # would otherwise be swallowed by the regex-based quick paths which
-        # only execute the first verb ("open spotify") and ignore the rest.
-        _complex = TASK_AGENT_AVAILABLE and (agent is not None or is_complex_task(prompt))
-        self._append_activity(
-            f"[run_automation_from_prompt] is_complex={_complex}, prompt={prompt[:100]!r}",
-            level="info",
+        return self._automation_service.run_automation_from_prompt(
+            prompt=prompt,
+            agent=agent,
+            approved_plan_actions=approved_plan_actions,
         )
-        if _complex and isinstance(approved_plan_actions, list):
-            plan_actions = [dict(step) for step in approved_plan_actions if isinstance(step, dict)]
-            if plan_actions:
-                if any(str(step.get("action", "") or "").strip().lower() == "assistant.respond" for step in plan_actions):
-                    return self._run_agent_assistant_fallback(
-                        prompt=prompt,
-                        agent=agent,
-                        reason="approved_plan_requires_assistant",
-                    )
-                try:
-                    self._append_activity(
-                        f"[run_automation_from_prompt] executing approved plan ({len(plan_actions)} steps)",
-                        level="info",
-                    )
-                except Exception:
-                    pass
-                try:
-                    planned_result = self._execute_plan_actions(goal=prompt, plan_actions=plan_actions, agent=agent)
-                except Exception as exc:
-                    planned_result = {"success": False, "error": str(exc), "steps": [], "source": "approved_plan"}
-                planned_result["source"] = "approved_plan"
-                return planned_result
-        # Procedure replay shortcut: skip planning if a stored procedure exists
-        if _complex and PROCEDURE_MEMORY_AVAILABLE and ProcedureMemory is not None:
-            try:
-                proc = ProcedureMemory()
-                def _exec(cmd: Dict[str, Any]) -> str:
-                    r = self.run_automation(action_name="Procedure step", command=cmd, agent=agent)
-                    return str(r.get("result") or "")
-                replay = proc.generalize_and_replay(goal=prompt, action_executor=_exec, event_emitter=lambda e, d: None)
-            except Exception:
-                replay = None
-            if replay and replay.success:
-                payload = {
-                    "success": True,
-                    "result": f"Replayed learned procedure: {replay.message}",
-                    "steps": [],
-                    "source": "procedure_replay",
-                }
-                return payload
-        if _complex:
-            try:
-                steps = self._decompose_goal_to_subtasks(prompt)
-            except Exception:
-                steps = []
-            if isinstance(steps, list) and len(steps) >= 2:
-                try:
-                    self._append_activity(
-                        "[run_automation_from_prompt] executing decomposed subtasks",
-                        level="info",
-                    )
-                except Exception:
-                    pass
-                try:
-                    decomp_result = self._run_decomposed_goal(prompt, steps)
-                except Exception as exc:
-                    decomp_result = {"success": False, "error": str(exc), "steps": [], "source": "goal_decomposer"}
-                if decomp_result.get("success") or len(decomp_result.get("steps") or []) > 0:
-                    return decomp_result
-        if _complex:
-            try:
-                plan_actions = self._generate_plan_actions(prompt, agent)
-            except Exception:
-                plan_actions = []
-            if plan_actions:
-                try:
-                    self._append_activity(
-                        "[run_automation_from_prompt] executing planned steps",
-                        level="info",
-                    )
-                except Exception:
-                    pass
-                try:
-                    planned_result = self._execute_plan_actions(goal=prompt, plan_actions=plan_actions, agent=agent)
-                except Exception as exc:
-                    planned_result = {"success": False, "error": str(exc), "steps": [], "source": "planner_executor"}
-                if planned_result.get("success") or len(planned_result.get("steps") or []) > 0:
-                    try:
-                        self._append_activity(
-                            f"[run_automation_from_prompt] planner executor returned success={planned_result.get('success')}",
-                            level="info",
-                        )
-                    except Exception:
-                        pass
-                    return planned_result
-        if _complex:
-            try:
-                self._append_activity(
-                    "[run_automation_from_prompt] dispatching to _run_task_agent (agent loop)",
-                    level="info",
-                )
-                agent_result = self._run_task_agent(prompt, agent=agent)
-                if agent_result is not None:
-                    if agent is not None and (not agent_result.get("success")) and not (agent_result.get("steps") or []):
-                        return self._run_agent_assistant_fallback(
-                            prompt=prompt,
-                            agent=agent,
-                            reason="task_agent_unavailable_for_goal",
-                        )
-                    self._append_activity(
-                        f"[run_automation_from_prompt] agent returned success={agent_result.get('success')}",
-                        level="info",
-                    )
-                    return agent_result
-                # Agent returned None → fall through to legacy quick paths
-                self._append_activity(
-                    "[run_automation_from_prompt] agent returned None — falling through to legacy",
-                    level="warning",
-                )
-            except Exception as exc:
-                self._append_activity(
-                    f"[run_automation_from_prompt] agent error, falling back to legacy: {exc}",
-                    level="warning",
-                )
-
-        quick_sequence = self._quick_automation_sequence(prompt)
-        if quick_sequence is not None:
-            self._append_activity(
-                f"[run_automation_from_prompt] quick_sequence matched ({len(quick_sequence)} cmds)",
-                level="info",
-            )
-            return self._execute_automation_sequence(
-                action_name="Quick automation sequence",
-                commands=quick_sequence,
-                source="quick_sequence",
-                goal=prompt,
-                agent=agent,
-            )
-
-        # Prioritize quick commands for screenshot requests to ensure Desktop path works reliably
-        quick_command = self._quick_automation_command(prompt)
-        if quick_command is not None:
-            self._append_activity(
-                f"[run_automation_from_prompt] quick_command matched: {json.dumps(quick_command)[:120]}",
-                level="info",
-            )
-            try:
-                return self.run_automation(action_name="Quick automation", command=quick_command, agent=agent)
-            except Exception:
-                pass
-
-        # Fall back to LLM for other commands
-        self._append_activity(
-            "[run_automation_from_prompt] no quick match — falling back to LLM-generated command",
-            level="info",
-        )
-        generated = self.generate_automation_command(prompt=prompt)
-        if generated.get("success") and isinstance(generated.get("command"), dict):
-            command = generated["command"]
-            try:
-                command = self._augment_automation_command_from_prompt(prompt, command)
-            except Exception:
-                pass
-            result = self.run_automation(action_name=generated.get("action_name", "Automation action"), command=command, agent=agent)
-            result["command"] = command
-            result["source"] = generated.get("source")
-            try:
-                self._maybe_learn_template(prompt, command)
-            except Exception:
-                pass
-            return result
-
-        workaround = self._generate_automation_workaround_sequence(prompt=prompt)
-        if workaround.get("success") and isinstance(workaround.get("commands"), list):
-            commands = workaround.get("commands") or []
-            sequence_result = self._execute_automation_sequence(
-                action_name="Automation workaround sequence",
-                commands=commands,
-                source=str(workaround.get("source", "workaround")),
-                goal=prompt,
-                agent=agent,
-            )
-            sequence_result["commands"] = commands
-            sequence_result["source"] = workaround.get("source", "workaround")
-            if workaround.get("notes"):
-                sequence_result["notes"] = workaround.get("notes")
-            return sequence_result
-
-        generated_clarifications = generated.get("clarifications") or []
-        workaround_clarifications = workaround.get("clarifications") or []
-        merged_clarifications: List[str] = []
-        for item in list(generated_clarifications) + list(workaround_clarifications):
-            text = str(item or "").strip()
-            if text and text not in merged_clarifications:
-                merged_clarifications.append(text)
-
-        if agent is not None:
-            return self._run_agent_assistant_fallback(
-                prompt=prompt,
-                agent=agent,
-                reason="automation_path_could_not_handle_goal",
-            )
-
-        return {
-            "success": False,
-            "command": generated.get("command"),
-            "source": workaround.get("source") or generated.get("source"),
-            "clarifications": merged_clarifications,
-            "error": workaround.get("error")
-            or generated.get("error")
-            or "Unable to generate a valid automation command.",
-        }
 
     def set_automation_policy(self, approval_mode: Optional[str] = None, risk_threshold: Optional[float] = None) -> Dict[str, Any]:
-        result: Dict[str, Any] = {}
-        try:
-            import os
-            if approval_mode is not None:
-                mode = str(approval_mode).strip().lower()
-                os.environ["AUTOMATION_APPROVAL_MODE"] = mode
-                dispatcher = self._get_dispatcher()
-                try:
-                    dispatcher.governor.mode = mode
-                except Exception:
-                    pass
-                result["approval_mode"] = mode
-            if risk_threshold is not None:
-                try:
-                    threshold_str = str(float(risk_threshold))
-                except Exception:
-                    threshold_str = str(risk_threshold)
-                os.environ["AUTOMATION_RISK_THRESHOLD"] = threshold_str
-                result["risk_threshold"] = float(os.getenv("AUTOMATION_RISK_THRESHOLD", threshold_str))
-            if result:
-                self._append_activity("Automation policy updated.", level="info")
-                self._emit("runtime_metrics", self.get_runtime_metrics())
-        except Exception as exc:
-            self._append_activity(f"Automation policy update failed: {exc}", level="error")
-            return {"error": str(exc)}
-        return result
+        return self._automation_service.set_automation_policy(approval_mode=approval_mode, risk_threshold=risk_threshold)
 
     def get_cache_stats(self) -> Dict[str, Any]:
         stats: Dict[str, Any] = {}
@@ -6226,62 +4864,6 @@ class SecretaryService:
             pass
         return payload
 
-    def generate_automation_command(self, prompt: str) -> Dict[str, Any]:
-        clean_prompt = (prompt or "").strip()
-        if not clean_prompt:
-            raise ValueError("Prompt is required.")
-        system_context = (
-            "Return only a JSON object for a single automation command. "
-            "Fields: tool, action, and params (or arguments). "
-            "Allowed tools: open_app, browser, desktop. "
-            "Do not include commentary or markdown."
-        )
-        text = ""
-        try:
-            chunks: List[str] = []
-            for chunk in self.ollama.generate_response(clean_prompt, system_context=system_context):
-                chunks.append(chunk)
-                if len("".join(chunks)) > 1200:
-                    break
-            text = "".join(chunks).strip()
-        except Exception as exc:
-            error = str(exc)
-            return {
-                "success": False,
-                "command": None,
-                "source": "ollama",
-                "clarifications": [
-                    "Provide the tool (open_app, browser, or desktop).",
-                    "Specify action and required parameters."
-                ],
-                "error": error or "LLM generation failed.",
-            }
-        import re, json
-        match = re.search(r"\{[\s\S]*\}", text or "")
-        command = None
-        if match:
-            try:
-                command = json.loads(match.group(0))
-            except Exception:
-                command = None
-        if isinstance(command, dict):
-            tool = str(command.get("tool", "")).strip()
-            action = str(command.get("action", "")).strip()
-            params = command.get("params") or command.get("arguments") or {}
-            if isinstance(params, dict) and tool:
-                return {"success": True, "command": command, "source": "ollama", "clarifications": []}
-        clarifications = [
-            "What kind of action do you want: open app, open URL, search, click, extract, type, hotkey, screenshot, or open file?",
-            "Provide the exact target (app name, URL, selector, text, coordinates, key combo, or file path).",
-        ]
-        return {
-            "success": False,
-            "command": command if isinstance(command, dict) else None,
-            "source": "ollama",
-            "clarifications": clarifications,
-            "error": "Unable to generate a valid automation command.",
-        }
-
     def _adapt_persona_from_prompt(self, prompt: str, response: str, source: str) -> None:
         lowered = (prompt or "").lower()
         if any(k in lowered for k in ("be concise", "short answer", "brief")):
@@ -6500,8 +5082,7 @@ class SecretaryService:
             return None
 
     def list_agents(self) -> Dict[str, Any]:
-        items = [a.to_dict() for a in self._agent_manager.list()]
-        return {"agents": items, "count": len(items)}
+        return self._automation_service.list_agents()
 
     def save_agent(self, agent_data: Dict[str, Any]) -> Dict[str, Any]:
         existing = self._agent_manager.get(str(agent_data.get("id", "") or ""))
@@ -6523,33 +5104,25 @@ class SecretaryService:
         return {"saved": True, "agent": agent.to_dict()}
 
     def delete_agent(self, agent_id: str) -> Dict[str, Any]:
-        ok = self._agent_manager.delete(agent_id)
-        self._agent_manager.persist()
-        return {"deleted": bool(ok)}
+        return self._automation_service.delete_agent(agent_id)
 
     def reorder_agents(self, order_ids: List[str]) -> Dict[str, Any]:
-        self._agent_manager.reorder(order_ids)
-        self._agent_manager.persist()
-        return {"reordered": True, "count": len(self._agent_manager.list())}
+        return self._automation_service.reorder_agents(order_ids)
 
     def list_tasks(self) -> Dict[str, Any]:
-        return {"tasks": self._agent_manager.list_tasks(), "paused": self._agent_manager.task_paused()}
+        return self._automation_service.list_tasks()
 
     def pause_tasks(self, paused: bool) -> Dict[str, Any]:
-        self._agent_manager.set_task_paused(bool(paused))
-        return {"paused": self._agent_manager.task_paused()}
+        return self._automation_service.pause_tasks(paused)
 
     def cancel_task(self, index: int) -> Dict[str, Any]:
-        ok = self._agent_manager.cancel_task(int(index))
-        return {"canceled": bool(ok)}
+        return self._automation_service.cancel_task(index)
 
     def update_task_priority(self, index: int, priority: int) -> Dict[str, Any]:
-        ok = self._agent_manager.update_task_priority(int(index), int(priority))
-        return {"updated": bool(ok)}
+        return self._automation_service.update_task_priority(index, priority)
 
     def retry_task(self, index: int) -> Dict[str, Any]:
-        ok = self._agent_manager.retry_task(int(index))
-        return {"retried": bool(ok)}
+        return self._automation_service.retry_task(index)
 
     def run_agent(
         self,
@@ -6558,207 +5131,15 @@ class SecretaryService:
         allowed_tools: Optional[List[str]] = None,
         approved_plan_actions: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
-        return self._agent_manager.run_agent(
+        return self._automation_service.run_agent(
             agent_id,
             prompt,
-            origin="manual",
             allowed_tools=allowed_tools,
             approved_plan_actions=approved_plan_actions,
         )
 
     def preview_agent_plan(self, agent_id: str, prompt: str) -> Dict[str, Any]:
-        task_agent_ready = bool(TASK_AGENT_AVAILABLE and TaskAgent is not None)
-        agent = self._agent_manager.get(agent_id)
-        if agent is None:
-            return {"success": False, "error": "Agent not found"}
-        effective_tools = self._effective_agent_tools(agent)
-        try:
-            dispatcher = self._get_dispatcher()
-        except Exception as exc:
-            dispatcher = None
-        def llm_generator(prompt_text: str, system_context: Optional[str] = None, format: Optional[str] = None) -> str:
-            chunks: List[str] = []
-            for chunk in self.ollama.generate_response(prompt_text, system_context=system_context, format=format):
-                chunks.append(chunk)
-                if len("".join(chunks)) > 4000:
-                    break
-            return "".join(chunks).strip()
-        if dispatcher is not None:
-            try:
-                dispatcher.set_llm_generator(llm_generator)
-            except Exception:
-                pass
-        desktop_controller = getattr(dispatcher, "desktop", None)
-        browser_state_provider = None
-        if dispatcher is not None and hasattr(dispatcher, "get_browser_state_summary"):
-            browser_state_provider = dispatcher.get_browser_state_summary
-        proc_memory = None
-        if PROCEDURE_MEMORY_AVAILABLE and ProcedureMemory is not None:
-            try:
-                proc_memory = ProcedureMemory()
-            except Exception:
-                proc_memory = None
-        approval_mode = None
-        cloud_pref = None
-        replan_limit_cfg = None
-        planning_enabled_cfg = None
-        risk_override: Optional[float] = None
-        try:
-            cfg = agent.builder_state if isinstance(agent.builder_state, dict) else {}
-            ta_cfg = (agent.to_dict().get("taskAgentConfig") if hasattr(agent, "to_dict") else None) or {}
-            if isinstance(ta_cfg, dict):
-                planning_mode = str(ta_cfg.get("planningMode", "") or "").strip().upper()
-                if planning_mode:
-                    planning_enabled_cfg = True
-                cloud_pref = str(ta_cfg.get("cloudPreference", "") or "").strip().lower() or None
-                use_cloud = ta_cfg.get("useCloud")
-                if use_cloud is False:
-                    cloud_pref = "avoid"
-                if ta_cfg.get("replanLimit") is not None:
-                    try:
-                        replan_limit_cfg = int(ta_cfg.get("replanLimit"))
-                    except Exception:
-                        pass
-            policies = agent.policies if isinstance(agent.policies, dict) else {}
-            approval_mode = str(policies.get("approval_mode", "") or "").strip().lower() or None
-            if policies.get("risk_threshold") is not None:
-                try:
-                    risk_override = float(policies.get("risk_threshold"))
-                except Exception:
-                    pass
-        except Exception:
-            pass
-
-        prior_mode = None
-        has_prior_mode = False
-        if dispatcher is not None:
-            try:
-                prior_mode = getattr(dispatcher.governor, "mode", None)
-                has_prior_mode = True
-            except Exception:
-                prior_mode = None
-                has_prior_mode = False
-
-        payload: Dict[str, Any] = {
-            "success": False,
-            "steps": [],
-            "plan_actions": [],
-            "source": "plan_preview",
-            "goal": str(prompt or "") or str(agent.goal or ""),
-            "error": "No executable plan could be generated.",
-        }
-        agent_snapshot = agent.to_dict()
-
-        try:
-            if approval_mode and dispatcher is not None:
-                try:
-                    dispatcher.governor.mode = approval_mode
-                except Exception:
-                    pass
-            if risk_override is not None:
-                try:
-                    set_threshold_override(risk_override)
-                except Exception:
-                    pass
-
-            combined_goal = str(prompt or "").strip() or str(agent.goal or "")
-            if not combined_goal:
-                payload["error"] = "Prompt or saved goal is required."
-                return payload
-
-            ctx = ""
-            cm = getattr(self, "_context_manager", None)
-            if cm is not None:
-                try:
-                    ctx = cm.get_context_text(goal=combined_goal, max_items=12)
-                except Exception:
-                    ctx = ""
-            if ctx:
-                combined_goal = f"{combined_goal}\n\nContext:\n{ctx}"
-
-            plan_actions: List[Dict[str, Any]] = []
-            if task_agent_ready:
-                try:
-                    agent_instance = TaskAgent(
-                        llm_generator=llm_generator,
-                        action_executor=lambda c: "",
-                        desktop_controller=desktop_controller,
-                        max_iterations=int(os.getenv("TASK_AGENT_MAX_ITERATIONS", "12")),
-                        step_delay=float(os.getenv("TASK_AGENT_STEP_DELAY", "1.0")),
-                        enable_vision=os.getenv("SECRETARY_VISION_ENABLED", "false").lower() in ("true", "1", "yes", "on"),
-                        browser_state_provider=browser_state_provider,
-                        governor=getattr(dispatcher, "governor", None),
-                        event_emitter=lambda e, d: None,
-                        procedure_memory=proc_memory,
-                        planning_enabled=planning_enabled_cfg,
-                        replan_limit=replan_limit_cfg,
-                        allowed_tools=effective_tools or None,
-                    )
-                    if cloud_pref == "avoid":
-                        try:
-                            setattr(agent_instance._cloud_planner, "can_use_cloud_planning", lambda estimated_tokens=1000: False)
-                        except Exception:
-                            pass
-                    st = agent_instance._observe()
-                    plan_actions = agent_instance._generate_plan(goal=combined_goal, state_text=st.to_prompt_context())
-                except Exception:
-                    plan_actions = []
-
-            plan_actions = self._normalize_document_plan_actions(
-                str(prompt or "") or str(agent.goal or ""),
-                plan_actions,
-                agent_like=agent,
-            )
-            executable_actions, _translated = self._extract_executable_plan_actions(plan_actions)
-            if not executable_actions:
-                plan_actions = self._synthesize_skill_plan_actions(
-                    str(prompt or "") or str(agent.goal or ""),
-                    agent_like=agent,
-                )
-                executable_actions, _translated = self._extract_executable_plan_actions(plan_actions)
-            if not executable_actions:
-                return payload
-
-            steps: List[Dict[str, Any]] = []
-            for idx, act in enumerate(executable_actions[:8], start=1):
-                desc = str(act.get("action", "unknown") or "unknown")
-                params = {k: v for k, v in act.items() if k != "action"}
-                steps.append({"index": idx, "action": desc, "params": params})
-
-            payload = {
-                "success": True,
-                "steps": steps,
-                "plan_actions": executable_actions,
-                "source": "plan_preview",
-                "goal": str(prompt or "") or str(agent.goal or ""),
-            }
-
-            try:
-                with self._agent_manager._lock:
-                    agent.console.append({
-                        "timestamp": datetime.now().strftime("%H:%M:%S"),
-                        "level": "INFO",
-                        "event_type": "PLAN_PREVIEW",
-                        "message": f"steps={len(steps)}",
-                        "metadata": {"steps": steps},
-                    })
-                    agent.console = agent.console[-500:]
-                    agent_snapshot = agent.to_dict()
-            except Exception:
-                agent_snapshot = agent.to_dict()
-
-            return payload
-        finally:
-            try:
-                clear_threshold_override()
-            except Exception:
-                pass
-            if dispatcher is not None and has_prior_mode:
-                try:
-                    dispatcher.governor.mode = prior_mode
-                except Exception:
-                    pass
-            payload["agent"] = agent_snapshot
+        return self._automation_service.preview_agent_plan(agent_id=agent_id, prompt=prompt)
 
     def _quick_automation_sequence(self, prompt: str) -> Optional[List[Dict[str, Any]]]:
         raw = (prompt or "").strip()
@@ -6777,6 +5158,121 @@ class SecretaryService:
         if not clean_prompt:
             return {"success": False, "commands": [], "source": "workaround", "clarifications": ["Prompt required"], "error": "Prompt is required."}
         return {"success": False, "commands": [], "source": "workaround", "clarifications": ["Specify action and parameters"], "error": "No workaround available"}
+
+    # ------------------------------------------------------------------
+    # Persona
+    # ------------------------------------------------------------------
+    def get_persona_values(self, username: str) -> Dict[str, float]:
+        manager = self._get_persona_manager(username=username)
+        values: Dict[str, float] = {}
+        for traits in self.TRAIT_GROUPS.values():
+            for trait in traits:
+                values[trait] = float(getattr(manager.profile, trait))
+        return values
+
+    @staticmethod
+    def compose_instruction_from_values(values: Dict[str, float]) -> str:
+        if PersonaManager is not None and hasattr(PersonaManager, "compose_instruction_from_values"):
+            try:
+                return str(PersonaManager.compose_instruction_from_values(values))
+            except Exception:
+                pass
+        return "You are neutral, helpful, and adaptive."
+
+    def preview_persona(self, values: Dict[str, Any]) -> Dict[str, Any]:
+        normalized: Dict[str, float] = {}
+        defaults = self.default_persona_values()
+        for trait, default_value in defaults.items():
+            raw = values.get(trait, default_value)
+            try:
+                cast = float(raw)
+            except Exception:
+                cast = default_value
+            normalized[trait] = min(max(cast, 0.0), 1.0)
+        instruction = self.compose_instruction_from_values(normalized)
+        return {"values": normalized, "instruction": instruction}
+
+    def load_persona(self, username: str) -> Dict[str, Any]:
+        values = self.get_persona_values(username=username)
+        manager = self._get_persona_manager(username=username)
+        instruction = manager.get_system_instruction()
+        self._append_activity("Persona profile loaded.", level="success")
+        return {"username": manager.username, "values": values, "instruction": instruction}
+
+    def save_persona(self, username: str, values: Dict[str, Any]) -> Dict[str, Any]:
+        manager = self._get_persona_manager(username=username)
+        preview = self.preview_persona(values)
+        normalized_values = preview["values"]
+
+        for trait, target_value in normalized_values.items():
+            current_value = float(getattr(manager.profile, trait))
+            delta = target_value - current_value
+            if abs(delta) > 1e-6:
+                manager.update_trait(trait, delta)
+
+        instruction = manager.get_system_instruction()
+        self._append_activity("Persona profile saved.", level="success")
+        return {
+            "username": manager.username,
+            "values": normalized_values,
+            "instruction": instruction,
+        }
+
+    # ------------------------------------------------------------------
+    # Logs
+    # ------------------------------------------------------------------
+    def refresh_logs(self, limit: int = 50) -> Dict[str, Any]:
+        try:
+            clean_limit = int(limit)
+        except Exception as exc:
+            raise ValueError("Log row count must be a number.") from exc
+        clean_limit = max(1, min(clean_limit, 1000))
+
+        session = get_sync_session()
+        try:
+            rows = session.query(Log).order_by(Log.created_at.desc()).limit(clean_limit).all()
+            rendered: List[Dict[str, Any]] = []
+            for row in rows:
+                rendered.append(
+                    {
+                        "time": row.created_at.isoformat() if row.created_at else "",
+                        "level": (row.level or "info").upper(),
+                        "message": row.message,
+                        "metadata": row.extra_metadata,
+                    }
+                )
+        finally:
+            session.close()
+
+        self._append_activity("Log refresh complete.")
+        return {"rows": rendered, "count": len(rendered)}
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+    def shutdown(self) -> Dict[str, Any]:
+        if self._closing:
+            return {"closed": True}
+        self._closing = True
+
+        try:
+            self.stop_voice_interaction()
+        except Exception:
+            pass
+
+        try:
+            self.stop_event_bus()
+        except Exception:
+            pass
+
+        try:
+            if self.dispatcher and self.dispatcher.browser:
+                self.dispatcher.browser.close()
+        except Exception:
+            pass
+
+        self._append_activity("Electron bridge service shutdown complete.")
+        return {"closed": True}
 
 @dataclass
 class RuntimeAgent:
@@ -7516,49 +6012,7 @@ class AgentManager:
             return ""
 
     def generate_automation_command(self, prompt: str) -> Dict[str, Any]:
-        clean_prompt = (prompt or "").strip()
-        if not clean_prompt:
-            raise ValueError("Prompt is required.")
-
-        base_error = ""
-        command = None
-        clarifications: List[str] = []
-        source = "ollama"
-
-        try:
-            response_text = self._generate_automation_from_ollama(clean_prompt)
-            command = self._parse_automation_json(response_text)
-            if command is not None:
-                ok, clarifications = self._validate_automation_command(command)
-                if ok:
-                    return {"success": True, "command": command, "source": source, "clarifications": []}
-        except Exception as exc:
-            base_error = str(exc)
-
-        try:
-            gemini = GeminiClient()
-            if gemini.api_key:
-                source = "gemini"
-                response_text = self._generate_automation_from_gemini(gemini, clean_prompt)
-                command = self._parse_automation_json(response_text)
-                if command is not None:
-                    ok, clarifications = self._validate_automation_command(command)
-                    if ok:
-                        return {"success": True, "command": command, "source": source, "clarifications": []}
-        except Exception as exc:
-            if not base_error:
-                base_error = str(exc)
-
-        if not clarifications:
-            clarifications = self._automation_clarifications(command)
-
-        return {
-            "success": False,
-            "command": command,
-            "source": source,
-            "clarifications": clarifications,
-            "error": base_error or "Unable to generate a valid automation command.",
-        }
+        return self._automation_service.generate_automation_command(prompt=prompt)
 
     def _generate_automation_workaround_sequence(self, prompt: str) -> Dict[str, Any]:
         clean_prompt = (prompt or "").strip()

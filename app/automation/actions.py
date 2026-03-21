@@ -1,8 +1,20 @@
 from typing import Any, Dict, List, Literal, Optional, Union
-from pydantic import BaseModel, Field, ConfigDict
+try:
+    from pydantic import BaseModel, Field, ConfigDict
+
+    _PYDANTIC_V2 = True
+except Exception:
+    from pydantic import BaseModel, Field
+
+    ConfigDict = None
+    _PYDANTIC_V2 = False
 
 class BaseAction(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    if _PYDANTIC_V2:
+        model_config = ConfigDict(extra="forbid")
+    else:
+        class Config:
+            extra = "forbid"
 
 class OpenApp(BaseAction):
     action: Literal["open_app"]
@@ -192,7 +204,11 @@ class Stuck(BaseAction):
 
 class DriverAction(BaseModel):
     action: str
-    model_config = ConfigDict(extra="allow")
+    if _PYDANTIC_V2:
+        model_config = ConfigDict(extra="allow")
+    else:
+        class Config:
+            extra = "allow"
 
 AutomationAction = Union[
     OpenApp, FocusApp, CloseApp, ClickText, ClickIcon, TypeText,

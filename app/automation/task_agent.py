@@ -31,7 +31,11 @@ from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
 import difflib
 
-from pydantic import ValidationError, TypeAdapter
+from pydantic import ValidationError
+try:
+    from pydantic import TypeAdapter
+except Exception:
+    TypeAdapter = None
 
 from app.automation.actions import AutomationAction
 from app.automation.screen_state import ScreenState, ScreenStateCapture
@@ -75,6 +79,40 @@ try:
     PROCEDURE_MEMORY_AVAILABLE = True
 except Exception:
     PROCEDURE_MEMORY_AVAILABLE = False
+
+
+def _pydantic_dump(model: Any) -> Dict[str, Any]:
+    if hasattr(model, "model_dump"):
+        return model.model_dump()
+    if hasattr(model, "dict"):
+        return model.dict()
+    return dict(model)
+
+
+def _pydantic_validate_action(obj: Any) -> Optional[Dict[str, Any]]:
+    try:
+        if TypeAdapter is not None:
+            action_model = TypeAdapter(AutomationAction).validate_python(obj)
+        else:
+            from pydantic import parse_obj_as
+
+            action_model = parse_obj_as(AutomationAction, obj)
+        return _pydantic_dump(action_model)
+    except ValidationError:
+        return None
+
+
+def _pydantic_validate_action_list(objs: Any) -> List[Dict[str, Any]]:
+    try:
+        if TypeAdapter is not None:
+            actions = TypeAdapter(List[AutomationAction]).validate_python(objs)
+        else:
+            from pydantic import parse_obj_as
+
+            actions = parse_obj_as(List[AutomationAction], objs)
+        return [_pydantic_dump(a) for a in actions]
+    except ValidationError:
+        return []
 
 
 # ---------------------------------------------------------------------------
@@ -1639,11 +1677,7 @@ Examples:
 
         obj = TaskAgent._normalize_action(obj)
 
-        try:
-            action_model = TypeAdapter(AutomationAction).validate_python(obj)
-            return action_model.model_dump()
-        except ValidationError:
-            return None
+        return _pydantic_validate_action(obj)
 
     # ------------------------------------------------------------------
     # Translate agent actions → dispatcher commands
@@ -1947,11 +1981,10 @@ Examples:
                 if tool_name and tool_name not in self._allowed_tools:
                     continue
             normalized.append(action_obj)
-        try:
-            actions = TypeAdapter(List[AutomationAction]).validate_python(normalized)
-            return [a.model_dump() for a in actions]
-        except ValidationError:
-            return [a for a in normalized if a.get("action")]
+        validated = _pydantic_validate_action_list(normalized)
+        if validated:
+            return validated
+        return [a for a in normalized if a.get("action")]
 
     def _generate_plan(self, goal: str, state_text: str) -> List[Dict[str, Any]]:
         cloud_actions: List[Dict[str, Any]] = []
@@ -2061,11 +2094,10 @@ Examples:
             if not isinstance(item, dict):
                 continue
             normalized.append(TaskAgent._normalize_action(dict(item)))
-        try:
-            actions = TypeAdapter(List[AutomationAction]).validate_python(normalized)
-            return [a.model_dump() for a in actions]
-        except ValidationError:
-            return []
+        validated = _pydantic_validate_action_list(normalized)
+        if validated:
+            return validated
+        return []
 
     def _infer_tool_for_action(self, action_name: str) -> Optional[str]:
         a = str(action_name or "").strip().lower()

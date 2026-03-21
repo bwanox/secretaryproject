@@ -39,6 +39,380 @@ except Exception:
 _PYAUTOGUI_INSTALL_ATTEMPTED = False
 _SCREENSHOT_DEPS_ATTEMPTED = False
 
+
+class DesktopInputService:
+    def __init__(self, host: Any) -> None:
+        self._host = host
+
+    def type_text(self, text: str, interval: float = 0.05) -> str:
+        h = self._host
+        unavailable = h._ensure_pyautogui()
+        if unavailable:
+            return unavailable
+        raw_text = "" if text is None else str(text)
+        if not raw_text:
+            return "Typed successfully."
+
+        if h._should_use_clipboard_typing(raw_text):
+            paste_result = h._type_text_via_clipboard(raw_text)
+            if paste_result is None:
+                return "Typed successfully (clipboard paste)."
+        try:
+            pyautogui.typewrite(raw_text, interval=interval)
+            return "Typed successfully."
+        except Exception as e:
+            return f"Error typing text: {e}"
+
+    def click_at(self, x: int, y: int) -> str:
+        h = self._host
+        unavailable = h._ensure_pyautogui()
+        if unavailable:
+            return unavailable
+        try:
+            pyautogui.moveTo(x, y)
+            pyautogui.click()
+            return "Clicked successfully."
+        except Exception as e:
+            return f"Error clicking at ({x}, {y}): {e}"
+
+    def press_hotkey(self, *keys: str) -> str:
+        h = self._host
+        unavailable = h._ensure_pyautogui()
+        if unavailable:
+            return unavailable
+        try:
+            pyautogui.hotkey(*keys)
+            return "Hotkey pressed successfully."
+        except Exception as e:
+            return f"Error pressing hotkey {keys}: {e}"
+
+
+class DesktopAppService:
+    def __init__(self, host: Any) -> None:
+        self._host = host
+
+    def open_application(self, application: str) -> str:
+        if not application:
+            return "Error opening application: missing application name."
+        try:
+            system_name = platform.system()
+            if system_name == "Darwin":
+                subprocess.run(["open", "-a", application], check=True)
+                try:
+                    activate_script = f'tell application "{application}" to activate'
+                    subprocess.run(
+                        ["osascript", "-e", activate_script],
+                        check=False,
+                        capture_output=True,
+                        timeout=5,
+                    )
+                except Exception:
+                    pass
+            elif system_name == "Windows":
+                subprocess.Popen(["cmd", "/c", "start", "", application])
+            else:
+                subprocess.Popen([application])
+            return f"Opened application: {application}"
+        except Exception as e:
+            return f"Error opening application '{application}': {e}"
+
+    def focus_application(self, application: str) -> str:
+        clean_app = str(application or "").strip()
+        if not clean_app:
+            return "Error focusing application: missing application name."
+        try:
+            if platform.system() == "Darwin":
+                try:
+                    script = f'tell application "{clean_app}" to activate'
+                    subprocess.run(
+                        ["osascript", "-e", script],
+                        check=True,
+                        capture_output=True,
+                        timeout=5,
+                    )
+                except Exception:
+                    pass
+                try:
+                    ax_script = (
+                        'tell application "System Events" to '
+                        f'tell process "{clean_app}" to try '
+                        'perform action "AXRaise" of window 1 '
+                        'end try'
+                    )
+                    subprocess.run(
+                        ["osascript", "-e", ax_script],
+                        check=False,
+                        capture_output=True,
+                        timeout=3,
+                    )
+                except Exception:
+                    pass
+                try:
+                    reopen_script = f'tell application "{clean_app}" to reopen'
+                    subprocess.run(
+                        ["osascript", "-e", reopen_script],
+                        check=False,
+                        capture_output=True,
+                        timeout=3,
+                    )
+                except Exception:
+                    pass
+                return f"Focused application: {clean_app}"
+            return "focus_application is only supported on macOS."
+        except Exception as e:
+            return f"Error focusing application '{clean_app}': {e}"
+
+    def close_application(self, application: str) -> str:
+        clean_app = str(application or "").strip()
+        if not clean_app:
+            return "Error closing application: missing application name."
+        try:
+            system_name = platform.system()
+            if system_name == "Darwin":
+                script = f'tell application "{clean_app}" to quit'
+                subprocess.run(["osascript", "-e", script], check=True)
+            elif system_name == "Windows":
+                subprocess.run(["taskkill", "/IM", f"{clean_app}.exe", "/F"], check=True)
+            else:
+                subprocess.run(["pkill", "-f", clean_app], check=True)
+            return f"Closed application: {clean_app}"
+        except Exception as e:
+            return f"Error closing application '{clean_app}': {e}"
+
+
+class DesktopFileService:
+    def __init__(self, host: Any) -> None:
+        self._host = host
+
+    def open_file(self, path: str) -> str:
+        clean_path = str(path or "").strip()
+        if not clean_path:
+            return "Error opening file: missing file path."
+        try:
+            system_name = platform.system()
+            if system_name == "Darwin":
+                if self._is_image_file(clean_path):
+                    try:
+                        subprocess.run(["open", "-a", "Preview", clean_path], check=True)
+                    except Exception:
+                        subprocess.run(["open", clean_path], check=True)
+                else:
+                    subprocess.run(["open", clean_path], check=True)
+            elif system_name == "Windows":
+                subprocess.Popen(["cmd", "/c", "start", "", clean_path])
+            else:
+                subprocess.Popen(["xdg-open", clean_path])
+            return f"Opened file: {clean_path}"
+        except Exception as e:
+            return f"Error opening file '{clean_path}': {e}"
+
+    def take_screenshot(self, open_after: bool = True, path: Optional[str] = None) -> str:
+        h = self._host
+        unavailable = h._ensure_screenshot_ready()
+        if unavailable:
+            return "Screenshot dependencies are installing. Try again in a moment."
+
+        def _resolve_target_path(target: Optional[str]) -> str:
+            ts = datetime.datetime.now().strftime("%Y-%m-%d %H.%M.%S")
+            default_name = f"Screenshot {ts}.png"
+            if not target:
+                temp_file = tempfile.NamedTemporaryFile(delete=False, suffix=".png")
+                return temp_file.name
+            clean = os.path.expanduser(str(target).strip())
+            if os.path.isdir(clean):
+                return os.path.join(clean, default_name)
+            lower = clean.lower()
+            if lower.endswith((".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tiff", ".webp")):
+                return clean
+            return f"{clean}.png"
+
+        try:
+            target_path = _resolve_target_path(path)
+            screenshot = pyautogui.screenshot()
+            screenshot.save(target_path)
+            if open_after:
+                open_result = self.open_file(target_path)
+                if open_result.startswith("Error"):
+                    return f"{target_path} (open failed: {open_result})"
+            return f"{target_path} (opened)" if open_after else target_path
+        except Exception as e:
+            message = str(e)
+            if "pyscreeze" in message.lower() or "pillow" in message.lower():
+                fallback = self._take_screenshot_fallback()
+                if fallback:
+                    if open_after:
+                        open_result = self.open_file(fallback)
+                        if open_result.startswith("Error"):
+                            return f"{fallback} (open failed: {open_result})"
+                    return f"{fallback} (opened)" if open_after else fallback
+                deps_error = h._ensure_screenshot_ready()
+                if deps_error:
+                    return "Screenshot dependencies are installing. Try again in a moment."
+                try:
+                    target_path = _resolve_target_path(path)
+                    screenshot = pyautogui.screenshot()
+                    screenshot.save(target_path)
+                    if open_after:
+                        open_result = self.open_file(target_path)
+                        if open_result.startswith("Error"):
+                            return f"{target_path} (open failed: {open_result})"
+                    return f"{target_path} (opened)" if open_after else target_path
+                except Exception as exc:
+                    return f"Error taking screenshot: {exc}"
+            fallback = self._take_screenshot_fallback()
+            if fallback:
+                if open_after:
+                    open_result = self.open_file(fallback)
+                    if open_result.startswith("Error"):
+                        return f"{fallback} (open failed: {open_result})"
+                return f"{fallback} (opened)" if open_after else fallback
+            return f"Error taking screenshot: {e}"
+
+    def create_directory(self, name: str, path: str = "~/Desktop") -> str:
+        try:
+            dir_name = str(name or "").strip()
+            if not dir_name:
+                return "Error: Directory name is required."
+
+            base_path = os.path.expanduser(str(path or "~/Desktop").strip())
+            full_path = os.path.join(base_path, dir_name)
+            os.makedirs(full_path, exist_ok=True)
+            return f"Created directory: {full_path}"
+        except Exception as e:
+            return f"Error creating directory '{name}': {e}"
+
+    @staticmethod
+    def _is_image_file(path: str) -> bool:
+        lowered = path.lower()
+        return any(lowered.endswith(ext) for ext in (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tiff", ".webp"))
+
+    @staticmethod
+    def _take_screenshot_fallback() -> Optional[str]:
+        system_name = platform.system()
+        if system_name == "Darwin":
+            try:
+                temp_file = tempfile.NamedTemporaryFile(delete=False, suffix=".png")
+                subprocess.run(["screencapture", "-x", temp_file.name], check=True)
+                return temp_file.name
+            except Exception:
+                return None
+        return None
+
+
+class DesktopMediaService:
+    def __init__(self, host: Any) -> None:
+        self._host = host
+
+    def play_music(self, application: Any = None, playlist: Any = None, query: Any = None) -> str:
+        h = self._host
+        app = (application or "").lower().strip()
+        q = (playlist or query or "").strip()
+
+        if platform.system() == "Darwin":
+            result = h._music_url_scheme(app, "play", q)
+            if result:
+                return result
+
+            result = h._music_applescript_control(app, "play", q)
+            if result:
+                return result
+
+            if not q:
+                result = h._music_media_key()
+                if result:
+                    return result
+
+            if app:
+                result = h._music_open_and_control(app, "play")
+                if result:
+                    return result
+
+            if h.SECRETARY_VISION_ENABLED:
+                result = h._music_ai_vision_control(app, "play")
+                if result:
+                    return result
+
+        return "Unable to start music."
+
+    def stop_music(self, application: Optional[str] = None) -> str:
+        h = self._host
+        clean_app = str(application or "").strip()
+        system_name = platform.system()
+        errors_encountered: List[str] = []
+
+        try:
+            if system_name == "Darwin":
+                result = h._music_applescript_control(clean_app, action="pause")
+                if result and not result.startswith("Error"):
+                    return result
+                if result:
+                    errors_encountered.append(result)
+
+                result = h._music_media_key()
+                if result and not result.startswith("Error"):
+                    return result
+                if result:
+                    errors_encountered.append(result)
+
+                if h.SECRETARY_VISION_ENABLED:
+                    result = h._music_ai_vision_control(clean_app, action="pause")
+                    if result and not result.startswith("Error"):
+                        return result
+                    if result:
+                        errors_encountered.append(result)
+
+                if errors_encountered:
+                    return f"Error stopping music. Tried multiple methods: {'; '.join(errors_encountered[:3])}"
+                return "Error stopping music: no controllable media app was found."
+
+            result = h._music_media_key()
+            if result and not result.startswith("Error"):
+                return result
+
+            if h.SECRETARY_VISION_ENABLED:
+                result = h._music_ai_vision_control(clean_app, action="pause")
+                if result and not result.startswith("Error"):
+                    return result
+
+            return "Sent media play/pause key."
+        except Exception as e:
+            return f"Error stopping music: {e}"
+
+    def set_volume(self, level: Optional[int] = None, delta: Optional[int] = None) -> str:
+        try:
+            system_name = platform.system()
+            if system_name != "Darwin":
+                return "Error: Volume control is only supported on macOS."
+            current = 50
+            try:
+                result = subprocess.run(
+                    ["osascript", "-e", "output volume of (get volume settings)"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                current = int(result.stdout.strip() or "50")
+            except Exception:
+                pass
+            target = current
+            if delta is not None:
+                try:
+                    target = int(current + int(delta))
+                except Exception:
+                    return "Error: delta must be an integer."
+            if level is not None:
+                try:
+                    target = int(level)
+                except Exception:
+                    return "Error: level must be an integer."
+            target = max(0, min(100, target))
+            script = f"set volume output volume {target}"
+            subprocess.run(["osascript", "-e", script], check=True)
+            return f"Set volume to {target}"
+        except Exception as e:
+            return f"Error setting volume: {e}"
+
+
 class DesktopController:
     """
     Controls desktop actions using PyAutoGUI. All actions require explicit user approval.
@@ -80,6 +454,10 @@ class DesktopController:
         # _element_memory_screen_hash is no longer used for global invalidation,
         # but we keep it for now if needed, or just ignore it.
         self._element_memory_screen_hash = None
+        self._input_service = DesktopInputService(self)
+        self._app_service = DesktopAppService(self)
+        self._file_service = DesktopFileService(self)
+        self._media_service = DesktopMediaService(self)
     
     def _install_packages(self, packages: List[str]) -> Optional[str]:
         if not packages:
@@ -152,45 +530,13 @@ class DesktopController:
             return f"Error: screenshot dependency import failed: {exc}"
 
     def type_text(self, text: str, interval: float = 0.05):
-        unavailable = self._ensure_pyautogui()
-        if unavailable:
-            return unavailable
-        raw_text = "" if text is None else str(text)
-        if not raw_text:
-            return "Typed successfully."
-
-        # Symbol-heavy strings (URLs, selectors, tokens) are often corrupted by
-        # keyboard-layout differences. Prefer clipboard paste for reliability.
-        if self._should_use_clipboard_typing(raw_text):
-            paste_result = self._type_text_via_clipboard(raw_text)
-            if paste_result is None:
-                return "Typed successfully (clipboard paste)."
-        try:
-            pyautogui.typewrite(raw_text, interval=interval)
-            return "Typed successfully."
-        except Exception as e:
-            return f"Error typing text: {e}"
+        return self._input_service.type_text(text, interval=interval)
 
     def click_at(self, x: int, y: int):
-        unavailable = self._ensure_pyautogui()
-        if unavailable:
-            return unavailable
-        try:
-            pyautogui.moveTo(x, y)
-            pyautogui.click()
-            return "Clicked successfully."
-        except Exception as e:
-            return f"Error clicking at ({x}, {y}): {e}"
+        return self._input_service.click_at(x, y)
 
     def press_hotkey(self, *keys):
-        unavailable = self._ensure_pyautogui()
-        if unavailable:
-            return unavailable
-        try:
-            pyautogui.hotkey(*keys)
-            return "Hotkey pressed successfully."
-        except Exception as e:
-            return f"Error pressing hotkey {keys}: {e}"
+        return self._input_service.press_hotkey(*keys)
 
     def _ensure_numpy(self) -> Optional[str]:
         try:
@@ -2368,102 +2714,13 @@ class DesktopController:
             return f"Error selecting all: {e}"
 
     def open_application(self, application: str) -> str:
-        if not application:
-            return "Error opening application: missing application name."
-        try:
-            system_name = platform.system()
-            if system_name == "Darwin":
-                subprocess.run(["open", "-a", application], check=True)
-                # Also activate the app so it comes to the foreground
-                # (open -a may not always focus the window, e.g. when
-                # launched from an Electron process).
-                try:
-                    activate_script = (
-                        f'tell application "{application}" to activate'
-                    )
-                    subprocess.run(
-                        ["osascript", "-e", activate_script],
-                        check=False,
-                        capture_output=True,
-                        timeout=5,
-                    )
-                except Exception:
-                    pass  # best-effort
-            elif system_name == "Windows":
-                subprocess.Popen(["cmd", "/c", "start", "", application])
-            else:
-                subprocess.Popen([application])
-            return f"Opened application: {application}"
-        except Exception as e:
-            return f"Error opening application '{application}': {e}"
+        return self._app_service.open_application(application)
 
     def focus_application(self, application: str) -> str:
-        """Bring an already-running application to the foreground on macOS."""
-        clean_app = str(application or "").strip()
-        if not clean_app:
-            return "Error focusing application: missing application name."
-        try:
-            if platform.system() == "Darwin":
-                # Primary focus via activate
-                try:
-                    script = f'tell application "{clean_app}" to activate'
-                    subprocess.run(
-                        ["osascript", "-e", script],
-                        check=True,
-                        capture_output=True,
-                        timeout=5,
-                    )
-                except Exception:
-                    pass
-                # Accessibility raise attempt (requires Accessibility permission)
-                try:
-                    ax_script = (
-                        'tell application "System Events" to '
-                        f'tell process "{clean_app}" to try '
-                        'perform action "AXRaise" of window 1 '
-                        'end try'
-                    )
-                    subprocess.run(
-                        ["osascript", "-e", ax_script],
-                        check=False,
-                        capture_output=True,
-                        timeout=3,
-                    )
-                except Exception:
-                    pass
-                # As a last resort, reopen to bring front
-                try:
-                    reopen_script = f'tell application "{clean_app}" to reopen'
-                    subprocess.run(
-                        ["osascript", "-e", reopen_script],
-                        check=False,
-                        capture_output=True,
-                        timeout=3,
-                    )
-                except Exception:
-                    pass
-                return f"Focused application: {clean_app}"
-            else:
-                return f"focus_application is only supported on macOS."
-        except Exception as e:
-            return f"Error focusing application '{clean_app}': {e}"
+        return self._app_service.focus_application(application)
 
     def close_application(self, application: str) -> str:
-        clean_app = str(application or "").strip()
-        if not clean_app:
-            return "Error closing application: missing application name."
-        try:
-            system_name = platform.system()
-            if system_name == "Darwin":
-                script = f'tell application "{clean_app}" to quit'
-                subprocess.run(["osascript", "-e", script], check=True)
-            elif system_name == "Windows":
-                subprocess.run(["taskkill", "/IM", f"{clean_app}.exe", "/F"], check=True)
-            else:
-                subprocess.run(["pkill", "-f", clean_app], check=True)
-            return f"Closed application: {clean_app}"
-        except Exception as e:
-            return f"Error closing application '{clean_app}': {e}"
+        return self._app_service.close_application(application)
 
     @staticmethod
     def _parse_time_components(text: str) -> Tuple[int, int, bool]:
@@ -3206,99 +3463,17 @@ class DesktopController:
             return f"Error opening file '{clean_path}': {e}"
 
     def take_screenshot(self, open_after: bool = True, path: Optional[str] = None) -> str:
-        unavailable = self._ensure_screenshot_ready()
-        if unavailable:
-            return "Screenshot dependencies are installing. Try again in a moment."
-        def _resolve_target_path(target: Optional[str]) -> str:
-            ts = datetime.datetime.now().strftime("%Y-%m-%d %H.%M.%S")
-            default_name = f"Screenshot {ts}.png"
-            if not target:
-                temp_file = tempfile.NamedTemporaryFile(delete=False, suffix=".png")
-                return temp_file.name
-            clean = os.path.expanduser(str(target).strip())
-            # If a directory, create a filename inside
-            if os.path.isdir(clean):
-                return os.path.join(clean, default_name)
-            # If ends with image extension, use as-is; else append .png
-            lower = clean.lower()
-            if lower.endswith((".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tiff", ".webp")):
-                return clean
-            return f"{clean}.png"
-        try:
-            target_path = _resolve_target_path(path)
-            screenshot = pyautogui.screenshot()
-            screenshot.save(target_path)
-            if open_after:
-                open_result = self.open_file(target_path)
-                if open_result.startswith("Error"):
-                    return f"{target_path} (open failed: {open_result})"
-            return f"{target_path} (opened)" if open_after else target_path
-        except Exception as e:
-            message = str(e)
-            if "pyscreeze" in message.lower() or "pillow" in message.lower():
-                fallback = self._take_screenshot_fallback()
-                if fallback:
-                    if open_after:
-                        open_result = self.open_file(fallback)
-                        if open_result.startswith("Error"):
-                            return f"{fallback} (open failed: {open_result})"
-                    return f"{fallback} (opened)" if open_after else fallback
-                deps_error = self._ensure_screenshot_ready()
-                if deps_error:
-                    return "Screenshot dependencies are installing. Try again in a moment."
-                try:
-                    target_path = _resolve_target_path(path)
-                    screenshot = pyautogui.screenshot()
-                    screenshot.save(target_path)
-                    if open_after:
-                        open_result = self.open_file(target_path)
-                        if open_result.startswith("Error"):
-                            return f"{target_path} (open failed: {open_result})"
-                    return f"{target_path} (opened)" if open_after else target_path
-                except Exception as exc:
-                    return f"Error taking screenshot: {exc}"
-            fallback = self._take_screenshot_fallback()
-            if fallback:
-                if open_after:
-                    open_result = self.open_file(fallback)
-                    if open_result.startswith("Error"):
-                        return f"{fallback} (open failed: {open_result})"
-                return f"{fallback} (opened)" if open_after else fallback
-            return f"Error taking screenshot: {e}"
+        return self._file_service.take_screenshot(open_after=open_after, path=path)
 
     @staticmethod
     def _is_image_file(path: str) -> bool:
-        lowered = path.lower()
-        return any(lowered.endswith(ext) for ext in (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tiff", ".webp"))
+        return DesktopFileService._is_image_file(path)
 
     def _take_screenshot_fallback(self) -> Optional[str]:
-        system_name = platform.system()
-        if system_name == "Darwin":
-            try:
-                temp_file = tempfile.NamedTemporaryFile(delete=False, suffix=".png")
-                subprocess.run(["screencapture", "-x", temp_file.name], check=True)
-                return temp_file.name
-            except Exception:
-                return None
-        return None
+        return self._file_service._take_screenshot_fallback()
 
     def create_directory(self, name: str, path: str = "~/Desktop") -> str:
-        """Create a new directory at the specified path."""
-        try:
-            dir_name = str(name or "").strip()
-            if not dir_name:
-                return "Error: Directory name is required."
-            
-            # Expand the path and create full directory path
-            base_path = os.path.expanduser(str(path or "~/Desktop").strip())
-            full_path = os.path.join(base_path, dir_name)
-            
-            # Create the directory
-            os.makedirs(full_path, exist_ok=True)
-            
-            return f"Created directory: {full_path}"
-        except Exception as e:
-            return f"Error creating directory '{name}': {e}"
+        return self._file_service.create_directory(name, path=path)
 
     def take_picture(self, application: Optional[str] = None, open_after: bool = True) -> str:
         """
@@ -3464,94 +3639,9 @@ class DesktopController:
         return "; ".join(numbered)
 
     def play_music(self, application=None, playlist=None, query=None):
-
-        app = (application or "").lower().strip()
-        q = (playlist or query or "").strip()
-
-        if platform.system() == "Darwin":
-
-            # 1 URL scheme (fastest)
-            result = self._music_url_scheme(app, "play", q)
-            if result: 
-                return result
-
-            # 2 AppleScript
-            result = self._music_applescript_control(app, "play", q)
-            if result:
-                return result
-
-            # 3 Media key
-            if not q:
-                result = self._music_media_key()
-                if result:
-                    return result
-
-            # 4 Open app fallback
-            if app:
-                result = self._music_open_and_control(app, "play")
-                if result:
-                    return result
-
-            # 5 Vision last
-            if self.SECRETARY_VISION_ENABLED:
-                result = self._music_ai_vision_control(app, "play")
-                if result:
-                    return result
-
-        return "Unable to start music."
+        return self._media_service.play_music(application=application, playlist=playlist, query=query)
     def stop_music(self, application: Optional[str] = None) -> str:
-        """
-        Stop/pause music playback with smart fallbacks:
-        1. AppleScript direct control (Spotify/Music)
-        2. Media key press
-        3. AI vision to find and click pause button
-        """
-        clean_app = str(application or "").strip()
-        system_name = platform.system()
-        errors_encountered: List[str] = []
-        
-        try:
-            if system_name == "Darwin":
-                # Strategy 1: Direct AppleScript control
-                result = self._music_applescript_control(clean_app, action="pause")
-                if result and not result.startswith("Error"):
-                    return result
-                if result:
-                    errors_encountered.append(result)
-                
-                # Strategy 2: Media key
-                result = self._music_media_key()
-                if result and not result.startswith("Error"):
-                    return result
-                if result:
-                    errors_encountered.append(result)
-                
-                # Strategy 3: AI Vision - find pause button
-                if self.SECRETARY_VISION_ENABLED:
-                    result = self._music_ai_vision_control(clean_app, action="pause")
-                    if result and not result.startswith("Error"):
-                        return result
-                    if result:
-                        errors_encountered.append(result)
-                
-                if errors_encountered:
-                    return f"Error stopping music. Tried multiple methods: {'; '.join(errors_encountered[:3])}"
-                return "Error stopping music: no controllable media app was found."
-            
-            # Non-macOS fallback
-            result = self._music_media_key()
-            if result and not result.startswith("Error"):
-                return result
-            
-            if self.SECRETARY_VISION_ENABLED:
-                result = self._music_ai_vision_control(clean_app, action="pause")
-                if result and not result.startswith("Error"):
-                    return result
-            
-            return "Sent media play/pause key."
-            
-        except Exception as e:
-            return f"Error stopping music: {e}"
+        return self._media_service.stop_music(application=application)
 
     def verify_music_playing(self, application: Optional[str] = None, playlist: Optional[str] = None, query: Optional[str] = None) -> bool:
         app = str(application or "").strip().lower()
@@ -4329,39 +4419,7 @@ class DesktopController:
             return f"Error opening and controlling {app_name}: {e}"
 
     def set_volume(self, level: Optional[int] = None, delta: Optional[int] = None) -> str:
-        try:
-            system_name = platform.system()
-            if system_name != "Darwin":
-                return "Error: Volume control is only supported on macOS."
-            # get current volume
-            current = 50
-            try:
-                result = subprocess.run(
-                    ["osascript", "-e", "output volume of (get volume settings)"],
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                )
-                current = int(result.stdout.strip() or "50")
-            except Exception:
-                pass
-            target = current
-            if delta is not None:
-                try:
-                    target = int(current + int(delta))
-                except Exception:
-                    return "Error: delta must be an integer."
-            if level is not None:
-                try:
-                    target = int(level)
-                except Exception:
-                    return "Error: level must be an integer."
-            target = max(0, min(100, target))
-            script = f"set volume output volume {target}"
-            subprocess.run(["osascript", "-e", script], check=True)
-            return f"Set volume to {target}"
-        except Exception as e:
-            return f"Error setting volume: {e}"
+        return self._media_service.set_volume(level=level, delta=delta)
 
     # ------------------------------------------------------------------
     # System Events (Accessibility) keyboard navigation for Spotify
