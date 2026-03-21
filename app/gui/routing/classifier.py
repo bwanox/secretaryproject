@@ -42,10 +42,56 @@ def _safe_parse_json(text: str) -> Optional[Dict[str, Any]]:
     except Exception:
         return None
 
+# ---------------------------------------------------------------------------
+# Lightweight time / vision intent signals
+# ---------------------------------------------------------------------------
+_TIME_SIGNALS = (
+    "what time",
+    "what day",
+    "what's the time",
+    "what is the time",
+    "current time",
+    "current date",
+    "today's date",
+    "what date",
+    "what month",
+    "what year",
+    "what hour",
+    "what minute",
+)
+
+_VISION_SIGNALS = (
+    "what's on my screen",
+    "what is on my screen",
+    "screenshot of",
+    "look at my screen",
+    "describe my screen",
+    "what do you see",
+    "read my screen",
+    "analyze my screen",
+)
+
+
+def _is_time_query(p: str) -> bool:
+    """Return True if prompt is a lightweight time/date query."""
+    return any(sig in p for sig in _TIME_SIGNALS)
+
+
+def _is_vision_query(p: str) -> bool:
+    """Return True if prompt is asking about screen content."""
+    return any(sig in p for sig in _VISION_SIGNALS)
+
+
 def _fallback_classify(prompt: str) -> Dict[str, Any]:
     p = (prompt or "").lower()
     intent = "casual"
-    if any(k in p for k in ("code", "generate code", "write code", "refactor", "bug")):
+
+    # --- Time/vision signals (checked first — high confidence, low ambiguity)
+    if _is_time_query(p):
+        intent = "reasoning"
+    elif _is_vision_query(p):
+        intent = "reasoning"
+    elif any(k in p for k in ("code", "generate code", "write code", "refactor", "bug")):
         intent = "coding"
     elif any(k in p for k in ("analyze", "compare", "research", "design", "architecture", "plan")):
         intent = "analysis"
@@ -81,12 +127,16 @@ def _fallback_classify(prompt: str) -> Dict[str, Any]:
         )
     ):
         intent = "automation"
+
     sensitivity = 0.0
     if any(k in p for k in ("password", "email", "phone", "address", "ssn", "credit", "iban", "account", "medical", "salary")):
         sensitivity = 0.7
     complexity = 0.0
     if any(k in p for k in ("multi-step", "multi step", "long context", "research", "complex", "architecture")):
         complexity = 0.7
+    # Time/vision queries are medium complexity — prefer cloud reasoning
+    if intent == "reasoning":
+        complexity = max(complexity, 0.5)
     requires_long_context = any(k in p for k in ("long context", "long-context", "big file", "project", "many files"))
     tool_required = any(
         k in p
@@ -117,6 +167,8 @@ def _fallback_classify(prompt: str) -> Dict[str, Any]:
         )
     )
     confidence = 0.5
+    if intent == "reasoning":
+        confidence = 0.8  # High confidence for explicit time/vision patterns
     return {
         "intent": intent,
         "sensitivity": float(min(max(sensitivity, 0.0), 1.0)),
@@ -167,6 +219,13 @@ def classify_intent(prompt: str) -> Dict[str, Any]:
 
 def classify_high_level_intent_lightweight(prompt: str, _file_refs: Optional[Any] = None) -> Dict[str, Any]:
     lower = (prompt or "").lower()
+
+    # --- Fast-path: time or vision queries → reasoning route (prefer cloud)
+    if _is_time_query(lower):
+        return {"route": "reasoning", "confidence": 0.85, "intent": "reasoning"}
+    if _is_vision_query(lower):
+        return {"route": "reasoning", "confidence": 0.85, "intent": "reasoning", "vision": True}
+
     automation_signals = (
         "open ",
         "close ",

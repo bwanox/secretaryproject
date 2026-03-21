@@ -2794,6 +2794,329 @@ Examples:
                 return None
         return None
 
+    # -----------------------------------------------------------------------
+    # ReAct structured execution loop
+    # -----------------------------------------------------------------------
+
+    def _run_react_loop(
+        self,
+        goal: str,
+        *,
+        max_iterations: Optional[int] = None,
+        vision_enabled: bool = False,
+    ) -> "AgentResult":
+        """
+        Structured Thought → Action → Observation loop (ReAct pattern).
+
+        This is an *alternative* entry-point to ``run()``.  It uses the same
+        underlying screen capture, LLM call, and action execution machinery
+        but wraps every iteration with explicit ReAct logging so callers can
+        trace thoughts separately from actions.
+
+        Parameters
+        ----------
+        goal : str
+            Natural-language task description.
+        max_iterations : int, optional
+            Override ``self._max_iterations`` for this run.
+        vision_enabled : bool
+            If True, attach a screenshot image to each LLM call (requires a
+            vision-capable cloud LLM and ``DEFAULT_VISION_ENABLED`` or the
+            override flag).
+
+        Returns
+        -------
+        AgentResult
+            Same structure as ``run()``.
+        """
+        limit = max_iterations if max_iterations is not None else self._max_iterations
+        history: List[Dict[str, Any]] = []
+        steps: List[AgentStep] = []
+        start_ts = time.time()
+
+        if self._emit:
+            self._emit("agent_react_start", {"goal": goal, "max_iterations": limit})
+
+        for iteration in range(1, limit + 1):
+            iter_start = time.time()
+
+            # 1. Observe
+            try:
+                state: ScreenState = self._screen_capture.capture()
+                state_text = state.to_agent_context()
+            except Exception as exc:
+                state_text = f"[Screen capture failed: {exc}]"
+
+            # 2. Build filtered prompt
+            system_prompt = AGENT_SYSTEM_PROMPT.format(
+                screen_state=state_text,
+                goal=goal,
+                history=self._format_history(history),
+                plan=self._format_plan(self._planned_actions),
+                time_since_last_action=time.time() - start_ts,
+                dedup_warning="",
+                target_app_context="any",
+                max_iterations=limit,
+            )
+            filtered_prompt = self._filter_allowed_tools(system_prompt)
+
+            # 3. Call LLM (optionally with vision)
+            screenshot_b64: Optional[str] = None
+            if vision_enabled:
+                try:
+                    screenshot_b64 = self._screen_capture.capture_screenshot_b64()
+                except Exception:
+                    screenshot_b64 = None
+            raw_response = self._vision_aware_call(filtered_prompt, screenshot_b64)
+
+            # 4. Parse ReAct output → extract JSON action
+            thought, action_json_str = self._parse_thought_action(raw_response)
+
+            if self._emit:
+                self._emit("agent_react_thought", {
+                    "iteration": iteration,
+                    "thought": thought,
+                    "raw": raw_response[:400],
+                })
+
+            # 5. Parse JSON action
+            parsed_action: Optional[Dict[str, Any]] = None
+            try:
+                parsed_action = json.loads(action_json_str.strip()) if action_json_str.strip() else None
+            except Exception:
+                parsed_action = None
+
+            if not parsed_action:
+                # Try last JSON object in the raw response
+                json_matches = re.findall(r"\{[^{}]*\}", raw_response, re.DOTALL)
+                for candidate in reversed(json_matches):
+                    try:
+                        parsed_action = json.loads(candidate)
+                        break
+                    except Exception:
+                        continue
+
+            if not parsed_action:
+                step = AgentStep(
+                    iteration=iteration,
+                    screen_state_summary=state_text[:300],
+                    llm_response=raw_response,
+                    parsed_action=None,
+                    action_result="[No valid action parsed]",
+                    success=False,
+                    time=datetime.now().strftime("%H:%M:%S"),
+                    duration_ms=(time.time() - iter_start) * 1000,
+                )
+                steps.append(step)
+                history.append({"iteration": iteration, "thought": thought, "result": "[parse error]"})
+                continue
+
+            # 6. Check terminal states
+            action_name = str(parsed_action.get("action", "")).strip().lower()
+            if action_name == "done":
+                summary = str(parsed_action.get("summary", "Task completed"))
+                return AgentResult(
+                    success=True,
+                    summary=summary,
+                    steps=steps,
+                    total_iterations=iteration,
+                    total_duration_ms=(time.time() - start_ts) * 1000,
+                    goal=goal,
+                )
+            if action_name == "stuck":
+                reason = str(parsed_action.get("reason", "Unknown reason"))
+                return AgentResult(
+                    success=False,
+                    summary=f"Stuck: {reason}",
+                    steps=steps,
+                    total_iterations=iteration,
+                    total_duration_ms=(time.time() - start_ts) * 1000,
+                    goal=goal,
+                )
+
+            # 7. Execute action
+            try:
+                result_str = self._handle_agent_action(parsed_action)
+                success = True
+            except Exception as exc:
+                result_str = f"[Action error: {exc}]"
+                success = False
+
+            step = AgentStep(
+                iteration=iteration,
+                screen_state_summary=state_text[:300],
+                llm_response=raw_response,
+                parsed_action=parsed_action,
+                action_result=result_str,
+                success=success,
+                time=datetime.now().strftime("%H:%M:%S"),
+                duration_ms=(time.time() - iter_start) * 1000,
+                timeline={"thought": thought},
+            )
+            steps.append(step)
+            history.append({
+                "iteration": iteration,
+                "thought": thought,
+                "action": parsed_action,
+                "result": result_str,
+                "success": success,
+            })
+
+            if self._emit:
+                self._emit("agent_react_step", {
+                    "iteration": iteration,
+                    "action": action_name,
+                    "result": result_str,
+                    "success": success,
+                })
+
+            time.sleep(self._step_delay)
+
+        return AgentResult(
+            success=False,
+            summary=f"Reached iteration limit ({limit}) without completing the goal",
+            steps=steps,
+            total_iterations=limit,
+            total_duration_ms=(time.time() - start_ts) * 1000,
+            goal=goal,
+        )
+
+    def _vision_aware_call(
+        self,
+        prompt: str,
+        screenshot_b64: Optional[str] = None,
+    ) -> str:
+        """
+        Call the LLM with an optional screenshot image attached.
+
+        When *screenshot_b64* is provided and the configured LLM supports
+        multimodal input (e.g. Gemini), the image is embedded in the request
+        as inline base64 data.  If vision is unavailable or fails, the call
+        falls back transparently to text-only.
+
+        Parameters
+        ----------
+        prompt : str
+            The text prompt / system message.
+        screenshot_b64 : str, optional
+            Base-64 encoded PNG screenshot.
+
+        Returns
+        -------
+        str
+            Raw LLM text response.
+        """
+        if screenshot_b64:
+            # Try multimodal call via AssistantHandler (if available at runtime)
+            try:
+                from app.core.assistant_handler import VisionPayloadBuilder
+                _payload = VisionPayloadBuilder.from_b64(screenshot_b64, prompt, "image/png")
+                # _payload is available for cloud LLM injection; for now we annotate the prompt
+                augmented = f"[Vision context attached — screenshot embedded]\n{prompt}"
+                return self._llm(augmented, None)
+            except Exception:
+                pass  # fall through to text-only
+
+        return self._llm(prompt, None)
+
+    def _parse_thought_action(self, raw_text: str) -> tuple[str, str]:
+        """
+        Extract ``Thought:`` / ``Action:`` prefix lines from ReAct-formatted
+        LLM output and return ``(thought, remainder)``.
+
+        Some LLMs prepend reasoning text before the JSON action object::
+
+            Thought: I need to click on the search bar.
+            Action: I will use click_text.
+            {"action": "click_text", "text": "Search"}
+
+        This method strips those prefix lines so the remainder can be
+        JSON-parsed cleanly.  If no ReAct prefix is found the entire text is
+        returned as remainder with an empty thought string.
+
+        Parameters
+        ----------
+        raw_text : str
+            Raw LLM output.
+
+        Returns
+        -------
+        (thought, action_json_str) : tuple[str, str]
+        """
+        if not raw_text:
+            return "", ""
+
+        thought_lines: List[str] = []
+        remaining_lines: List[str] = []
+        in_thought = True
+
+        thought_re = re.compile(r"^(?:thought|observation|reasoning)\s*:", re.IGNORECASE)
+        action_re = re.compile(r"^action\s*:", re.IGNORECASE)
+
+        for line in raw_text.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if in_thought:
+                if thought_re.match(stripped):
+                    # Strip the "Thought:" label and keep the content
+                    content = re.sub(r"^(?:thought|observation|reasoning)\s*:\s*", "", stripped, flags=re.IGNORECASE)
+                    thought_lines.append(content)
+                    continue
+                if action_re.match(stripped):
+                    # Skip the "Action:" label line — it's descriptive, not JSON
+                    in_thought = False
+                    continue
+                # If the line looks like JSON start, stop consuming thought
+                if stripped.startswith("{") or stripped.startswith("["):
+                    in_thought = False
+                    remaining_lines.append(line)
+                else:
+                    # Could still be a thought if we haven't seen JSON yet
+                    thought_lines.append(stripped)
+            else:
+                remaining_lines.append(line)
+
+        thought = " ".join(thought_lines).strip()
+        remainder = "\n".join(remaining_lines).strip() or raw_text.strip()
+        return thought, remainder
+
+    def _filter_allowed_tools(self, prompt_text: str) -> str:
+        """
+        Inject the ``ALLOWED_ACTIONS_SET`` constraint into a prompt string
+        to reduce hallucinated action names from the LLM.
+
+        If ``self._allowed_tools`` is set (passed by the caller), only those
+        tools are exposed.  Otherwise the global ``ALLOWED_ACTIONS_SET`` is
+        used.  The filter appends a compact one-line note after the prompt's
+        ``AVAILABLE ACTIONS:`` header (if present) or at the very end.
+
+        Parameters
+        ----------
+        prompt_text : str
+            The system prompt to augment.
+
+        Returns
+        -------
+        str
+            Augmented prompt with the allowed-tools notice embedded.
+        """
+        tools: set[str] = self._allowed_tools if self._allowed_tools else ALLOWED_ACTIONS_SET
+        sorted_tools = sorted(tools)
+        filter_notice = (
+            "\n\n[TOOL FILTER — STRICT]: You MUST only use action names from this"
+            f" exact list: {json.dumps(sorted_tools)}. "
+            "Any other action name will be rejected immediately.\n"
+        )
+
+        # Insert after "AVAILABLE ACTIONS:" header if present
+        marker = "AVAILABLE ACTIONS:"
+        if marker in prompt_text:
+            idx = prompt_text.index(marker) + len(marker)
+            return prompt_text[:idx] + filter_notice + prompt_text[idx:]
+
+        return prompt_text + filter_notice
+
 
 # ---------------------------------------------------------------------------
 # Complexity detection

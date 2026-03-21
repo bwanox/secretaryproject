@@ -63,6 +63,19 @@ def _queue_pressure(service: Any) -> float:
         pass
     return min(1.0, pressure)
 
+# ---------------------------------------------------------------------------
+# Factual / reasoning cloud boost
+# ---------------------------------------------------------------------------
+
+# Intents that benefit most from cloud LLM reasoning (larger models handle
+# factual lookups, logical analysis, and code critique better).
+_FACTUAL_INTENTS = frozenset({"reasoning", "analysis", "coding"})
+
+# Extra cloud_benefit added for these intents when sensitivity is low.
+# Kept small enough not to override explicit privacy preferences.
+_FACTUAL_CLOUD_BOOST = 0.15
+
+
 def compute_capability_scores(service: Any, router: Dict[str, Any], prompt: str = "") -> Dict[str, float]:
     user_priv = float(os.getenv("USER_PRIVACY_PREFERENCE", "1.0") or "1.0")
     sensitivity = float(router.get("sensitivity", 0.0))
@@ -91,6 +104,18 @@ def compute_capability_scores(service: Any, router: Dict[str, Any], prompt: str 
     if budget > 0 and used > budget:
         cloud_benefit = max(0.0, cloud_benefit * 0.7)
     tool_required = bool(router.get("tool_required", False))
+
+    # ------------------------------------------------------------------
+    # Factual boost — raise cloud_benefit for reasoning/analysis intents
+    # with low privacy risk.  These queries (time, factual questions,
+    # code analysis) benefit disproportionately from larger cloud models.
+    # ------------------------------------------------------------------
+    intent = str(router.get("intent", "")).strip().lower()
+    factual_boost = 0.0
+    if intent in _FACTUAL_INTENTS and sensitivity < 0.3:
+        factual_boost = _FACTUAL_CLOUD_BOOST
+        cloud_benefit = float(min(1.0, cloud_benefit + factual_boost))
+
     return {
         "privacy_score": privacy_score,
         "local_feasibility": local_feasible,
@@ -99,4 +124,6 @@ def compute_capability_scores(service: Any, router: Dict[str, Any], prompt: str 
         "tool_required": 1.0 if tool_required else 0.0,
         "expected_local_time": expected_local_time,
         "expected_cloud_time": expected_cloud_time,
+        # New key — existing callers that don't read it will safely ignore it
+        "factual_boost": factual_boost,
     }

@@ -20,6 +20,13 @@ class SecretaryBridge:
     def __init__(self) -> None:
         self._write_lock = threading.Lock()
         self._stop_event = threading.Event()
+        # ------------------------------------------------------------------
+        # WebSocket client registry (optional live-update subscribers)
+        # Each entry must expose a no-arg callable ``send(str)`` method.
+        # Clients are unregistered automatically when their send() raises.
+        # ------------------------------------------------------------------
+        self._ws_clients: List[Any] = []
+        self._ws_lock = threading.Lock()
         self.service = SecretaryService(event_emitter=self._emit_event)
         self.handlers: Dict[str, Callable[[Dict[str, Any]], Any]] = {
             "get_state": self._handle_get_state,
@@ -72,6 +79,55 @@ class SecretaryBridge:
         }
 
     # ------------------------------------------------------------------
+    # WebSocket client registry
+    # ------------------------------------------------------------------
+
+    def register_ws_client(self, client: Any) -> None:
+        """
+        Register a WebSocket client that will receive broadcast events.
+
+        The *client* object must expose a ``send(message: str)`` method.
+        This is intentionally duck-typed so any WS library can be used.
+        """
+        with self._ws_lock:
+            if client not in self._ws_clients:
+                self._ws_clients.append(client)
+
+    def unregister_ws_client(self, client: Any) -> None:
+        """Remove a previously registered WebSocket client."""
+        with self._ws_lock:
+            try:
+                self._ws_clients.remove(client)
+            except ValueError:
+                pass
+
+    def broadcast(self, payload: Dict[str, Any]) -> None:
+        """
+        Send *payload* as a JSON string to every registered WS client.
+
+        Clients whose ``send()`` raises are silently unregistered so
+        stale connections never break the broadcast loop.
+        """
+        if not self._ws_clients:
+            return
+        message = json.dumps(payload, ensure_ascii=True, default=str)
+        stale: List[Any] = []
+        with self._ws_lock:
+            clients = list(self._ws_clients)
+        for client in clients:
+            try:
+                client.send(message)
+            except Exception:
+                stale.append(client)
+        if stale:
+            with self._ws_lock:
+                for c in stale:
+                    try:
+                        self._ws_clients.remove(c)
+                    except ValueError:
+                        pass
+
+    # ------------------------------------------------------------------
     # I/O helpers
     # ------------------------------------------------------------------
     def _write_json(self, payload: Dict[str, Any]) -> None:
@@ -81,7 +137,12 @@ class SecretaryBridge:
             sys.stdout.flush()
 
     def _emit_event(self, event_name: str, data: Dict[str, Any]) -> None:
-        self._write_json({"type": "event", "event": event_name, "data": data})
+        payload = {"type": "event", "event": event_name, "data": data}
+        # Primary channel: stdout JSON-line (unchanged)
+        self._write_json(payload)
+        # Secondary channel: WebSocket broadcast (opt-in clients)
+        self.broadcast(payload)
+
 
     def _write_response(self, request_id: str, ok: bool, result: Any = None, error: str = "") -> None:
         payload: Dict[str, Any] = {

@@ -1480,6 +1480,41 @@ PYDANTIC_VALIDATION_STRICT=false
 - **Enterprise**: Implement user management and resource quotas
 - **Cloud Deployment**: Container orchestration with Kubernetes
 
+
+## 🔌 Integrations & Advanced Usage
+
+### n8n Workflow Integration
+
+The Secretary Project can be triggered or queried by external n8n workflows via the `ask_secretary` bridge endpoint.
+
+**Sample n8n Node Configuration:**
+- **URL**: `http://localhost:8000/assistant/ask`
+- **Method**: `POST`
+- **Body**:
+  ```json
+  {
+    "prompt": "Create a summary of my last 3 meetings",
+    "use_persona": true,
+    "source": "n8n_workflow"
+  }
+  ```
+
+### Cloud Planning & Hybrid LLM Reasoning
+
+For complex multi-step tasks, Secretary can delegate planning to a cloud-based LLM (e.g., Gemini) while executing actions locally.
+
+**Configuration:**
+```bash
+ASSISTANT_LLM_CLOUD=gemini     # Cloud provider
+USER_CLOUD_TOKEN_BUDGET=50000   # Daily token limit
+ASSISTANT_PRIVACY_MODE=balanced # strict, balanced, cloud
+```
+
+**Privacy Modes:**
+- `strict`: Data is never sent to the cloud; all planning is local.
+- `balanced` (Default): Non-sensitive, high-complexity tasks are sent to the cloud.
+- `cloud`: Maximum cloud usage for all compatible tasks.
+
 ---
 
 **License**: MIT License - See [LICENSE](LICENSE) file for details
