@@ -3046,7 +3046,15 @@ class SecretaryControlPanel(tk.Tk):
 
         def on_success(result: str) -> None:
             self.automation_status_var.set("Completed")
-            if "error" in result.lower() or "failed" in result.lower():
+            text = str(result or "")
+            is_failure = (
+                bool(re.search(r"(?im)^\s*error\s*:", text))
+                or bool(re.search(r"(?im)^\s*denied\b", text))
+                or bool(re.search(r"(?im)^\s*unknown\s*[:\-]", text))
+                or bool(re.search(r"(?im)^\s*failed\s*[:\-]", text))
+                or bool(re.search(r"(?im)^\s*\[\s*action error\b", text))
+            )
+            if is_failure:
                 card_status_var.set("Failed")
                 self._append_automation_console("ERROR", f"{action_name}: {result}")
                 self._append_activity(f"Automation action failed: {action_name}", level="error")

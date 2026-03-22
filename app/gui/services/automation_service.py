@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional
 import json
 import os
+import re
 from datetime import datetime
 
 from app.automation.dispatcher import ActionDispatcher
@@ -312,6 +313,30 @@ class AutomationService:
             h.dispatcher = ActionDispatcher()
         return h.dispatcher
 
+    @staticmethod
+    def _result_indicates_failure(result_text: str) -> bool:
+        text = str(result_text or "").strip()
+        if not text:
+            return True
+        try:
+            if re.search(r"(?im)^\s*error\s*:", text):
+                return True
+            if re.search(r"(?im)^\s*denied\s*:", text) or re.search(r"(?im)^\s*denied\b", text):
+                return True
+            if re.search(r"(?im)^\s*unknown\s*[:\-]", text):
+                return True
+            if re.search(r"(?im)^\s*\[\s*action error\b", text):
+                return True
+            if re.search(r"(?im)^\s*failed\s*[:\-]", text):
+                return True
+        except re.error:
+            return False
+        if "permission '" in text.lower() and "not granted" in text.lower():
+            return True
+        if "denied by policy" in text.lower():
+            return True
+        return False
+
     def run_automation(self, action_name: str, command: Dict[str, Any], agent: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         h = self._host
         if not isinstance(command, dict):
@@ -381,7 +406,7 @@ class AutomationService:
 
         result_str = str(result or "")
         lowered = result_str.lower()
-        success = "error" not in lowered and "failed" not in lowered and "denied" not in lowered and "unknown" not in lowered
+        success = not self._result_indicates_failure(result_str)
         try:
             tool = str(command.get("tool", "") or "desktop").strip()
             action = str(command.get("action", "")).strip()
@@ -412,7 +437,7 @@ class AutomationService:
                     next_cmd = fallback["command"]
                     next_result = self._get_dispatcher().dispatch(next_cmd)
                     next_lowered = str(next_result or "").lower()
-                    next_success = "error" not in next_lowered and "failed" not in next_lowered and "denied" not in next_lowered and "unknown" not in next_lowered
+                    next_success = not self._result_indicates_failure(str(next_result or ""))
                     payload = {
                         "action_name": action_name,
                         "result": str(next_result or ""),

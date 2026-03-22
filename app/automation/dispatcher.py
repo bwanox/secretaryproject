@@ -1074,7 +1074,9 @@ class ActionDispatcher:
                 "Hard requirements:\n"
                 f"- Topic must be: {topic}\n"
                 "- Do not include APA sample-paper templates or placeholders.\n"
-                "- Output only an outline (no full paragraphs).\n\n"
+                "- Output only an outline (no full paragraphs).\n"
+                "- Do not repeat or reference the user instructions.\n"
+                "- Do not include instruction-like phrases (e.g., Include:, Keep it concise, well-structured) or checklists of required headings.\n\n"
                 "Output format requirements (markdown only):\n"
                 f"- First line: # <title about {topic}>\n"
                 "- Then use these exact headings (spelling/case):\n"
@@ -1083,7 +1085,9 @@ class ActionDispatcher:
                 f"  - ## <{min_sections}–{max_sections} body section headings>\n"
                 "  - ## Conclusion\n"
                 "  - ## Key takeaways\n"
-                "- Under each heading, provide 3–6 bullet points (no paragraphs).\n\n"
+                "- Under each heading, provide 3–6 bullet points (no paragraphs).\n"
+                "- Bullet points must be content points, not meta-instructions.\n"
+                "- Do not start bullets with imperative verbs like: Summarize, Introduce, Define, Describe, Discuss, Explain, Synthesize.\n\n"
                 f"User request:\n{request or topic}\n"
             )
             try:
@@ -1111,7 +1115,12 @@ class ActionDispatcher:
                 f"- Topic must be: {topic}\n"
                 "- Do not change the topic.\n"
                 "- Do not include templates, sample papers, or placeholders.\n"
-                "- Ensure each section has substantive content (avoid generic filler).\n\n"
+                "- Ensure each section has substantive content (avoid generic filler).\n"
+                "- Do not repeat or reference the user instructions.\n"
+                "- Do not include instruction-like phrases (e.g., Include:, Keep it concise, well-structured) or checklists of required headings.\n"
+                "- Use the outline as the source of truth: keep the same headings in the same order.\n"
+                "- Expand each bullet into 2–4 sentences under the same section.\n"
+                "- Do not rewrite from scratch.\n\n"
                 "Required structure (use markdown headings with these exact labels):\n"
                 "- # <Title>\n"
                 "- ## Abstract\n"
@@ -1152,8 +1161,41 @@ class ActionDispatcher:
                         md = md2
             except Exception:
                 pass
-            md = self._rewrite_report_until_valid(md, title=topic, user_request=request or topic, topic_hint=topic, research_notes="")
-            return md
+            return self._normalize_draft_markdown(md)
+        if a == "clean_draft":
+            topic = str((params or {}).get("topic", "") or (params or {}).get("query", "") or "").strip()
+            request = str((params or {}).get("request", "") or (params or {}).get("prompt", "") or "").strip()
+            draft = str((params or {}).get("draft", "") or (params or {}).get("markdown", "") or (params or {}).get("md", "") or "").strip()
+            if not topic:
+                return "Error: topic is required"
+            if not draft:
+                return "Error: draft is required"
+            cleaned = self._normalize_draft_markdown(draft)
+            cleaned = self._strip_instruction_leakage(cleaned)
+            if not self._llm_generator:
+                return cleaned
+            prompt = (
+                "Clean and lightly edit the markdown document.\n\n"
+                f"Topic: {topic}\n\n"
+                "Goals:\n"
+                "- Remove instruction leakage and any echoed prompt text.\n"
+                "- Remove repeated lines/phrases and tighten wording.\n"
+                "- Keep the same headings and the same meaning.\n\n"
+                "Rules:\n"
+                "- Do not add or remove headings.\n"
+                "- Do not rewrite from scratch.\n"
+                "- Do not mention the user prompt or these rules.\n"
+                "- Do not include phrases like: Include:, Keep it concise, well-structured.\n\n"
+                f"User request (do not quote it):\n{request or topic}\n\n"
+                f"Document:\n{cleaned}"
+            )
+            try:
+                out = str(self._llm_generator(prompt, None) or "").strip()
+            except Exception:
+                out = ""
+            out = self._normalize_draft_markdown(out or cleaned)
+            out = self._strip_instruction_leakage(out)
+            return out
         if a == "validate_draft":
             topic = str((params or {}).get("topic", "") or (params or {}).get("query", "") or "").strip()
             request = str((params or {}).get("request", "") or (params or {}).get("prompt", "") or "").strip()
@@ -1199,7 +1241,7 @@ class ActionDispatcher:
                         continue
                 problems = failures or ["failed validation"]
                 fix_prompt = (
-                    "Rewrite the document to pass validation.\n\n"
+                    "Revise the document to pass validation.\n\n"
                     f"Topic: {topic}\n"
                     f"User request:\n{request or topic}\n\n"
                     f"Validation failures: {', '.join(problems) if problems else 'unknown'}\n\n"
@@ -1208,11 +1250,16 @@ class ActionDispatcher:
                     "- Must include headings: Title, Abstract, Introduction, 3–5 body sections, Conclusion, Key takeaways.\n"
                     "- Each section must contain substantive content (no one-line stubs).\n"
                     "- No placeholders or sample-paper metadata.\n"
-                    "- Make content specific (use concrete examples, mechanisms, or comparisons appropriate to the topic).\n\n"
+                    "- Do not repeat or reference the user instructions.\n"
+                    "- Remove instruction leakage (e.g., Include:, Keep it concise, well-structured, lists of required headings).\n"
+                    "- Remove repeated lines/phrases and tighten wording.\n"
+                    "- Make content specific (use concrete examples, mechanisms, or comparisons appropriate to the topic).\n"
+                    "- Do not rewrite from scratch; improve the current draft.\n\n"
                     f"Current draft:\n{candidate}"
                 )
                 try:
                     candidate = self._normalize_draft_markdown(str(self._llm_generator(fix_prompt, None) or "").strip())
+                    candidate = self._strip_instruction_leakage(candidate)
                 except Exception:
                     candidate = ""
                     break
@@ -1223,12 +1270,15 @@ class ActionDispatcher:
                     f"User request:\n{request or topic}\n\n"
                     "Hard requirements:\n"
                     "- Use markdown headings: # Title, ## Abstract, ## Introduction, 3–5 body ## sections, ## Conclusion, ## Key takeaways.\n"
-                    "- Keep it concise and well-structured.\n"
+                    "- Use clear, concise prose with logical section flow.\n"
                     "- No placeholders or sample-paper metadata.\n"
+                    "- Do not repeat or reference the user instructions.\n"
+                    "- Do not include instruction-like phrases such as Include:.\n"
                     "- Do not output any validation messages.\n"
                 )
                 try:
                     rescue = self._normalize_draft_markdown(str(self._llm_generator(rescue_prompt, None) or "").strip())
+                    rescue = self._strip_instruction_leakage(rescue)
                 except Exception:
                     rescue = ""
                 if rescue:
@@ -1268,7 +1318,7 @@ class ActionDispatcher:
                             "- Do not change the topic.\n"
                             "- Do not output templates or sample papers.\n"
                             "- Do not include placeholders (examples to avoid: [Your Name], [Author Name], Dr. Jane Doe, Course, Date).\n"
-                            "- Keep it concise and well-structured.\n\n"
+                            "- Use clear, concise prose with logical section flow.\n\n"
                             "Required structure (use headings):\n"
                             "- Title\n"
                             "- Abstract\n"
@@ -1361,6 +1411,50 @@ class ActionDispatcher:
         return f"A Comprehensive Essay on {cap}"
 
     @classmethod
+    def _outline_seed_bullets(cls, topic: str, heading: str, count: int) -> List[str]:
+        h = str(heading or "").strip().lower()
+        t = str(topic or "").strip()
+        if count <= 0:
+            return []
+        if h == "abstract":
+            seeds = [
+                f"Summarize the scope and focus of the essay about {t}.",
+                "Preview the main themes covered in the body sections.",
+                "State the practical relevance of the topic.",
+            ]
+            return seeds[:count]
+        if h == "introduction":
+            seeds = [
+                f"Introduce {t} and provide brief context.",
+                "State the purpose of the essay and what will be covered.",
+                "Set expectations for the sections that follow.",
+            ]
+            return seeds[:count]
+        if h == "conclusion":
+            seeds = [
+                "Synthesize the main points into one cohesive takeaway.",
+                "Reinforce the most important practical implications.",
+                "Close with a next-step recommendation for the reader.",
+            ]
+            return seeds[:count]
+        if h == "key takeaways":
+            seeds = [
+                "Prioritize fundamentals before advanced details.",
+                "Use observable signals to guide decisions and adjustments.",
+                "Prevent common problems early with routine and monitoring.",
+                "Make responsible choices that improve long-term outcomes.",
+                "When uncertainty is high, seek expert guidance.",
+            ]
+            return seeds[:count]
+        seeds = [
+            f"Define key concepts related to {t} for this section.",
+            "Describe typical patterns, causes, or mechanisms.",
+            "Give practical examples and common pitfalls.",
+            "Explain how to apply the ideas in real situations.",
+        ]
+        return seeds[:count]
+
+    @classmethod
     def _fallback_outline(cls, topic: str, min_sections: int = 3, max_sections: int = 5) -> str:
         title = cls._topic_to_title(topic)
         body = [
@@ -1444,7 +1538,9 @@ class ActionDispatcher:
             nonlocal text
             if re.search(rf"(?im)^\s{{0,3}}#{{2,6}}{ws}{re.escape(name)}\b", text):
                 return
-            text = text.rstrip() + f"\n\n## {name}\n- {name} point about {topic}\n- {name} point about {topic}\n- {name} point about {topic}\n"
+            bullets = cls._outline_seed_bullets(topic, name, 3)
+            bullet_lines = "\n".join([f"- {b}" for b in bullets]) if bullets else f"- Key point about {topic}"
+            text = text.rstrip() + f"\n\n## {name}\n{bullet_lines}\n"
         ensure_heading("Abstract")
         ensure_heading("Introduction")
         ensure_heading("Conclusion")
@@ -1461,7 +1557,9 @@ class ActionDispatcher:
                     break
                 if h.lower() in set([b.lower() for b in body]):
                     continue
-                text = text.rstrip() + f"\n\n## {h}\n- Key point about {topic}\n- Key point about {topic}\n- Key point about {topic}\n"
+                bullets = cls._outline_seed_bullets(topic, h, 3)
+                bullet_lines = "\n".join([f"- {b}" for b in bullets]) if bullets else f"- Key point about {topic}"
+                text = text.rstrip() + f"\n\n## {h}\n{bullet_lines}\n"
                 body.append(h)
         def ensure_bullets(heading: str, min_bullets: int = 3) -> None:
             nonlocal text
@@ -1482,7 +1580,7 @@ class ActionDispatcher:
                 extracted = [p for p in parts if len(p.split()) >= 4][: max(0, min_bullets - len(bullet_lines))]
             if len(bullet_lines) < min_bullets:
                 missing = min_bullets - len(bullet_lines) - len(extracted)
-                extracted.extend([f"{heading} point about {topic}" for _ in range(max(0, missing))])
+                extracted.extend(cls._outline_seed_bullets(topic, heading, max(0, missing)))
             rebuilt = ""
             kept = bullet_lines[:]
             kept.extend([f"- {e[:160].strip()}" for e in extracted if e.strip()])
@@ -1561,6 +1659,130 @@ class ActionDispatcher:
         if re.search(r"\[[^\]]*name[^\]]*\]", text, flags=re.IGNORECASE):
             return True
         return False
+
+    @staticmethod
+    def _strip_instruction_leakage(md: str) -> str:
+        text = str(md or "")
+        if not text:
+            return ""
+        banned_substrings = (
+            "include:",
+            "user request:",
+            "hard requirements",
+            "output format requirements",
+            "required structure",
+            "do not include",
+            "do not output",
+            "keep it concise",
+            "well-structured",
+            "write a comprehensive",
+            "write an essay",
+            "create a structured outline",
+        )
+        out_lines: List[str] = []
+        for ln in text.splitlines():
+            low = ln.strip().lower()
+            if not low:
+                out_lines.append(ln)
+                continue
+            if any(s in low for s in banned_substrings):
+                continue
+            if re.match(r"^\s*[-*]\s*(title|abstract|introduction|conclusion|key takeaways)\s*[-:]*\s*$", low):
+                continue
+            if re.match(r"^\s*[-*]\s*(title|abstract|introduction|conclusion|key takeaways)\b\s*-+\s*.*$", low):
+                continue
+            out_lines.append(ln)
+        cleaned = "\n".join(out_lines)
+        cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+        return cleaned
+
+    @staticmethod
+    def _report_has_instruction_leakage(md: str) -> bool:
+        text = str(md or "")
+        if not text:
+            return True
+        lowered = text.lower()
+        banned_markers = (
+            "include:",
+            "user request:",
+            "hard requirements",
+            "output format requirements",
+            "required structure",
+            "keep it concise",
+            "well-structured",
+            "write a comprehensive",
+            "write an essay",
+            "create a structured outline",
+        )
+        if any(m in lowered for m in banned_markers):
+            return True
+        if re.search(r"(?im)^\s*[-*]\s*(title|abstract|introduction|conclusion|key takeaways)\s*[-:]*\s*$", text):
+            return True
+        if re.search(r"(?im)^\s*[-*]\s*(title|abstract|introduction|conclusion|key takeaways)\b\s*-+\s*.*$", text):
+            return True
+        return False
+
+    @staticmethod
+    def _report_has_excessive_repetition(md: str) -> bool:
+        text = str(md or "")
+        if not text:
+            return True
+        lines = []
+        for ln in text.splitlines():
+            stripped = re.sub(r"\s+", " ", ln.strip().lower())
+            if not stripped:
+                continue
+            if stripped.startswith("#"):
+                continue
+            if len(stripped) < 18:
+                continue
+            lines.append(stripped)
+        if not lines:
+            return False
+        freq: Dict[str, int] = {}
+        for ln in lines:
+            freq[ln] = freq.get(ln, 0) + 1
+        if any(c >= 3 for c in freq.values()):
+            return True
+        if len(lines) >= 20:
+            unique_ratio = len(freq) / float(len(lines))
+            if unique_ratio < 0.65:
+                return True
+        tokens = [t for t in re.findall(r"[a-z0-9']+", text.lower()) if t]
+        if len(tokens) >= 240:
+            grams: Dict[str, int] = {}
+            for i in range(0, len(tokens) - 5):
+                g = " ".join(tokens[i : i + 5])
+                grams[g] = grams.get(g, 0) + 1
+            if grams and max(grams.values()) >= 6:
+                return True
+        return False
+
+    @staticmethod
+    def _draft_quality_scores(md: str, topic_hint: str) -> Dict[str, int]:
+        text = str(md or "")
+        structure = 0
+        relevance = 0
+        clarity = 10
+        if re.search(r"(?m)^\s{0,3}#\s+.+$", text):
+            structure += 2
+        ws = r"[ \t\u00A0]*"
+        for sec in ("Abstract", "Introduction", "Conclusion", "Key takeaways"):
+            if re.search(rf"(?im)^\s{{0,3}}#{{2,6}}{ws}{re.escape(sec)}\b", text):
+                structure += 2
+        structure = min(10, structure)
+        if ActionDispatcher._report_mentions_topic(text, topic_hint):
+            relevance = 8
+        if not ActionDispatcher._report_is_too_generic(text, topic_hint):
+            relevance = min(10, relevance + 2)
+        if ActionDispatcher._report_has_instruction_leakage(text):
+            clarity -= 4
+        if ActionDispatcher._report_has_excessive_repetition(text):
+            clarity -= 3
+        if ActionDispatcher._report_has_placeholders(text):
+            clarity -= 5
+        clarity = max(0, min(10, clarity))
+        return {"structure": structure, "relevance": relevance, "clarity": clarity}
 
     @staticmethod
     def _report_has_required_structure(md: str) -> bool:
@@ -1665,6 +1887,10 @@ class ActionDispatcher:
             return ["missing output"]
         if ActionDispatcher._report_has_placeholders(md):
             failures.append("contains placeholders/template leakage")
+        if ActionDispatcher._report_has_instruction_leakage(md):
+            failures.append("instruction leakage (echoed prompt/instructions)")
+        if ActionDispatcher._report_has_excessive_repetition(md):
+            failures.append("excessive repetition")
         if not ActionDispatcher._report_mentions_topic(md, topic_hint):
             failures.append("off-topic or weak topic anchoring")
         if not ActionDispatcher._report_has_required_structure(md):
@@ -1679,6 +1905,9 @@ class ActionDispatcher:
                 failures.append("structure/length requirements not met")
         if ActionDispatcher._report_is_too_generic(md, topic_hint):
             failures.append("too generic or too short")
+        scores = ActionDispatcher._draft_quality_scores(md, topic_hint)
+        if scores.get("structure", 0) < 8 or scores.get("relevance", 0) < 7 or scores.get("clarity", 0) < 7:
+            failures.append("quality score below threshold")
         return failures
 
     @staticmethod

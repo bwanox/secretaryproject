@@ -3980,6 +3980,7 @@ class SecretaryService:
             return [
                 {"action": "skill.generate_outline", "topic": query, "request": clean_prompt, "min_sections": 3, "max_sections": 5},
                 {"action": "skill.expand_outline", "topic": query, "request": clean_prompt, "outline": "{{last_result}}"},
+                {"action": "skill.clean_draft", "topic": query, "request": clean_prompt, "draft": "{{last_result}}"},
                 {"action": "skill.validate_draft", "topic": query, "request": clean_prompt, "draft": "{{last_result}}"},
                 {"action": "skill.write_report", "title": title, "markdown": "{{last_result}}", "format": report_format, "open": open_report},
             ]
