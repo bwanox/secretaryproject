@@ -66,6 +66,7 @@ class SecretaryBridge:
             "agent_delete": self._handle_agent_delete,
             "agent_reorder": self._handle_agent_reorder,
             "agent_run": self._handle_agent_run,
+            "agent_run_cancel": self._handle_agent_run_cancel,
             "agent_plan": self._handle_agent_plan,
             "agent_enqueue": self._handle_agent_enqueue,
             "agent_run_pipeline": self._handle_agent_run_pipeline,
@@ -415,12 +416,18 @@ class SecretaryBridge:
             for step in plan_actions:
                 if isinstance(step, dict):
                     cleaned_plan.append(dict(step))
-        return self.service.run_agent(
+        return self.service.start_agent_run(
             agent_id,
             prompt,
             allowed_tools=cleaned_allowed,
             approved_plan_actions=cleaned_plan,
         )
+
+    def _handle_agent_run_cancel(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        run_id = str(params.get("run_id", "")).strip()
+        if not run_id:
+            raise ValueError("run_id is required")
+        return self.service.cancel_agent_run(run_id)
 
     def _handle_agent_plan(self, params: Dict[str, Any]) -> Dict[str, Any]:
         agent_id = str(params.get("agent_id", "")).strip()

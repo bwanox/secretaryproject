@@ -229,6 +229,17 @@ function useSecretaryConsole() {
       message,
     };
     setAutomationConsole((prev) => {
+      const last = prev.length > 0 ? prev[prev.length - 1] : null;
+      if (last && last.level === line.level && last.message === line.message) {
+        const bumped = {
+          ...last,
+          count: typeof last.count === "number" ? last.count + 1 : 2,
+          timestamp: line.timestamp,
+        };
+        const next = prev.slice(0, prev.length - 1);
+        next.push(bumped);
+        return next;
+      }
       const next = [...prev, line];
       if (next.length > 800) {
         return next.slice(next.length - 800);
@@ -742,6 +753,25 @@ function useSecretaryConsole() {
         case "task_agent_max_iterations": {
           const reason = data.reason || "Max iterations reached";
           appendAutomationConsole("ERROR", reason);
+          return;
+        }
+        case "agent_run_started": {
+          const goal = data.goal || "Agent run started";
+          appendAutomationConsole("INFO", goal);
+          return;
+        }
+        case "agent_run_cancel_requested": {
+          appendAutomationConsole("INFO", `Cancel requested for run ${data.run_id || ""}`.trim());
+          return;
+        }
+        case "agent_run_canceled": {
+          appendAutomationConsole("INFO", `Run canceled${data.run_id ? ` (${data.run_id})` : ""}`);
+          return;
+        }
+        case "agent_run_done": {
+          const ok = Boolean(data.success);
+          const msg = data.result || data.error || "Agent run done";
+          appendAutomationConsole(ok ? "SUCCESS" : "ERROR", msg);
           return;
         }
         case "context_injected": {
@@ -2043,6 +2073,10 @@ function useSecretaryConsole() {
             params.plan_actions = planActions;
           }
           const result = await invoke("agent_run", params);
+          return result;
+        },
+        onCancelAgentRun: async (run_id) => {
+          const result = await invoke("agent_run_cancel", { run_id });
           return result;
         },
         onPreviewAgentPlan: async (agent_id, promptText) => {

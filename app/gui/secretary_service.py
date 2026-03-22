@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import calendar
+import uuid
 from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -3897,13 +3898,14 @@ class SecretaryService:
         )
         text = re.sub(r"\b(?:a|an|the)\b\s+(?=(report|essay|document|brief|summary|paper|article)\b)", "", text, flags=re.IGNORECASE)
         text = re.sub(r"\b(report|essay|document|brief|summary|paper|article|markdown|pdf)\b", " ", text, flags=re.IGNORECASE)
-        text = re.sub(r"\b(?:and|then)\s+(?:write|create|generate|draft|prepare|make|compose|build|save)\b.*$", "", text, flags=re.IGNORECASE)
-        text = re.sub(r"\bwith sources?\b.*$", "", text, flags=re.IGNORECASE)
-        text = re.sub(r"\b(?:as|into|for)\s+(?:a|an|the)?\s*(?:report|essay|document|brief|summary|paper|article)\b.*$", "", text, flags=re.IGNORECASE)
+        text = re.sub(r"(?is)\b(?:and|then)\s+(?:write|create|generate|draft|prepare|make|compose|build|save)\b.*$", "", text)
+        text = re.sub(r"(?is)\bwith sources?\b.*$", "", text)
+        text = re.sub(r"(?is)\b(?:as|into|for)\s+(?:a|an|the)?\s*(?:report|essay|document|brief|summary|paper|article)\b.*$", "", text)
         about_match = re.search(r"\b(?:about|on|regarding)\s+(.+)$", text, flags=re.IGNORECASE)
         if about_match:
             text = str(about_match.group(1) or "").strip()
-        text = re.sub(r"\b(?:with|including|include)\b.*$", "", text, flags=re.IGNORECASE)
+        text = re.sub(r"(?is)\b(?:with|including|include)\b.*$", "", text)
+        text = re.sub(r"(?is)\n\s*[-*]\s+.+$", "", text)
         text = re.sub(r"\s+", " ", text).strip(" -:.,")
         return text or str(prompt or "").strip()
 
@@ -3948,6 +3950,13 @@ class SecretaryService:
             parts.append(f"Live web research notes:\n{research_placeholder}")
         return "\n\n".join(part for part in parts if part).strip()
 
+    def _can_use_live_web_search(self) -> bool:
+        try:
+            from app.automation.browser import sync_playwright as _sync_playwright  # type: ignore
+            return _sync_playwright is not None
+        except Exception:
+            return False
+
     def _synthesize_skill_plan_actions(
         self,
         prompt: str,
@@ -3965,22 +3974,20 @@ class SecretaryService:
         title = self._infer_report_title(clean_prompt, query=query)
         report_format = self._infer_report_format(clean_prompt)
         open_report = "desktop" in tools
-        if wants_document and "browser" in tools and query:
+        lower = clean_prompt.lower()
+        wants_structured_essay = ("include" in lower and ("abstract" in lower or "introduction" in lower or "conclusion" in lower)) or ("essay" in lower and ("abstract" in lower or "key takeaways" in lower))
+        if wants_document and query and wants_structured_essay:
             return [
-                {"action": "skill.research_web", "query": query, "max_results": 3},
-                {
-                    "action": "skill.write_report",
-                    "title": title,
-                    "summary": self._compose_report_summary(clean_prompt, research_placeholder="{{last_result}}"),
-                    "format": report_format,
-                    "open": open_report,
-                },
+                {"action": "skill.generate_outline", "topic": query, "request": clean_prompt, "min_sections": 3, "max_sections": 5},
+                {"action": "skill.expand_outline", "topic": query, "request": clean_prompt, "outline": "{{last_result}}"},
+                {"action": "skill.validate_draft", "topic": query, "request": clean_prompt, "draft": "{{last_result}}"},
+                {"action": "skill.write_report", "title": title, "markdown": "{{last_result}}", "format": report_format, "open": open_report},
             ]
         if wants_document:
             return [
                 {"action": "skill.write_report", "title": title, "summary": clean_prompt, "format": report_format, "open": open_report},
             ]
-        if wants_research and query:
+        if wants_research and query and self._can_use_live_web_search():
             return [
                 {"action": "skill.research_web", "query": query, "max_results": 3},
             ]
@@ -3998,8 +4005,38 @@ class SecretaryService:
             return actions
         if not self._prompt_requests_document(clean_prompt):
             return actions
+        lower = clean_prompt.lower()
+        wants_structured_essay = ("include" in lower and ("abstract" in lower or "introduction" in lower or "conclusion" in lower)) or ("essay" in lower and ("abstract" in lower or "key takeaways" in lower))
+        if wants_structured_essay:
+            synthesized = self._synthesize_skill_plan_actions(clean_prompt, agent_like=agent_like)
+            return synthesized or actions
         tools = set(self._effective_agent_tools(agent_like))
         if "skill" not in tools or "browser" not in tools:
+            return actions
+        if not self._can_use_live_web_search():
+            if any(str(action.get("action", "") or "").strip().lower() == "skill.write_report" for action in actions):
+                normalized_actions = [
+                    dict(action)
+                    for action in actions
+                    if str(action.get("action", "") or "").strip().lower() != "skill.research_web"
+                ]
+                for idx, action in enumerate(normalized_actions):
+                    if str(action.get("action", "") or "").strip().lower() == "skill.write_report":
+                        report_step = dict(action)
+                        query = self._extract_agent_research_query(clean_prompt) or clean_prompt
+                        normalized_actions[idx] = {
+                            "action": "skill.write_report",
+                            "title": str(report_step.get("title") or "").strip() or self._infer_report_title(clean_prompt, query=query),
+                            "summary": str(report_step.get("summary") or "").strip() or clean_prompt,
+                            "format": str(report_step.get("format") or "").strip() or self._infer_report_format(clean_prompt),
+                            "open": bool(report_step.get("open")) if report_step.get("open") is not None else ("desktop" in tools),
+                        }
+                        for key in ("output_path", "path"):
+                            value = str(report_step.get(key) or "").strip()
+                            if value:
+                                normalized_actions[idx][key] = value
+                        break
+                return normalized_actions
             return actions
         query = self._extract_agent_research_query(clean_prompt) or clean_prompt
         report_index: Optional[int] = None
@@ -4030,12 +4067,9 @@ class SecretaryService:
             normalized_actions = [dict(action) for action in actions]
             normalized_actions[report_index] = normalized_report
             return normalized_actions
-        research_step = {
-            "action": "skill.research_web",
-            "query": query,
-            "max_results": 3,
-        }
-        return actions[:report_index] + [research_step, normalized_report] + actions[report_index + 1 :]
+        normalized_actions = [dict(action) for action in actions]
+        normalized_actions[report_index] = normalized_report
+        return normalized_actions
 
     @classmethod
     def _resolve_sequence_value(
@@ -4046,12 +4080,15 @@ class SecretaryService:
     ) -> Any:
         if isinstance(value, str):
             resolved = value
+            last = ""
+            if prior_steps:
+                last = str((prior_steps[-1].get("raw_result") if prior_steps[-1].get("raw_result") is not None else prior_steps[-1].get("result")) or "")
             replacements: Dict[str, str] = {
                 "{{goal}}": str(goal or ""),
-                "{{last_result}}": str((prior_steps[-1].get("result") if prior_steps else "") or ""),
+                "{{last_result}}": last,
             }
             for idx, step in enumerate(prior_steps, start=1):
-                step_result = str(step.get("result", "") or "")
+                step_result = str((step.get("raw_result") if step.get("raw_result") is not None else step.get("result")) or "")
                 replacements[f"{{{{step{idx}.result}}}}"] = step_result
                 replacements[f"{{{{step_{idx}.result}}}}"] = step_result
             for token, replacement in replacements.items():
@@ -4089,17 +4126,49 @@ class SecretaryService:
             started = time.time()
             resolved_cmd = self._resolve_sequence_command(cmd, goal=goal, prior_steps=steps)
             step_result = self.run_automation(action_name=step_name, command=resolved_cmd, agent=agent)
+            soft_success = False
+            soft_note = ""
+            if not step_result.get("success"):
+                try:
+                    tool = str(resolved_cmd.get("tool", "") or "").strip().lower()
+                    action = str(resolved_cmd.get("action", "") or "").strip().lower()
+                    result_text = str(step_result.get("result", "") or "")
+                    lowered = result_text.lower()
+                    if tool == "skill" and action in ("research_web", "web_search"):
+                        if (
+                            "playwright is not installed" in lowered
+                            or "browser search unavailable" in lowered
+                            or "browser not available" in lowered
+                            or "no search provider available" in lowered
+                            or "executable doesn't exist" in lowered
+                            or "install chromium" in lowered
+                            or "live source synthesis failed" in lowered
+                            or "off-topic" in lowered
+                        ):
+                            soft_success = True
+                            soft_note = "Using internal knowledge to continue without web research."
+                except Exception:
+                    soft_success = False
+                    soft_note = ""
+            raw_result = soft_note or str(step_result.get("result", "") or "")
+            display_result = raw_result
+            try:
+                if len(display_result) > 320:
+                    display_result = display_result[:300].rstrip() + "…"
+            except Exception:
+                display_result = raw_result
             steps.append(
                 {
                     "index": idx,
                     "action": self._command_label(resolved_cmd),
                     "command": resolved_cmd,
-                    "success": bool(step_result.get("success")),
-                    "result": str(step_result.get("result", "") or ""),
+                    "success": bool(step_result.get("success")) or soft_success,
+                    "result": display_result,
+                    "raw_result": raw_result,
                     "duration_ms": round((time.time() - started) * 1000, 1),
                 }
             )
-            if not step_result.get("success"):
+            if not step_result.get("success") and not soft_success:
                 break
         success = bool(steps) and all(bool(step.get("success")) for step in steps) and len(steps) == len(commands)
         summary_parts = []
@@ -4598,6 +4667,19 @@ class SecretaryService:
             f"Task agent activated for: {prompt[:80]}{'…' if len(prompt) > 80 else ''}",
             level="info",
         )
+        agent_id = None
+        run_id = None
+        cancel_event = None
+        if isinstance(agent, dict):
+            aid = str(agent.get("id", "")).strip()
+            rid = str(agent.get("run_id", "")).strip()
+            if aid:
+                agent_id = aid
+            if rid:
+                run_id = rid
+            ce = agent.get("__cancel_event")
+            if isinstance(ce, threading.Event):
+                cancel_event = ce
 
         # --- LLM generator callable ---
         # The TaskAgent expects a callable (prompt_text, system_context) -> str.
@@ -4627,7 +4709,15 @@ class SecretaryService:
             result = dispatcher.dispatch(command)
             # Publish feedback to renderer directly
             try:
-                self._emit("ACTION_EXECUTED", {"command": command, "result": result, "source": "task_agent"})
+                payload = {"command": command, "result": result, "source": "task_agent"}
+                if agent_id:
+                    payload["agent_id"] = agent_id
+                if run_id:
+                    payload["run_id"] = run_id
+                    seq = self._agent_manager.next_event_seq(run_id)
+                    if seq is not None:
+                        payload["event_seq"] = seq
+                self._emit("ACTION_EXECUTED", payload)
             except Exception:
                 pass
             # Also publish to event bus if available
@@ -4635,7 +4725,7 @@ class SecretaryService:
                 try:
                     self.event_bus.publish(
                         "ACTION_EXECUTED",
-                        {"command": command, "result": result, "source": "task_agent"},
+                        {"command": command, "result": result, "source": "task_agent", "agent_id": agent_id, "run_id": run_id},
                     )
                 except Exception:
                     pass
@@ -4643,7 +4733,23 @@ class SecretaryService:
 
         # --- Event emitter for agent status ---
         def agent_event_emitter(event_type: str, data: Dict[str, Any]) -> None:
-            self._emit(event_type, data)
+            payload = dict(data or {})
+            if agent_id:
+                payload["agent_id"] = agent_id
+            if run_id:
+                payload["run_id"] = run_id
+                seq = self._agent_manager.next_event_seq(run_id)
+                if seq is not None:
+                    payload["event_seq"] = seq
+            if "step_index" not in payload:
+                try:
+                    if event_type in ("task_agent_step", "agent_react_step", "agent_react_thought"):
+                        if payload.get("iteration") is not None:
+                            payload["step_index"] = int(payload.get("iteration"))
+                except Exception:
+                    pass
+            payload["event_type"] = event_type
+            self._emit(event_type, payload)
             # Also push to activity log
             msg = data.get("summary") or data.get("reason") or data.get("goal", "")
             if event_type == "task_agent_started":
@@ -4774,6 +4880,7 @@ class SecretaryService:
                 planning_enabled=planning_enabled_cfg,
                 replan_limit=replan_limit_cfg,
                 allowed_tools=self._effective_agent_tools(agent) if isinstance(agent, dict) else None,
+                cancel_event=cancel_event,
             )
             if cloud_pref == "avoid":
                 try:
@@ -5138,6 +5245,23 @@ class SecretaryService:
             approved_plan_actions=approved_plan_actions,
         )
 
+    def start_agent_run(
+        self,
+        agent_id: str,
+        prompt: str,
+        allowed_tools: Optional[List[str]] = None,
+        approved_plan_actions: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        return self._automation_service.start_agent_run(
+            agent_id,
+            prompt,
+            allowed_tools=allowed_tools,
+            approved_plan_actions=approved_plan_actions,
+        )
+
+    def cancel_agent_run(self, run_id: str) -> Dict[str, Any]:
+        return self._automation_service.cancel_agent_run(run_id)
+
     def preview_agent_plan(self, agent_id: str, prompt: str) -> Dict[str, Any]:
         return self._automation_service.preview_agent_plan(agent_id=agent_id, prompt=prompt)
 
@@ -5347,6 +5471,8 @@ class AgentManager:
         self._task_queue: List[Dict[str, Any]] = []
         self._task_thread: Optional[threading.Thread] = None
         self._task_paused: bool = False
+        self._active_runs: Dict[str, Dict[str, Any]] = {}
+        self._run_threads: Dict[str, threading.Thread] = {}
         home = os.path.expanduser("~")
         self._store_path = os.path.join(home, ".secretary_agents.json")
 
@@ -5415,6 +5541,8 @@ class AgentManager:
         origin: str = "manual",
         allowed_tools: Optional[List[str]] = None,
         approved_plan_actions: Optional[List[Dict[str, Any]]] = None,
+        run_id: Optional[str] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Dict[str, Any]:
         agent = self.get(agent_id)
         if agent is None:
@@ -5424,6 +5552,8 @@ class AgentManager:
         effective_prompt = manual_prompt or use_goal
         if not effective_prompt:
             return {"success": False, "error": "Prompt or saved goal is required.", "agent": agent.to_dict()}
+        if cancel_event is not None and cancel_event.is_set():
+            return {"success": False, "error": "Canceled", "result": "Canceled", "agent": agent.to_dict()}
         try:
             with self._lock:
                 agent.state = "running"
@@ -5441,6 +5571,10 @@ class AgentManager:
                 agent_payload["tool_restriction_active"] = True
         else:
             agent_payload["tools"] = self._service._effective_agent_tools(agent_payload)
+        if run_id:
+            agent_payload["run_id"] = str(run_id)
+        if cancel_event is not None:
+            agent_payload["__cancel_event"] = cancel_event
         result = self._service.run_automation_from_prompt(
             prompt=effective_prompt,
             agent=agent_payload,
@@ -5459,6 +5593,7 @@ class AgentManager:
                         "steps_count": len(result.get("steps") or []),
                         "goal": effective_prompt or None,
                         "origin": origin,
+                        "run_id": str(run_id) if run_id else None,
                     },
                 })
                 entry = {
@@ -5484,7 +5619,10 @@ class AgentManager:
                 agent.short_term_memory = agent.short_term_memory[-200:]
                 agent.long_term_memory = agent.long_term_memory[-200:]
                 agent.procedures = agent.procedures[-50:]
-                agent.state = "idle" if result.get("success") else "error"
+                next_state = "idle" if result.get("success") else "error"
+                if str(result.get("error") or "").strip().lower() == "canceled":
+                    next_state = "idle"
+                agent.state = next_state
                 agent_snapshot = agent.to_dict()
         except Exception:
             pass
@@ -5498,6 +5636,130 @@ class AgentManager:
         except Exception:
             pass
         return result
+
+    def next_event_seq(self, run_id: str) -> Optional[int]:
+        rid = str(run_id or "").strip()
+        if not rid:
+            return None
+        with self._lock:
+            item = self._active_runs.get(rid)
+            if not item:
+                return None
+            try:
+                current = int(item.get("event_seq") or 0)
+            except Exception:
+                current = 0
+            current += 1
+            item["event_seq"] = current
+            return current
+
+    def start_agent_run(
+        self,
+        agent_id: str,
+        prompt: str,
+        origin: str = "manual",
+        allowed_tools: Optional[List[str]] = None,
+        approved_plan_actions: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        agent = self.get(agent_id)
+        if agent is None:
+            return {"success": False, "error": "Agent not found"}
+        run_id = uuid.uuid4().hex
+        cancel_event = threading.Event()
+        use_goal = str(agent.goal or "").strip()
+        manual_prompt = str(prompt or "").strip()
+        effective_prompt = manual_prompt or use_goal
+        if not effective_prompt:
+            return {"success": False, "error": "Prompt or saved goal is required.", "agent": agent.to_dict()}
+
+        def worker() -> None:
+            try:
+                seq = self.next_event_seq(run_id)
+                self._service._emit(
+                    "agent_run_started",
+                    {
+                        "run_id": run_id,
+                        "agent_id": agent_id,
+                        "goal": effective_prompt,
+                        "origin": origin,
+                        "event_seq": seq,
+                        "event_type": "agent_run_started",
+                    },
+                )
+            except Exception:
+                pass
+            try:
+                result = self.run_agent(
+                    agent_id,
+                    effective_prompt,
+                    origin=origin,
+                    allowed_tools=allowed_tools,
+                    approved_plan_actions=approved_plan_actions,
+                    run_id=run_id,
+                    cancel_event=cancel_event,
+                )
+                canceled = bool(cancel_event.is_set()) or str(result.get("error") or "").strip().lower() == "canceled"
+                try:
+                    seq = self.next_event_seq(run_id)
+                    self._service._emit(
+                        "agent_run_canceled" if canceled else "agent_run_done",
+                        {
+                            "run_id": run_id,
+                            "agent_id": agent_id,
+                            "success": bool(result.get("success")) and (not canceled),
+                            "result": result.get("result"),
+                            "error": result.get("error"),
+                            "source": result.get("source"),
+                            "steps_count": len(result.get("steps") or []),
+                            "agent": result.get("agent"),
+                            "event_seq": seq,
+                            "event_type": "agent_run_canceled" if canceled else "agent_run_done",
+                        },
+                    )
+                except Exception:
+                    pass
+            finally:
+                with self._lock:
+                    self._active_runs.pop(run_id, None)
+                    self._run_threads.pop(run_id, None)
+
+        with self._lock:
+            self._active_runs[run_id] = {"agent_id": agent_id, "cancel_event": cancel_event, "origin": origin, "event_seq": 0}
+            try:
+                agent.state = "running"
+            except Exception:
+                pass
+        th = threading.Thread(target=worker, daemon=True)
+        th.start()
+        with self._lock:
+            self._run_threads[run_id] = th
+        return {"success": True, "run_id": run_id, "agent": agent.to_dict()}
+
+    def cancel_run(self, run_id: str) -> Dict[str, Any]:
+        rid = str(run_id or "").strip()
+        if not rid:
+            return {"success": False, "error": "run_id is required"}
+        with self._lock:
+            item = self._active_runs.get(rid)
+        if not item:
+            return {"success": False, "error": "Run not found"}
+        cancel_event = item.get("cancel_event")
+        if isinstance(cancel_event, threading.Event):
+            cancel_event.set()
+        try:
+            seq = self.next_event_seq(rid)
+            self._service._emit(
+                "agent_run_cancel_requested",
+                {
+                    "run_id": rid,
+                    "agent_id": item.get("agent_id"),
+                    "event_seq": seq,
+                    "event_type": "agent_run_cancel_requested",
+                },
+            )
+        except Exception:
+            pass
+        return {"success": True, "run_id": rid}
 
     def start_schedulers(self) -> None:
         with self._lock:

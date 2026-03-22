@@ -7,6 +7,7 @@ const defaultAgentModule = () => ({
   triggers: ["manual"],
   tools: ["desktop", "browser", "skill"],
   policies: { approval_mode: "allow", risk_threshold: 0.7 },
+  activeRunId: "",
   console: [],
   builderState: {
     prompt: "",
@@ -55,6 +56,7 @@ const defaultWritingAgentModule = () => ({
   triggers: ["manual"],
   tools: ["browser", "desktop", "skill", "n8n"],
   policies: { approval_mode: "allow", risk_threshold: 0.6 },
+  activeRunId: "",
   console: [],
   builderState: {
     prompt: "Write a clear, structured essay on {topic} with intro, body, conclusion, and a short abstract.",
@@ -178,6 +180,7 @@ function AutomationDomain({
   onDeleteAgent,
   onReorderAgents,
   onRunAgent,
+  onCancelAgentRun,
   onPreviewAgentPlan,
   onEnqueueAgentTask,
   onRunCoordinatorPipeline,
@@ -261,13 +264,161 @@ function AutomationDomain({
         timestamp: new Date().toLocaleTimeString([], { hour12: false }),
         ...(entry || {}),
       };
-      const nextConsole = [...(agent.console || []), line].slice(-800);
+      const prevConsole = Array.isArray(agent.console) ? agent.console : [];
+      const last = prevConsole.length > 0 ? prevConsole[prevConsole.length - 1] : null;
+      if (last && last.level === line.level && last.message === line.message) {
+        const bumped = {
+          ...last,
+          count: typeof last.count === "number" ? last.count + 1 : 2,
+          timestamp: line.timestamp,
+        };
+        const nextConsole = prevConsole.slice(0, prevConsole.length - 1);
+        nextConsole.push(bumped);
+        return { ...agent, console: nextConsole.slice(-800) };
+      }
+      const nextConsole = [...prevConsole, line].slice(-800);
       return { ...agent, console: nextConsole };
     });
   };
 
   const appendAgentConsole = (id, level, message) => {
     appendAgentConsoleEntry(id, { level, message });
+  };
+
+  const appendAgentTimelineEvent = (id, event, data) => {
+    const agentId = String(id || "").trim();
+    if (!agentId) return;
+    const runId = String(data?.run_id || "").trim();
+    if (!runId) return;
+    const eventSeqRaw = data?.event_seq;
+    const eventSeq = typeof eventSeqRaw === "number" ? eventSeqRaw : Number(eventSeqRaw || 0);
+    updateAgent(agentId, (agent) => {
+      const timelineRuns = agent && typeof agent.timelineRuns === "object" && agent.timelineRuns ? agent.timelineRuns : {};
+      const current = timelineRuns[runId] && typeof timelineRuns[runId] === "object" ? timelineRuns[runId] : {};
+      const prevEvents = Array.isArray(current.events) ? current.events : [];
+      const nextEvents = prevEvents
+        .concat([{ event, data: { ...(data || {}) }, event_seq: eventSeq > 0 ? eventSeq : 0, received_at: Date.now() }])
+        .slice(-400);
+      const ordered = nextEvents.slice().sort((a, b) => {
+        const sa = Number(a.event_seq || 0);
+        const sb = Number(b.event_seq || 0);
+        if (sa && sb && sa !== sb) return sa - sb;
+        if (sa && !sb) return -1;
+        if (!sa && sb) return 1;
+        return Number(a.received_at || 0) - Number(b.received_at || 0);
+      });
+
+      let goal = String(current.goal || "").trim();
+      let status = String(current.status || "").trim() || "running";
+      let summary = String(current.summary || "").trim();
+      let planSteps = Array.isArray(current.plan_steps) ? current.plan_steps : [];
+      const stepMap = new Map();
+
+      for (const s of planSteps) {
+        const idx = Number(s.step_index || 0);
+        if (!idx) continue;
+        stepMap.set(idx, {
+          step_index: idx,
+          label: String(s.label || `Step ${idx}`),
+          status: String(s.status || "pending"),
+          result: String(s.result || ""),
+          success: typeof s.success === "boolean" ? s.success : null,
+        });
+      }
+
+      for (const evt of ordered) {
+        const et = String(evt?.event || "");
+        const d = evt?.data || {};
+        if (et === "agent_run_started") {
+          const g = String(d.goal || "").trim();
+          if (g) goal = g;
+          status = "running";
+          continue;
+        }
+        if (et === "task_agent_plan_generated") {
+          const plan = d.plan;
+          if (Array.isArray(plan) && plan.length > 0) {
+            planSteps = plan.map((p, i) => ({
+              step_index: i + 1,
+              label: String(p),
+              status: "pending",
+              result: "",
+              success: null,
+            }));
+            stepMap.clear();
+            for (const ps of planSteps) stepMap.set(ps.step_index, ps);
+          }
+          continue;
+        }
+        if (et === "task_agent_step") {
+          const idx = Number(d.step_index || d.iteration || 0);
+          if (!idx) continue;
+          const act = String(d.action || "unknown");
+          const params = d.params && typeof d.params === "object" ? JSON.stringify(d.params).slice(0, 160) : "";
+          const label = `${act}${params ? ` ${params}` : ""}`.trim();
+          for (const [k, v] of stepMap.entries()) {
+            if (Number(k) < idx && String(v?.status || "") === "running") {
+              stepMap.set(k, { ...v, status: "done" });
+            }
+          }
+          const prev = stepMap.get(idx) || { step_index: idx };
+          stepMap.set(idx, {
+            ...prev,
+            step_index: idx,
+            label: label || prev.label || `Step ${idx}`,
+            status: "running",
+          });
+          status = "running";
+          continue;
+        }
+        if (et === "agent_react_step") {
+          const idx = Number(d.step_index || d.iteration || 0);
+          if (!idx) continue;
+          const act = String(d.action || "unknown");
+          const res = String(d.result || "").slice(0, 240);
+          const ok = typeof d.success === "boolean" ? d.success : null;
+          const prev = stepMap.get(idx) || { step_index: idx };
+          stepMap.set(idx, {
+            ...prev,
+            step_index: idx,
+            label: prev.label || act || `Step ${idx}`,
+            status: ok === false ? "error" : "done",
+            result: res || prev.result || "",
+            success: ok,
+          });
+          continue;
+        }
+        if (et === "task_agent_done") {
+          const ok = typeof d.success === "boolean" ? d.success : null;
+          const s = String(d.summary || "").trim();
+          if (s) summary = s;
+          for (const [k, v] of stepMap.entries()) {
+            const st = String(v?.status || "");
+            if (st === "running") {
+              stepMap.set(k, { ...v, status: ok === false ? "error" : "done", success: ok });
+            }
+          }
+          status = ok === false ? "error" : ok === true ? "done" : status;
+          continue;
+        }
+        if (et === "agent_run_canceled") {
+          status = "canceled";
+          continue;
+        }
+        if (et === "agent_run_done") {
+          const ok = typeof d.success === "boolean" ? d.success : null;
+          status = ok === false ? "error" : ok === true ? "done" : status;
+          const res = String(d.result || d.error || "").trim();
+          if (res) summary = res;
+          continue;
+        }
+      }
+
+      const steps = Array.from(stepMap.values()).sort((a, b) => Number(a.step_index || 0) - Number(b.step_index || 0));
+      const nextRun = { run_id: runId, goal, status, summary, plan_steps: planSteps, steps, events: ordered.slice(-300) };
+
+      return { ...agent, timelineRuns: { ...timelineRuns, [runId]: nextRun } };
+    });
   };
 
   const applyAgentRuntimeFromBackend = (agentPayload) => {
@@ -810,15 +961,21 @@ function AutomationDomain({
         if (typeof onRunAgent === "function") {
           const stp = selectedAgent?.builderState || {};
           const promptText = stp.prompt || automationPrompt || "";
+          setMode("timeline");
           setAgentFields(selectedAgentId, { state: "running" });
           const result = await onRunAgent(selectedAgentId, promptText);
           applyAgentRuntimeFromBackend(result?.agent);
-          setAgentFields(selectedAgentId, { state: result?.success === false ? "error" : "idle" });
+          const rid = String(result?.run_id || "").trim();
+          if (rid) {
+            setAgentFields(selectedAgentId, { state: "running", activeRunId: rid });
+            appendAgentConsole(selectedAgentId, "INFO", `Run started (${rid})`);
+          }
           if (result?.success === false) {
+            setAgentFields(selectedAgentId, { state: "error", activeRunId: "" });
             appendAgentConsole(selectedAgentId, "ERROR", String(result.error || "Agent run failed"));
             setToastStatus("Run failed");
           } else {
-            setToastStatus("Run completed");
+            setToastStatus("Run started");
           }
           window.setTimeout(() => setToastStatus(""), 1500);
         }
@@ -831,6 +988,106 @@ function AutomationDomain({
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
   }, [addAgent, onRunAgent, onSaveAgent, selectedAgent, selectedAgentId, automationPrompt]);
+
+  useEffect(() => {
+    const api = window.secretaryApi;
+    if (!api || typeof api.onEvent !== "function") {
+      return undefined;
+    }
+    const unsubscribe = api.onEvent((payload) => {
+      if (!payload || typeof payload !== "object") return;
+      const { event, data } = payload;
+      if (!event || !data || typeof data !== "object") return;
+      const agentId = String(data.agent_id || "").trim();
+      if (!agentId) return;
+      const runId = String(data.run_id || "").trim();
+
+      if (event === "agent_run_started") {
+        appendAgentTimelineEvent(agentId, event, data);
+        setAgentFields(agentId, { state: "running", activeRunId: runId || "" });
+        appendAgentConsole(agentId, "INFO", `Run started${runId ? ` (${runId})` : ""}`);
+        return;
+      }
+      if (event === "agent_run_cancel_requested") {
+        appendAgentTimelineEvent(agentId, event, data);
+        appendAgentConsole(agentId, "INFO", `Cancel requested${runId ? ` (${runId})` : ""}`);
+        return;
+      }
+      if (event === "agent_run_canceled") {
+        appendAgentTimelineEvent(agentId, event, data);
+        setAgentFields(agentId, { state: "idle", activeRunId: "" });
+        applyAgentRuntimeFromBackend(data.agent);
+        appendAgentConsole(agentId, "INFO", `Run canceled${runId ? ` (${runId})` : ""}`);
+        return;
+      }
+      if (event === "agent_run_done") {
+        appendAgentTimelineEvent(agentId, event, data);
+        const ok = Boolean(data.success);
+        setAgentFields(agentId, { state: ok ? "idle" : "error", activeRunId: "" });
+        applyAgentRuntimeFromBackend(data.agent);
+        const msg = String(data.result || data.error || (ok ? "Run completed" : "Run failed"));
+        appendAgentConsole(agentId, ok ? "SUCCESS" : "ERROR", msg);
+        return;
+      }
+
+      if (event === "task_agent_started") {
+        appendAgentTimelineEvent(agentId, event, data);
+        appendAgentConsole(agentId, "INFO", String(data.goal || "Agent started"));
+        return;
+      }
+      if (event === "task_agent_step") {
+        appendAgentTimelineEvent(agentId, event, data);
+        const iter = data.iteration ?? "?";
+        const act = data.action || "unknown";
+        const p = data.params ? JSON.stringify(data.params).slice(0, 160) : "";
+        appendAgentConsole(agentId, "INFO", `Step ${iter}: ${act} ${p}`.trim());
+        return;
+      }
+      if (event === "task_agent_done") {
+        appendAgentTimelineEvent(agentId, event, data);
+        const ok = Boolean(data.success);
+        appendAgentConsole(agentId, ok ? "SUCCESS" : "ERROR", String(data.summary || "Agent done"));
+        return;
+      }
+      if (event === "task_agent_stuck") {
+        appendAgentTimelineEvent(agentId, event, data);
+        appendAgentConsole(agentId, "ERROR", String(data.reason || "Agent stuck"));
+        return;
+      }
+      if (event === "task_agent_max_iterations") {
+        appendAgentTimelineEvent(agentId, event, data);
+        appendAgentConsole(agentId, "ERROR", String(data.reason || "Max iterations reached"));
+        return;
+      }
+      if (event === "task_agent_local_plan_generated" || event === "task_agent_cloud_plan_generated") {
+        appendAgentTimelineEvent(agentId, event, data);
+        appendAgentConsole(agentId, "INFO", `Plan generated (${Number(data.steps_count || 0) || 0} steps)`);
+        return;
+      }
+      if (event === "task_agent_plan_generated") {
+        appendAgentTimelineEvent(agentId, event, data);
+        appendAgentConsole(agentId, "INFO", `Plan generated (${Number(data.steps_count || 0) || 0} steps)`);
+        return;
+      }
+      if (event === "agent_react_step") {
+        appendAgentTimelineEvent(agentId, event, data);
+        const iter = data.iteration ?? "?";
+        const act = data.action || "unknown";
+        const ok = Boolean(data.success);
+        appendAgentConsole(agentId, ok ? "SUCCESS" : "ERROR", `Step ${iter}: ${act}`.trim());
+        return;
+      }
+      if (event === "ACTION_EXECUTED") {
+        appendAgentTimelineEvent(agentId, event, data);
+        const cmd = data.command || {};
+        const act = cmd.action || cmd.tool || "unknown";
+        const res = data.result ? String(data.result).slice(0, 160) : "";
+        appendAgentConsole(agentId, "INFO", `Executed: ${act} → ${res}`.trim());
+        return;
+      }
+    });
+    return unsubscribe;
+  }, []);
 
   if (!selectedAgent) {
     return <div className="domain" style={{ padding: "20px" }}>No agents available.</div>;
@@ -906,7 +1163,7 @@ function AutomationDomain({
     } else {
       appendAgentConsole(selectedAgentId, "INFO", "User approved plan: executing");
     }
-    setMode("console");
+    setMode("timeline");
     setAgentFields(selectedAgentId, { state: "running" });
     try {
       const st = selectedAgent?.builderState || {};
@@ -917,16 +1174,22 @@ function AutomationDomain({
       }
       const result = await onRunAgent(selectedAgentId, approvalPendingPrompt, allowedTools, approvedActions);
       applyAgentRuntimeFromBackend(result?.agent);
-      setAgentFields(selectedAgentId, { state: result?.success === false ? "error" : "idle" });
       if (result?.success === false) {
+        setAgentFields(selectedAgentId, { state: "error", activeRunId: "" });
         appendAgentConsole(selectedAgentId, "ERROR", String(result.error || "Agent run failed"));
         setToastStatus("Run failed");
       } else {
-        appendAgentConsole(selectedAgentId, "SUCCESS", String(result.result || "Agent run completed"));
-        setToastStatus("Run completed");
+        const rid = String(result?.run_id || "").trim();
+        setAgentFields(selectedAgentId, { state: "running", activeRunId: rid || "" });
+        if (rid) {
+          appendAgentConsole(selectedAgentId, "INFO", `Run started (${rid})`);
+        } else {
+          appendAgentConsole(selectedAgentId, "INFO", "Run started");
+        }
+        setToastStatus("Run started");
       }
     } catch (error) {
-      setAgentFields(selectedAgentId, { state: "error" });
+      setAgentFields(selectedAgentId, { state: "error", activeRunId: "" });
       appendAgentConsole(selectedAgentId, "ERROR", `Agent run error: ${error.message}`);
       setToastStatus("Run error");
     } finally {
@@ -979,6 +1242,17 @@ function AutomationDomain({
             }}
           >
             ▶️ Use
+          </button>
+          <button
+            onClick={() => setModeAndPersist("timeline")}
+            style={{
+              border: "1px solid var(--seam)",
+              padding: "6px 10px",
+              color: mode === "timeline" ? "var(--amber)" : "var(--body)",
+              backgroundColor: mode === "timeline" ? "var(--graphite)" : "transparent",
+            }}
+          >
+            🧭 Timeline
           </button>
           <button
             onClick={() => setModeAndPersist("console")}
@@ -1111,12 +1385,17 @@ function AutomationDomain({
                 setAgentFields(selectedAgentId, { state: "running" });
                 const result = await onRunAgent(selectedAgentId, testPrompt);
                 applyAgentRuntimeFromBackend(result?.agent);
-                setAgentFields(selectedAgentId, { state: result?.success === false ? "error" : "idle" });
                 if (result?.success === false) {
+                  setAgentFields(selectedAgentId, { state: "error", activeRunId: "" });
                   appendAgentConsole(selectedAgentId, "ERROR", String(result.error || "Agent run failed"));
                   setToastStatus("Run failed");
                 } else {
-                  setToastStatus("Run completed");
+                  const rid = String(result?.run_id || "").trim();
+                  setAgentFields(selectedAgentId, { state: "running", activeRunId: rid || "" });
+                  if (rid) {
+                    appendAgentConsole(selectedAgentId, "INFO", `Run started (${rid})`);
+                  }
+                  setToastStatus("Run started");
                 }
                 window.setTimeout(() => setToastStatus(""), 1500);
               }
@@ -1134,12 +1413,17 @@ function AutomationDomain({
                 setAgentFields(selectedAgentId, { state: "running" });
                 const result = await onRunAgent(selectedAgentId, promptText);
                 applyAgentRuntimeFromBackend(result?.agent);
-                setAgentFields(selectedAgentId, { state: result?.success === false ? "error" : "idle" });
                 if (result?.success === false) {
+                  setAgentFields(selectedAgentId, { state: "error", activeRunId: "" });
                   appendAgentConsole(selectedAgentId, "ERROR", String(result.error || "Agent run failed"));
                   setToastStatus("Run failed");
                 } else {
-                  setToastStatus("Run completed");
+                  const rid = String(result?.run_id || "").trim();
+                  setAgentFields(selectedAgentId, { state: "running", activeRunId: rid || "" });
+                  if (rid) {
+                    appendAgentConsole(selectedAgentId, "INFO", `Run started (${rid})`);
+                  }
+                  setToastStatus("Run started");
                 }
                 window.setTimeout(() => setToastStatus(""), 1500);
               }
@@ -1149,6 +1433,28 @@ function AutomationDomain({
           >
             [QUICK RUN]
           </button>
+          {String(selectedAgent?.activeRunId || "").trim() && typeof onCancelAgentRun === "function" ? (
+            <button
+              onClick={async () => {
+                const rid = String(selectedAgent?.activeRunId || "").trim();
+                if (!rid) return;
+                try {
+                  await onCancelAgentRun(rid);
+                  appendAgentConsole(selectedAgentId, "INFO", `Cancel requested (${rid})`);
+                  setToastStatus("Cancel requested");
+                  window.setTimeout(() => setToastStatus(""), 1500);
+                } catch (error) {
+                  appendAgentConsole(selectedAgentId, "ERROR", `Cancel failed: ${String(error?.message || error)}`);
+                  setToastStatus("Cancel failed");
+                  window.setTimeout(() => setToastStatus(""), 1500);
+                }
+              }}
+              title="Request cancellation for the active run"
+              style={{ border: "1px solid var(--seam)", padding: "6px 10px", color: "var(--red-err)" }}
+            >
+              [CANCEL RUN]
+            </button>
+          ) : null}
           <button
             onClick={async () => {
               const st = selectedAgent?.builderState || {};
@@ -1322,7 +1628,15 @@ function AutomationDomain({
                           setAgentFields(agent.id, { state: "running" });
                           const result = await onRunAgent(agent.id, promptText);
                           applyAgentRuntimeFromBackend(result?.agent);
-                          setAgentFields(agent.id, { state: result?.success === false ? "error" : "idle" });
+                          if (result?.success === false) {
+                            setAgentFields(agent.id, { state: "error", activeRunId: "" });
+                          } else {
+                            const rid = String(result?.run_id || "").trim();
+                            setAgentFields(agent.id, { state: "running", activeRunId: rid || "" });
+                            if (rid) {
+                              appendAgentConsole(agent.id, "INFO", `Run started (${rid})`);
+                            }
+                          }
                         }
                       }}
                       style={{ border: "1px solid var(--seam)", padding: "4px 6px", fontSize: "11px" }}
@@ -2119,9 +2433,16 @@ function AutomationDomain({
                               ];
                               const result = await onRunAgent(selectedAgentId, `Run workflow ${wf}`, undefined, plan);
                               applyAgentRuntimeFromBackend(result?.agent);
-                              setAgentFields(selectedAgentId, { state: result?.success === false ? "error" : "idle" });
-                              appendAgentConsole(selectedAgentId, result?.success === false ? "ERROR" : "SUCCESS", String(result?.result || result?.error || "n8n executed"));
-                              setToastStatus(result?.success === false ? "n8n failed" : "n8n ok");
+                              if (result?.success === false) {
+                                setAgentFields(selectedAgentId, { state: "error", activeRunId: "" });
+                                appendAgentConsole(selectedAgentId, "ERROR", String(result?.error || "n8n run failed"));
+                                setToastStatus("n8n failed");
+                              } else {
+                                const rid = String(result?.run_id || "").trim();
+                                setAgentFields(selectedAgentId, { state: "running", activeRunId: rid || "" });
+                                appendAgentConsole(selectedAgentId, "INFO", `Workflow started${rid ? ` (${rid})` : ""}`);
+                                setToastStatus("n8n started");
+                              }
                               window.setTimeout(() => setToastStatus(""), 1200);
                             } catch (error) {
                               setAgentFields(selectedAgentId, { state: "error" });
@@ -2504,9 +2825,16 @@ function AutomationDomain({
                           const plan = [{ action: "n8n.run_workflow", workflow: wf, input: {} }];
                           const result = await onRunAgent(selectedAgentId, `Run workflow ${wf}`, undefined, plan);
                           applyAgentRuntimeFromBackend(result?.agent);
-                          setAgentFields(selectedAgentId, { state: result?.success === false ? "error" : "idle" });
-                          appendAgentConsole(selectedAgentId, result?.success === false ? "ERROR" : "SUCCESS", String(result?.result || result?.error || "n8n executed"));
-                          setToastStatus(result?.success === false ? "n8n failed" : "n8n ok");
+                          if (result?.success === false) {
+                            setAgentFields(selectedAgentId, { state: "error", activeRunId: "" });
+                            appendAgentConsole(selectedAgentId, "ERROR", String(result?.error || "n8n run failed"));
+                            setToastStatus("n8n failed");
+                          } else {
+                            const rid = String(result?.run_id || "").trim();
+                            setAgentFields(selectedAgentId, { state: "running", activeRunId: rid || "" });
+                            appendAgentConsole(selectedAgentId, "INFO", `Workflow started${rid ? ` (${rid})` : ""}`);
+                            setToastStatus("n8n started");
+                          }
                           window.setTimeout(() => setToastStatus(""), 1200);
                         } catch (error) {
                           setAgentFields(selectedAgentId, { state: "error" });
@@ -2749,21 +3077,23 @@ function AutomationDomain({
                           ...(outputPath ? { output_path: outputPath } : {}),
                         },
                       ];
-                      setMode("console");
+                      setMode("timeline");
                       setAgentFields(selectedAgentId, { state: "running" });
                       try {
                         const result = await onRunAgent(selectedAgentId, promptText, undefined, plan);
                         applyAgentRuntimeFromBackend(result?.agent);
-                        setAgentFields(selectedAgentId, { state: result?.success === false ? "error" : "idle" });
                         if (result?.success === false) {
+                          setAgentFields(selectedAgentId, { state: "error", activeRunId: "" });
                           appendAgentConsole(selectedAgentId, "ERROR", String(result.error || "Run failed"));
                           setToastStatus("Run failed");
                         } else {
-                          appendAgentConsole(selectedAgentId, "SUCCESS", String(result.result || "Run completed"));
-                          setToastStatus("Run completed");
+                          const rid = String(result?.run_id || "").trim();
+                          setAgentFields(selectedAgentId, { state: "running", activeRunId: rid || "" });
+                          appendAgentConsole(selectedAgentId, "INFO", `Run started${rid ? ` (${rid})` : ""}`);
+                          setToastStatus("Run started");
                         }
                       } catch (error) {
-                        setAgentFields(selectedAgentId, { state: "error" });
+                        setAgentFields(selectedAgentId, { state: "error", activeRunId: "" });
                         appendAgentConsole(selectedAgentId, "ERROR", `Run error: ${error.message}`);
                         setToastStatus("Run error");
                       } finally {
@@ -2786,7 +3116,15 @@ function AutomationDomain({
                       setAgentFields(selectedAgentId, { state: "running" });
                       const result = await onRunAgent(selectedAgentId, testPrompt);
                       applyAgentRuntimeFromBackend(result?.agent);
-                      setAgentFields(selectedAgentId, { state: result?.success === false ? "error" : "idle" });
+                      if (result?.success === false) {
+                        setAgentFields(selectedAgentId, { state: "error", activeRunId: "" });
+                      } else {
+                        const rid = String(result?.run_id || "").trim();
+                        setAgentFields(selectedAgentId, { state: "running", activeRunId: rid || "" });
+                        if (rid) {
+                          appendAgentConsole(selectedAgentId, "INFO", `Run started (${rid})`);
+                        }
+                      }
                     });
                   }}
                   style={{
@@ -2838,6 +3176,107 @@ function AutomationDomain({
                 </button>
               </div>
             </div>
+          </div>
+        ) : mode === "timeline" ? (
+          <div style={{ flex: 1, padding: "20px", overflowY: "auto" }}>
+            {(() => {
+              const runs = selectedAgent && typeof selectedAgent.timelineRuns === "object" && selectedAgent.timelineRuns ? selectedAgent.timelineRuns : {};
+              const activeRid = String(selectedAgent?.activeRunId || "").trim();
+              const keys = Object.keys(runs || {});
+              const rid = activeRid || (keys.length > 0 ? keys[keys.length - 1] : "");
+              const run = rid ? runs[rid] : null;
+              if (!run) {
+                return (
+                  <div style={{ maxWidth: "900px", margin: "0 auto" }}>
+                    <div style={{ fontSize: "12px", color: "var(--dim)", marginBottom: "10px" }}>Execution Timeline</div>
+                    <div style={{ border: "1px solid var(--seam)", padding: "14px", borderRadius: "6px", color: "var(--dim)" }}>
+                      No run timeline yet. Start a run to see live progress here.
+                    </div>
+                  </div>
+                );
+              }
+
+              const steps = Array.isArray(run.steps) ? run.steps : [];
+              const status = String(run.status || "running");
+              const headerColor = status === "done" ? "var(--green-ok)" : status === "error" ? "var(--red-err)" : status === "canceled" ? "var(--dim)" : "var(--amber)";
+              const statusLabel = status === "done" ? "Completed" : status === "error" ? "Failed" : status === "canceled" ? "Canceled" : "Running";
+
+              return (
+                <div style={{ maxWidth: "900px", margin: "0 auto" }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", marginBottom: "12px" }}>
+                    <div>
+                      <div style={{ fontSize: "12px", color: "var(--dim)" }}>Execution Timeline</div>
+                      <div style={{ fontSize: "14px", color: headerColor, fontFamily: "var(--font-mono)" }}>{statusLabel}</div>
+                    </div>
+                    <div style={{ display: "flex", gap: "8px" }}>
+                      <button onClick={() => setMode("console")} style={{ border: "1px solid var(--seam)", padding: "6px 10px" }}>
+                        📋 Console
+                      </button>
+                      {String(selectedAgent?.activeRunId || "").trim() && typeof onCancelAgentRun === "function" ? (
+                        <button
+                          onClick={async () => {
+                            const crid = String(selectedAgent?.activeRunId || "").trim();
+                            if (!crid) return;
+                            try {
+                              await onCancelAgentRun(crid);
+                              appendAgentConsole(selectedAgentId, "INFO", `Cancel requested (${crid})`);
+                              setToastStatus("Cancel requested");
+                              window.setTimeout(() => setToastStatus(""), 1500);
+                            } catch (error) {
+                              appendAgentConsole(selectedAgentId, "ERROR", `Cancel failed: ${String(error?.message || error)}`);
+                              setToastStatus("Cancel failed");
+                              window.setTimeout(() => setToastStatus(""), 1500);
+                            }
+                          }}
+                          style={{ border: "1px solid var(--seam)", padding: "6px 10px", color: "var(--red-err)" }}
+                        >
+                          [CANCEL RUN]
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+
+                  <div style={{ border: "1px solid var(--seam)", padding: "14px", borderRadius: "6px", marginBottom: "12px" }}>
+                    <div style={{ fontSize: "12px", color: "var(--dim)", marginBottom: "6px" }}>Run</div>
+                    <div style={{ fontFamily: "var(--font-mono)", fontSize: "12px", color: "var(--body)" }}>
+                      <div>run_id: {String(run.run_id || "")}</div>
+                      <div>goal: {String(run.goal || "").slice(0, 240)}</div>
+                      {String(run.summary || "").trim() ? <div>summary: {String(run.summary || "").slice(0, 240)}</div> : null}
+                    </div>
+                  </div>
+
+                  <div style={{ border: "1px solid var(--seam)", padding: "14px", borderRadius: "6px" }}>
+                    <div style={{ fontSize: "12px", color: "var(--dim)", marginBottom: "10px" }}>Plan</div>
+                    {steps && steps.length > 0 ? (
+                      <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+                        {steps.map((s, i) => {
+                          const st = String(s.status || "pending");
+                          const idx = Number(s.step_index || 0) || i + 1;
+                          const label = String(s.label || `Step ${idx}`);
+                          const icon = st === "done" ? "✔" : st === "error" ? "✖" : st === "running" ? "🔄" : "⏳";
+                          const color = st === "done" ? "var(--green-ok)" : st === "error" ? "var(--red-err)" : st === "running" ? "var(--amber)" : "var(--dim)";
+                          return (
+                            <div key={`${idx}-${label}`} style={{ border: "1px solid rgba(255,255,255,0.08)", padding: "10px", borderRadius: "6px" }}>
+                              <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+                                <div style={{ color, width: "18px", textAlign: "center" }}>{icon}</div>
+                                <div style={{ fontSize: "13px", color: "var(--bright)" }}>{`Step ${idx}: ${label}`}</div>
+                              </div>
+                              {String(s.result || "").trim() ? (
+                                <div style={{ marginTop: "6px", fontSize: "12px", color: "var(--body)", fontFamily: "var(--font-mono)" }}>
+                                  {String(s.result || "")}
+                                </div>
+                              ) : null}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <div style={{ color: "var(--dim)" }}>Waiting for steps…</div>
+                    )}
+                  </div>
+                </div>
+              );
+            })()}
           </div>
         ) : (
           <div style={{ flex: 1, padding: "20px", overflowY: "auto" }}>

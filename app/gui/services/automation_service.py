@@ -86,6 +86,26 @@ class AutomationService:
             approved_plan_actions=approved_plan_actions,
         )
 
+    def start_agent_run(
+        self,
+        agent_id: str,
+        prompt: str,
+        allowed_tools: Optional[List[str]] = None,
+        approved_plan_actions: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        h = self._host
+        return h._agent_manager.start_agent_run(
+            agent_id,
+            prompt,
+            origin="manual",
+            allowed_tools=allowed_tools,
+            approved_plan_actions=approved_plan_actions,
+        )
+
+    def cancel_agent_run(self, run_id: str) -> Dict[str, Any]:
+        h = self._host
+        return h._agent_manager.cancel_run(run_id)
+
     def preview_agent_plan(self, agent_id: str, prompt: str) -> Dict[str, Any]:
         h = self._host
         task_agent_ready = bool(TASK_AGENT_AVAILABLE and TaskAgent is not None)

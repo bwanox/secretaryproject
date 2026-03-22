@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -1214,6 +1215,7 @@ class TaskAgent:
         planning_enabled: Optional[bool] = None,
         replan_limit: Optional[int] = None,
         allowed_tools: Optional[List[str]] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> None:
         self._llm = llm_generator
         self._execute = action_executor
@@ -1229,6 +1231,8 @@ class TaskAgent:
         self._replan_limit = REPLAN_MAX_ATTEMPTS if replan_limit is None else max(0, int(replan_limit))
         self._replan_attempts = 0
         self._allowed_tools: Optional[set[str]] = set([t.strip() for t in (allowed_tools or [])]) if allowed_tools else None
+        self._cancel_event = cancel_event if isinstance(cancel_event, threading.Event) else None
+        self._vision_enabled = bool(enable_vision)
         self._screen_capture = ScreenStateCapture(
             desktop_controller=desktop_controller,
             enable_ocr=True,
@@ -1329,6 +1333,17 @@ class TaskAgent:
         Returns:
             AgentResult with success/failure, steps taken, and summary.
         """
+        if self._cancel_event is not None and self._cancel_event.is_set():
+            if self._emit:
+                self._emit("task_agent_done", {"goal": goal, "summary": "Canceled", "success": False})
+            return AgentResult(
+                success=False,
+                summary="Canceled",
+                steps=[],
+                total_iterations=0,
+                total_duration_ms=0.0,
+                goal=goal,
+            )
         # --- Phase 5: Try procedure replay first ---
         replay_result = self._try_procedure_replay(goal)
         if replay_result is not None:
@@ -1386,13 +1401,7 @@ class TaskAgent:
                     "steps_count": len(plan),
                     "plan": self._format_plan(self._planned_actions),
                 })
-
-        return exec_agent.run(
-            goal=goal,
-            initial_state=initial_state,
-            planner_agent=planner_agent,
-            verifier_agent=verifier_agent,
-        )
+        return self._run_react_loop(goal=goal, max_iterations=self._max_iterations, vision_enabled=self._vision_enabled)
 
     # ------------------------------------------------------------------
     # Observe
@@ -2868,8 +2877,20 @@ Examples:
 
         if self._emit:
             self._emit("agent_react_start", {"goal": goal, "max_iterations": limit})
+            self._emit("task_agent_started", {"goal": goal, "max_iterations": limit})
 
         for iteration in range(1, limit + 1):
+            if self._cancel_event is not None and self._cancel_event.is_set():
+                if self._emit:
+                    self._emit("task_agent_done", {"goal": goal, "summary": "Canceled", "success": False})
+                return AgentResult(
+                    success=False,
+                    summary="Canceled",
+                    steps=steps,
+                    total_iterations=iteration - 1,
+                    total_duration_ms=(time.time() - start_ts) * 1000,
+                    goal=goal,
+                )
             iter_start = time.time()
 
             # 1. Observe
@@ -2947,6 +2968,8 @@ Examples:
             action_name = str(parsed_action.get("action", "")).strip().lower()
             if action_name == "done":
                 summary = str(parsed_action.get("summary", "Task completed"))
+                if self._emit:
+                    self._emit("task_agent_done", {"goal": goal, "summary": summary, "success": True, "iteration": iteration})
                 return AgentResult(
                     success=True,
                     summary=summary,
@@ -2957,6 +2980,8 @@ Examples:
                 )
             if action_name == "stuck":
                 reason = str(parsed_action.get("reason", "Unknown reason"))
+                if self._emit:
+                    self._emit("task_agent_stuck", {"goal": goal, "reason": reason, "iteration": iteration})
                 return AgentResult(
                     success=False,
                     summary=f"Stuck: {reason}",
@@ -2965,6 +2990,10 @@ Examples:
                     total_duration_ms=(time.time() - start_ts) * 1000,
                     goal=goal,
                 )
+
+            if self._emit:
+                params = {k: v for k, v in parsed_action.items() if k != "action"}
+                self._emit("task_agent_step", {"goal": goal, "iteration": iteration, "action": action_name, "params": params})
 
             # 7. Execute action
             try:
@@ -3004,6 +3033,8 @@ Examples:
 
             time.sleep(self._step_delay)
 
+        if self._emit:
+            self._emit("task_agent_max_iterations", {"goal": goal, "reason": f"Reached iteration limit ({limit})"})
         return AgentResult(
             success=False,
             summary=f"Reached iteration limit ({limit}) without completing the goal",

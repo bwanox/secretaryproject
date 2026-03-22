@@ -1,5 +1,7 @@
 from typing import Any, List, Optional
 import os
+import subprocess
+import sys
 from urllib.parse import parse_qs, quote_plus, unquote, urlparse
 
 try:
@@ -9,6 +11,8 @@ try:
 except Exception as exc:
     sync_playwright = None  # type: ignore
     _PLAYWRIGHT_IMPORT_ERROR = exc
+
+_PLAYWRIGHT_INSTALL_ATTEMPTED = False
 
 class BrowserManager:
     """
@@ -24,6 +28,7 @@ class BrowserManager:
         self._launch_browser()
 
     def _launch_browser(self):
+        global _PLAYWRIGHT_INSTALL_ATTEMPTED
         launch_kwargs = {
             "user_data_dir": self.user_data_dir,
             "headless": False,
@@ -42,11 +47,24 @@ class BrowserManager:
                     channel="chrome",
                 )
             except Exception as fallback_exc:
-                raise RuntimeError(
-                    "Playwright browser is unavailable. Install Chromium with "
-                    "'python -m playwright install chromium' (or 'playwright install'). "
-                    f"Original error: {text}. Fallback error: {fallback_exc}"
-                ) from fallback_exc
+                if not _PLAYWRIGHT_INSTALL_ATTEMPTED:
+                    _PLAYWRIGHT_INSTALL_ATTEMPTED = True
+                    try:
+                        subprocess.run(
+                            [sys.executable, "-m", "playwright", "install", "chromium"],
+                            check=False,
+                            capture_output=True,
+                            timeout=240,
+                        )
+                        self.browser = self.playwright.chromium.launch_persistent_context(**launch_kwargs)
+                    except Exception:
+                        self.browser = None
+                if self.browser is None:
+                    raise RuntimeError(
+                        "Playwright browser is unavailable. Install Chromium with "
+                        "'python -m playwright install chromium' (or 'playwright install'). "
+                        f"Original error: {text}. Fallback error: {fallback_exc}"
+                    ) from fallback_exc
         self.page = self.browser.new_page()
 
     def open_page(self, url: str):
