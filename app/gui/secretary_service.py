@@ -4364,9 +4364,19 @@ class SecretaryService:
             dispatcher = None
         def llm_generator(prompt_text: str, system_context: Optional[str] = None, format: Optional[str] = None) -> str:
             chunks: List[str] = []
+            max_chars = 6000
+            try:
+                sc = str(system_context or "").lower()
+                pt = str(prompt_text or "").lower()
+                if "return only a json" in sc or "json array" in sc or "valid json" in sc:
+                    max_chars = 8000
+                if "expand the outline" in pt or "markdown headings" in pt or "## key takeaways" in pt or "write a complete markdown" in pt:
+                    max_chars = 16000
+            except Exception:
+                max_chars = 6000
             for chunk in self.ollama.generate_response(prompt_text, system_context=system_context, format=format):
                 chunks.append(chunk)
-                if len("".join(chunks)) > 4000:
+                if len("".join(chunks)) > max_chars:
                     break
             return "".join(chunks).strip()
         if dispatcher is not None:

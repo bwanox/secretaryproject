@@ -1119,7 +1119,9 @@ class ActionDispatcher:
                 "- Do not repeat or reference the user instructions.\n"
                 "- Do not include instruction-like phrases (e.g., Include:, Keep it concise, well-structured) or checklists of required headings.\n"
                 "- Use the outline as the source of truth: keep the same headings in the same order.\n"
-                "- Expand each bullet into 2–4 sentences under the same section.\n"
+                "- For every heading in the outline: write one paragraph (2–5 sentences) under that heading.\n"
+                "- For ## Key takeaways: write 4–6 bullet points.\n"
+                "- Do not skip sections. Do not output only one section.\n"
                 "- Do not rewrite from scratch.\n\n"
                 "Required structure (use markdown headings with these exact labels):\n"
                 "- # <Title>\n"
@@ -1128,6 +1130,9 @@ class ActionDispatcher:
                 "- ## <3–5 body section headings>\n"
                 "- ## Conclusion\n"
                 "- ## Key takeaways\n\n"
+                "Self-check before you finish:\n"
+                "- Confirm you included content under every heading from the outline.\n"
+                "- If any heading is missing, add it with a paragraph.\n\n"
                 f"User request:\n{request or topic}\n\n"
                 f"Outline:\n{outline}"
             )
@@ -1146,22 +1151,46 @@ class ActionDispatcher:
                     missing.append("Key takeaways")
                 if missing:
                     append_prompt = (
-                        "Append the missing sections to the end of the document.\n\n"
+                        "Write ONLY the missing sections in markdown so they can be appended to the document.\n\n"
                         f"Topic: {topic}\n"
                         f"Missing sections: {', '.join(missing)}\n\n"
                         "Rules:\n"
-                        "- Do not change any existing text.\n"
-                        "- Use markdown headings exactly: ## Conclusion, ## Key takeaways\n"
+                        "- Output ONLY the missing sections (do not repeat the full document).\n"
+                        "- Use headings exactly: ## Conclusion, ## Key takeaways\n"
                         "- Conclusion: 1 short paragraph.\n"
-                        "- Key takeaways: 4–6 bullet points.\n\n"
-                        f"Document:\n{md}"
+                        "- Key takeaways: 4–6 bullet points.\n"
                     )
-                    md2 = str(self._llm_generator(append_prompt, None) or "").strip()
-                    if md2:
-                        md = md2
+                    patch = str(self._llm_generator(append_prompt, None) or "").strip()
+                    if patch:
+                        if re.search(r"(?im)^\s{0,3}#\s+.+$", patch) or re.search(r"(?im)^\s{0,3}##[ \t\u00A0]*Abstract\b", patch):
+                            md = patch
+                        else:
+                            md = md.rstrip() + "\n\n" + patch.lstrip()
             except Exception:
                 pass
-            return self._normalize_draft_markdown(md)
+            md = self._normalize_draft_markdown(md)
+            try:
+                coverage_ok = self._report_has_required_structure(md)
+                if not coverage_ok and self._llm_generator:
+                    missing2 = self._report_missing_sections(md)
+                    if missing2:
+                        repair_prompt = (
+                            "Fix the document by adding the missing sections. Do not remove any content.\n\n"
+                            f"Topic: {topic}\n"
+                            f"Missing sections: {', '.join(missing2)}\n\n"
+                            "Rules:\n"
+                            "- Return the FULL document.\n"
+                            "- Preserve existing headings/content and add what is missing.\n"
+                            "- Do not add new headings beyond the outline.\n\n"
+                            f"Outline:\n{outline}\n\n"
+                            f"Document:\n{md}"
+                        )
+                        repaired = str(self._llm_generator(repair_prompt, None) or "").strip()
+                        if repaired:
+                            md = self._normalize_draft_markdown(repaired)
+            except Exception:
+                pass
+            return md
         if a == "clean_draft":
             topic = str((params or {}).get("topic", "") or (params or {}).get("query", "") or "").strip()
             request = str((params or {}).get("request", "") or (params or {}).get("prompt", "") or "").strip()
@@ -1195,6 +1224,13 @@ class ActionDispatcher:
                 out = ""
             out = self._normalize_draft_markdown(out or cleaned)
             out = self._strip_instruction_leakage(out)
+            try:
+                before_missing = self._report_missing_sections(cleaned)
+                after_missing = self._report_missing_sections(out)
+                if (not before_missing) and after_missing:
+                    return cleaned
+            except Exception:
+                pass
             return out
         if a == "validate_draft":
             topic = str((params or {}).get("topic", "") or (params or {}).get("query", "") or "").strip()
@@ -1221,23 +1257,47 @@ class ActionDispatcher:
                         missing_sections.append("Key takeaways")
                 if missing_sections:
                     add_prompt = (
-                        "Fix the document by adding the missing sections. Do not remove any content.\n\n"
+                        "Write ONLY the missing sections in markdown so they can be appended to the document.\n\n"
                         f"Topic: {topic}\n"
                         f"User request:\n{request or topic}\n\n"
                         f"Missing sections: {', '.join(missing_sections)}\n\n"
                         "Rules:\n"
-                        "- Keep existing headings/content unchanged.\n"
-                        "- Use markdown headings exactly: ## Conclusion, ## Key takeaways\n"
+                        "- Output ONLY the missing sections (do not repeat the full document).\n"
+                        "- Use headings exactly: ## Conclusion, ## Key takeaways\n"
                         "- Conclusion: 1 short paragraph summarizing the essay.\n"
-                        "- Key takeaways: 4–6 bullet points.\n\n"
-                        f"Document:\n{candidate}"
+                        "- Key takeaways: 4–6 bullet points.\n"
                     )
                     try:
                         updated = str(self._llm_generator(add_prompt, None) or "").strip()
                     except Exception:
                         updated = ""
                     if updated:
-                        candidate = self._normalize_draft_markdown(updated)
+                        if re.search(r"(?im)^\s{0,3}#\s+.+$", updated) or re.search(r"(?im)^\s{0,3}##[ \t\u00A0]*Abstract\b", updated):
+                            candidate = self._normalize_draft_markdown(updated)
+                        else:
+                            candidate = self._normalize_draft_markdown(candidate.rstrip() + "\n\n" + updated.lstrip())
+                        continue
+                incomplete = self._report_incomplete_sections(candidate)
+                if incomplete and self._llm_generator:
+                    expand_prompt = (
+                        "Improve the document by expanding the listed sections that are incomplete.\n\n"
+                        f"Topic: {topic}\n"
+                        f"User request:\n{request or topic}\n\n"
+                        f"Incomplete sections: {', '.join(incomplete)}\n\n"
+                        "Rules:\n"
+                        "- Return the FULL document.\n"
+                        "- Preserve all headings and existing content; only expand the incomplete sections.\n"
+                        "- Do not skip sections. Do not output only one section.\n"
+                        "- Key takeaways must be 4–6 bullet points.\n\n"
+                        f"Document:\n{candidate}"
+                    )
+                    try:
+                        expanded = str(self._llm_generator(expand_prompt, None) or "").strip()
+                    except Exception:
+                        expanded = ""
+                    if expanded:
+                        candidate = self._normalize_draft_markdown(expanded)
+                        candidate = self._strip_instruction_leakage(candidate)
                         continue
                 problems = failures or ["failed validation"]
                 fix_prompt = (
@@ -1254,6 +1314,7 @@ class ActionDispatcher:
                     "- Remove instruction leakage (e.g., Include:, Keep it concise, well-structured, lists of required headings).\n"
                     "- Remove repeated lines/phrases and tighten wording.\n"
                     "- Make content specific (use concrete examples, mechanisms, or comparisons appropriate to the topic).\n"
+                    "- Preserve all sections; do not drop headings.\n"
                     "- Do not rewrite from scratch; improve the current draft.\n\n"
                     f"Current draft:\n{candidate}"
                 )
@@ -1817,7 +1878,7 @@ class ActionDispatcher:
         kt = section_text("Key takeaways")
         kt_bullets = len(re.findall(r"(?m)^\s*[-*]\s+.+$", kt))
         kt_words = len(re.findall(r"[A-Za-z0-9']+", kt))
-        if kt_bullets < 3 and kt_words < 25:
+        if kt_bullets < 4 and kt_words < 25:
             return False
         lvl2 = re.findall(r"(?m)^\s{0,3}##\s+(.+)$", text)
         if len(lvl2) < 5:
@@ -1834,6 +1895,74 @@ class ActionDispatcher:
         if "key takeaways" not in lowered:
             return False
         return True
+
+    @staticmethod
+    def _report_missing_sections(md: str) -> List[str]:
+        text = str(md or "")
+        if not text:
+            return ["Title", "Abstract", "Introduction", "Conclusion", "Key takeaways"]
+        missing: List[str] = []
+        if not re.search(r"(?m)^\s{0,3}#\s+.+$", text):
+            missing.append("Title")
+        ws = r"[ \t\u00A0]*"
+        for sec in ("Abstract", "Introduction", "Conclusion", "Key takeaways"):
+            if not re.search(rf"(?im)^\s{{0,3}}#{{2,6}}{ws}{re.escape(sec)}\b", text):
+                missing.append(sec)
+        return missing
+
+    @staticmethod
+    def _report_incomplete_sections(md: str) -> List[str]:
+        text = str(md or "")
+        if not text:
+            return []
+        ws = r"[ \t\u00A0]*"
+        matches = list(re.finditer(rf"(?m)^\s{{0,3}}(#{{1,6}}){ws}(.+?)\s*$", text))
+        if not matches:
+            return []
+
+        def norm(name: str) -> str:
+            return re.sub(r"[^a-z0-9]+", " ", str(name or "").lower()).strip()
+
+        def count_sentences(block: str) -> int:
+            cleaned = re.sub(r"(?m)^\s*[-*]\s+", "", str(block or "")).strip()
+            return len(re.findall(r"[.!?](?:\s|$)", cleaned))
+
+        def words(block: str) -> int:
+            return len(re.findall(r"[A-Za-z0-9']+", str(block or "")))
+
+        disallowed = {"abstract", "introduction", "conclusion", "key takeaways", "references", "sources", "title"}
+        sections: List[Tuple[str, str, int]] = []
+        for i, m in enumerate(matches):
+            level = len(m.group(1) or "")
+            name = str(m.group(2) or "").strip()
+            start = m.end()
+            end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+            body = text[start:end].strip()
+            sections.append((name, body, level))
+
+        incomplete: List[str] = []
+        for name, body, level in sections:
+            n = norm(name)
+            if level == 1:
+                continue
+            if n in ("key takeaways",):
+                bullets = re.findall(r"(?m)^\s*[-*]\s+.+$", body)
+                if len(bullets) < 4:
+                    incomplete.append("Key takeaways")
+                continue
+            if n in ("abstract", "introduction", "conclusion") or (level == 2 and n not in disallowed):
+                s = count_sentences(body)
+                w = words(body)
+                if s < 2 and w < 35:
+                    incomplete.append(name)
+        seen: List[str] = []
+        out: List[str] = []
+        for sec in incomplete:
+            key = norm(sec)
+            if key and key not in seen:
+                seen.append(key)
+                out.append(sec if sec[0].isupper() else sec.title())
+        return out
 
     @staticmethod
     def _report_is_too_generic(md: str, topic_hint: str) -> bool:
@@ -1893,16 +2022,14 @@ class ActionDispatcher:
             failures.append("excessive repetition")
         if not ActionDispatcher._report_mentions_topic(md, topic_hint):
             failures.append("off-topic or weak topic anchoring")
+        missing = ActionDispatcher._report_missing_sections(md)
+        if missing:
+            failures.append("missing sections: " + ", ".join(missing))
+        incomplete = ActionDispatcher._report_incomplete_sections(md)
+        if incomplete:
+            failures.append("incomplete sections: " + ", ".join(incomplete))
         if not ActionDispatcher._report_has_required_structure(md):
-            text = str(md or "")
-            missing = []
-            for name in ("Abstract", "Introduction", "Conclusion", "Key takeaways"):
-                if not re.search(rf"(?im)^\s{{0,3}}#{{2,6}}[ \t\u00A0]*{re.escape(name)}\b", text):
-                    missing.append(name)
-            if missing:
-                failures.append("missing sections: " + ", ".join(missing))
-            else:
-                failures.append("structure/length requirements not met")
+            failures.append("structure/length requirements not met")
         if ActionDispatcher._report_is_too_generic(md, topic_hint):
             failures.append("too generic or too short")
         scores = ActionDispatcher._draft_quality_scores(md, topic_hint)
