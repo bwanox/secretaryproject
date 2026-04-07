@@ -2,10 +2,10 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional
 
-from app.gui.routing.capability_engine import compute_capability_scores
-from app.gui.routing.decision_engine import decide_route
-
+from .analysis import AssistantPromptAnalyzer
+from .context_builder import AssistantContextBuilder
 from .intent_detector import IntentDetector
+from .routing import AssistantRoutingEngine
 
 
 class AssistantOrchestrator:
@@ -18,19 +18,46 @@ class AssistantOrchestrator:
     def __init__(self, service: Any, detector: Optional[IntentDetector] = None) -> None:
         self._service = service
         self._detector = detector or IntentDetector()
+        self._context_builder = AssistantContextBuilder(service)
+        self._prompt_analyzer = AssistantPromptAnalyzer(service)
+        self._routing_engine = AssistantRoutingEngine(service)
 
     def route(self, prompt: str, user_fast_mode: bool = False) -> Dict[str, Any]:
-        router = self._detector.detect(prompt or "")
-        scores = compute_capability_scores(self._service, router, prompt or "")
-        decision = decide_route(router, scores, user_fast_mode=user_fast_mode)
+        plan = self._routing_engine.decide(prompt or "", user_fast_mode=user_fast_mode)
         return {
-            "router": router,
-            "scores": scores,
-            "decision": decision,
+            "router": plan.router_result,
+            "scores": plan.scores,
+            "decision": plan.decision,
         }
 
     def route_high_level(self, prompt: str) -> Dict[str, Any]:
         return self._detector.detect_high_level(prompt or "")
+
+    def analyze_prompt(self, prompt: str) -> Dict[str, Any]:
+        analysis = self._prompt_analyzer.analyze(prompt or "")
+        return {
+            "intent": analysis.intent,
+            "emotion": analysis.emotion,
+            "is_short": analysis.is_short,
+            "mental_support_request": analysis.mental_support_request,
+            "high_risk_mental": analysis.high_risk_mental,
+        }
+
+    def build_context(self, prompt: str, use_persona: bool, persona_mode: str) -> Dict[str, Any]:
+        ctx = self._context_builder.build(
+            prompt=prompt,
+            use_persona=use_persona,
+            persona_mode=persona_mode,
+        )
+        return {
+            "prompt_for_llm": ctx.prompt_for_llm,
+            "file_refs": list(ctx.file_refs),
+            "resolved_persona_mode": ctx.resolved_persona_mode,
+            "context_parts": list(ctx.context_parts),
+            "history": list(ctx.history),
+            "has_attachment_context": bool(ctx.has_attachment_context),
+            "attachment_history_note": ctx.attachment_history_note,
+        }
 
     def process_prompt(
         self,

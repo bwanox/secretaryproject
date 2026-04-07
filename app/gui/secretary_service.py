@@ -43,15 +43,18 @@ try:
     BEHAVIOR_ANALYZER_IMPORT_ERROR: Optional[Exception] = None
 except Exception as exc:  # pragma: no cover - runtime environment dependent
     BehaviorAnalyzer = None  # type: ignore[assignment]
-from app.gui.routing.classifier import classify_intent, classify_high_level_intent_lightweight
-from app.gui.routing.capability_engine import compute_capability_scores
-from app.gui.routing.decision_engine import decide_route
 from app.gui.services.assistant_service import AssistantService
 from app.gui.services.automation_service import AutomationService
 from app.gui.services.memory_service import MemoryService
 from app.gui.services.voice_service import VoiceService
 from app.llm_orchestrator import TextGenerationOrchestrator
 from app.orchestrator.orchestrator import AssistantOrchestrator
+from app.orchestrator.context_builder import AssistantContextBuilder
+from app.orchestrator.analysis import AssistantPromptAnalyzer
+from app.orchestrator.routing import AssistantRoutingEngine
+from app.orchestrator.tool_flow import AssistantToolFlow
+from app.orchestrator.generation import AssistantGenerationFlow
+from app.orchestrator.post_generation import AssistantPostGenerationFlow
 
 try:
     from app.tools.definitions import *  # noqa: F401,F403 — registers tools at import
@@ -301,6 +304,27 @@ class SecretaryService:
         self._assistant_service = AssistantService(self)
         self._orchestrator = TextGenerationOrchestrator(self)
         self._request_orchestrator = AssistantOrchestrator(self)
+        self._assistant_context_builder = AssistantContextBuilder(self)
+        self._assistant_prompt_analyzer = AssistantPromptAnalyzer(
+            self,
+            complexity_fn=(
+                is_complex_task
+                if TASK_AGENT_AVAILABLE and is_complex_task is not None
+                else None
+            ),
+        )
+        self._assistant_routing_engine = AssistantRoutingEngine(self)
+        self._assistant_tool_flow = AssistantToolFlow(
+            self,
+            complexity_fn=(
+                is_complex_task
+                if TASK_AGENT_AVAILABLE and is_complex_task is not None
+                else None
+            ),
+            task_agent_available=bool(TASK_AGENT_AVAILABLE),
+        )
+        self._assistant_generation_flow = AssistantGenerationFlow(self)
+        self._assistant_post_generation_flow = AssistantPostGenerationFlow(self)
 
         self._assistant_running = False
         self._assistant_use_persona = True
@@ -4005,68 +4029,25 @@ class SecretaryService:
         publish_user_event: bool,
     ) -> Dict[str, Any]:
         started = datetime.now()
-        cleaned_prompt, file_refs = self._extract_file_references(prompt)
-        prompt_for_llm = cleaned_prompt or (prompt or "")
-        resolved_persona_mode = normalize_persona_mode(persona_mode)
-        base_system_context: Optional[str] = None
-        if use_persona:
-            manager = self._get_persona_manager()
-            base_system_context = self._compose_mode_aware_persona_instruction(
-                manager=manager,
-                mode_id=resolved_persona_mode,
-            )
+        request_context = self._assistant_context_builder.build(
+            prompt=prompt,
+            use_persona=use_persona,
+            persona_mode=persona_mode,
+        )
+        file_refs = request_context.file_refs
+        prompt_for_llm = request_context.prompt_for_llm
+        resolved_persona_mode = request_context.resolved_persona_mode
+        context_parts: List[str] = list(request_context.context_parts)
+        history = request_context.history
+        has_attachment_context = request_context.has_attachment_context
+        attachment_history_note = request_context.attachment_history_note
 
-        context_parts: List[str] = []
-        if base_system_context:
-            context_parts.append(base_system_context)
-        context_parts.append(self._current_time_context())
-        mode_overlay = self._compose_persona_mode_overlay(resolved_persona_mode)
-        if mode_overlay:
-            context_parts.append(mode_overlay)
-
-        onboarding_context = self._build_onboarding_profile_context()
-        if onboarding_context:
-            context_parts.append(onboarding_context)
-
-        history = self._get_assistant_history_snapshot()
-        has_attachment_history = self._history_has_attachment_context(history)
-        file_context = self._build_file_context(file_refs)
-        attachment_history_note = self._build_attachment_history_note(file_refs, file_context)
-        has_attachment_context = bool(file_context) or has_attachment_history
-        attachment_instruction = self._build_attachment_instruction(file_refs, file_context)
-        if attachment_instruction:
-            context_parts.append(attachment_instruction)
-        elif has_attachment_history:
-            context_parts.append(
-                "[Attached File Follow-up]\n"
-                "The conversation already includes attached file context from an earlier turn. "
-                "When the user refers to the file or 'the situation they gave you', use that attached-file context in the conversation history as the primary reference. "
-                "Do not drift to unrelated memory."
-            )
-        if file_context:
-            context_parts.append(file_context)
-
-        # Detect intent and emotion for weighted memory retrieval
-        intent = "task" if (is_complex_task and is_complex_task(prompt_for_llm)) else "general"
-        emotion = self._infer_sentiment_from_text(prompt_for_llm)
-        mental_support_request = self._is_mental_health_support_request(prompt_for_llm)
-        high_risk_mental = self._is_self_harm_risk(prompt_for_llm)
-
-        if high_risk_mental:
-            emotion = "distress"
-            intent = "emotional"
-        elif mental_support_request and emotion == "neutral":
-            emotion = "distress"
-            intent = "emotional"
-
-        if emotion == "negative":
-            # Heuristic: if negative sentiment and personal words, it's emotional distress
-            if any(w in prompt_for_llm.lower() for w in ("feel", "i am", "i'm", "help", "stressed", "sad", "angry")):
-                emotion = "distress"
-                intent = "emotional"
-
-        # Fetch beliefs and temporal patterns early for silence intelligence and decision framing
-        is_short = len(prompt_for_llm.split()) < 10 or len(prompt_for_llm) < 60
+        prompt_analysis = self._assistant_prompt_analyzer.analyze(prompt_for_llm)
+        intent = prompt_analysis.intent
+        emotion = prompt_analysis.emotion
+        is_short = prompt_analysis.is_short
+        mental_support_request = prompt_analysis.mental_support_request
+        high_risk_mental = prompt_analysis.high_risk_mental
 
         if high_risk_mental and not has_attachment_context:
             response_text = (
@@ -4425,206 +4406,28 @@ class SecretaryService:
                     level="warning",
                 )
 
-        intent_hint = classify_high_level_intent_lightweight(prompt_for_llm, file_refs)
-        intent_min_conf = self._env_float("SECRETARY_INTENT_ROUTE_MIN_CONF", 0.7)
-        if intent_hint and float(intent_hint.get("confidence", 0.0)) >= intent_min_conf:
-            route = str(intent_hint.get("route", "") or "").strip().lower()
-            self._append_activity(
-                f"[routing] intent_classifier route={route!r} conf={intent_hint.get('confidence')}",
-                level="info",
-            )
-            routing_debug = {"intent": intent_hint} if self._assistant_routing_debug else None
-            if route == "document_analysis":
-                tool_payload = self._run_document_analysis(prompt_for_llm, file_refs)
-                return _respond_with_tool_payload(tool_payload, source_override="document_analysis", routing_info=routing_debug)
-            if route == "web_search":
-                tool_payload = self._run_web_search(prompt_for_llm)
-                return _respond_with_tool_payload(tool_payload, source_override="web_search", routing_info=routing_debug)
-            if route == "system_control":
-                tool_payload = self._run_system_control(prompt_for_llm)
-                return _respond_with_tool_payload(tool_payload, source_override="system_control", routing_info=routing_debug)
-            if route == "task_agent":
-                if TASK_AGENT_AVAILABLE:
-                    agent_payload = self._run_task_agent(prompt_for_llm)
-                    if agent_payload is None:
-                        agent_payload = self.run_automation_from_prompt(prompt_for_llm)
-                else:
-                    agent_payload = self.run_automation_from_prompt(prompt_for_llm)
-                return _respond_with_tool_payload(agent_payload, source_override="task_agent", routing_info=routing_debug)
-            if route == "automation":
-                tool_payload = self.run_automation_from_prompt(prompt_for_llm)
-                return _respond_with_tool_payload(tool_payload, source_override="automation", routing_info=routing_debug)
-
         system_context = "\n\n".join(part for part in context_parts if part) or None
         chunks: List[str] = []
         chunk_count = 0
         interrupted = False
 
-        # ── Routing decision: complex-task agent vs quick interceptors ──
-        # Complex tasks MUST skip the quick regex interceptors and go
-        # straight to the agent loop (via run_automation_from_prompt).
-        _is_complex = TASK_AGENT_AVAILABLE and is_complex_task is not None and is_complex_task(prompt_for_llm)
-        self._append_activity(
-            f"[routing] is_complex_task={_is_complex}, TASK_AGENT_AVAILABLE={TASK_AGENT_AVAILABLE}, prompt={prompt_for_llm[:100]!r}",
-            level="info",
+        tool_outcome = self._assistant_tool_flow.run(
+            prompt_for_llm=prompt_for_llm,
+            file_refs=file_refs,
+            started=started,
+            use_persona=use_persona,
+            resolved_persona_mode=resolved_persona_mode,
+            request_id=request_id,
+            history=history,
+            respond_with_tool_payload=_respond_with_tool_payload,
         )
+        if tool_outcome.handled_result is not None:
+            return tool_outcome.handled_result
+        router_result = tool_outcome.router_result
+        scores = tool_outcome.scores
+        decision = tool_outcome.decision
+        privacy_mode = tool_outcome.privacy_mode
 
-        if not _is_complex:
-            # Early quick automation check (supports multi-step compound commands).
-            quick_sequence = self._quick_automation_sequence(prompt_for_llm)
-            if quick_sequence:
-                self._append_activity(
-                    f"[routing] quick_sequence matched ({len(quick_sequence)} commands) — using legacy quick path",
-                    level="info",
-                )
-                tool_payload = self._execute_automation_sequence(
-                    action_name="Quick Command Sequence",
-                    commands=quick_sequence,
-                    source="quick_sequence",
-                )
-                # If quick path fails, escalate to agent loop for robust recovery
-                if not tool_payload.get("success"):
-                    self._append_activity(
-                        "[routing] quick path failed — escalating to agent loop",
-                        level="warning",
-                    )
-                    agent_result = self.run_automation_from_prompt(prompt_for_llm)
-                    steps = agent_result.get("steps") or []
-                    if agent_result.get("success"):
-                        header = f"{agent_result.get('action_name','Action')}: {agent_result.get('result','')}"
-                    else:
-                        header = str(agent_result.get("error") or agent_result.get("result") or "Escalated to agent loop.")
-                    if steps:
-                        lines = []
-                        for s in steps:
-                            t = s.get("time", "")
-                            status = "✓" if s.get("success") else "✗"
-                            action = s.get("action", s.get("command", "?"))
-                            result_text = (s.get("result", "") or "")[:120]
-                            dur = int(s.get("duration_ms", 0))
-                            if t:
-                                lines.append(f"- [{t}] [{status}] {action} → {result_text} ({dur}ms)")
-                            else:
-                                lines.append(f"- [{status}] {action} → {result_text} ({dur}ms)")
-                        response_text = header + "\nSteps:\n" + "\n".join(lines)
-                    else:
-                        response_text = header
-                    elapsed_ms = int((datetime.now() - started).total_seconds() * 1000)
-                    result = {
-                        "request_id": request_id,
-                        "response": response_text,
-                        "elapsed_ms": elapsed_ms,
-                        "chars": len(response_text),
-                        "source": "agent_fallback",
-                        "use_persona": use_persona,
-                        "persona_mode": resolved_persona_mode,
-                        "interrupted": False,
-                        "prompt_used": prompt_for_llm,
-                        "execution": self._assistant_execution_info(kind="tool", detail="agent_fallback"),
-                    }
-                    self._emit("assistant_complete", result)
-                    return result
-                else:
-                    response_text = str(tool_payload.get("result", "")) or f"Executed: {tool_payload.get('action_name', 'Command')}."
-                    elapsed_ms = int((datetime.now() - started).total_seconds() * 1000)
-                    result = {
-                        "request_id": request_id,
-                        "response": response_text,
-                        "elapsed_ms": elapsed_ms,
-                        "chars": len(response_text),
-                        "source": "quick_automation",
-                        "use_persona": use_persona,
-                        "persona_mode": resolved_persona_mode,
-                        "interrupted": False,
-                        "prompt_used": prompt_for_llm,
-                        "execution": self._assistant_execution_info(kind="tool", detail="quick_automation"),
-                    }
-                    self._emit("assistant_complete", result)
-                    return result
-
-            quick_cmd = self._quick_automation_command(prompt_for_llm)
-            if quick_cmd:
-                self._append_activity(
-                    f"[routing] quick_command matched: {json.dumps(quick_cmd)[:120]} — using legacy quick path",
-                    level="info",
-                )
-                tool_payload = self.run_automation(action_name="Quick Command", command=quick_cmd)
-                response_text = ""
-                if tool_payload.get("success"):
-                    response_text = str(tool_payload.get("result", "")) or f"Executed: {tool_payload.get('action_name', 'Command')}."
-                else:
-                    response_text = str(tool_payload.get("error", "Failed."))
-                
-                elapsed_ms = int((datetime.now() - started).total_seconds() * 1000)
-                result = {
-                    "request_id": request_id,
-                    "response": response_text,
-                    "elapsed_ms": elapsed_ms,
-                    "chars": len(response_text),
-                    "source": "quick_automation",
-                    "use_persona": use_persona,
-                    "persona_mode": resolved_persona_mode,
-                    "interrupted": False,
-                    "prompt_used": prompt_for_llm,
-                    "execution": self._assistant_execution_info(kind="tool", detail="quick_automation"),
-                }
-                self._emit("assistant_complete", result)
-                return result
-
-            self._append_activity(
-                "[routing] no quick match, proceeding to intent router",
-                level="info",
-            )
-        else:
-            self._append_activity(
-                "[routing] complex task detected — skipping quick interceptors, forcing tool route to agent loop",
-                level="info",
-            )
-
-        router_result = classify_intent(prompt_for_llm)
-        scores = compute_capability_scores(self, router_result, prompt_for_llm)
-        fast_mode = bool(self._env_bool("ASSISTANT_FAST_MODE", False))
-        decision = decide_route(router_result, scores, user_fast_mode=fast_mode)
-
-        # Override: if is_complex_task flagged it, force the tool route so
-        # the agent loop in run_automation_from_prompt handles it.
-        if _is_complex and decision.get("route") != "tool":
-            self._append_activity(
-                f"[routing] overriding route from {decision.get('route')!r} to 'tool' because is_complex_task=True",
-                level="info",
-            )
-            decision["route"] = "tool"
-
-        self._append_activity(
-            f"[routing] intent router decided route={decision.get('route')!r}",
-            level="info",
-        )
-
-        privacy_mode = self._assistant_privacy_mode
-        if decision.get("route") != "tool":
-            if privacy_mode == "strict":
-                decision["route"] = "local"
-            elif privacy_mode == "cloud":
-                decision["route"] = "cloud" if self.cloud_llm.is_configured() else "local"
-            elif self._should_prefer_cloud_response(prompt_for_llm, history=history):
-                self._append_activity(
-                    "[routing] overriding route to 'cloud' for cloud-preferred generation request",
-                    level="info",
-                )
-                decision["route"] = "cloud"
-
-        prepared_prompt = prompt_for_llm
-        selected_llm = self.local_llm
-        if decision.get("route") == "tool":
-            tool_payload = self.run_automation_from_prompt(prompt_for_llm)
-            routing_info = None
-            if self._assistant_routing_debug:
-                routing_info = {
-                    "router": router_result,
-                    "scores": scores,
-                    "decision": decision,
-                }
-            return _respond_with_tool_payload(tool_payload, routing_info=routing_info)
         stream_speech = bool(self._voice_speak_reply)
         speech_buffer = ""
         last_speech_at = 0.0
@@ -4635,311 +4438,72 @@ class SecretaryService:
                 self._tts_request_id += 1
                 tts_request_id = self._tts_request_id
                 self._drain_tts_queue_locked()
-        placeholder_map: Dict[str, str] = {}
-        cloud_system_context = system_context
-        cloud_history = history
-        if decision.get("route") == "cloud" and self.cloud_llm.is_configured() and privacy_mode != "strict":
-            cloud_payload = None
-            try:
-                cloud_payload = self._prepare_cloud_payload(prompt_for_llm, system_context, history)
-            except Exception as exc:
-                self._append_activity(
-                    f"[routing] cloud payload preparation failed; evaluating direct cloud fallback ({exc})",
-                    level="warning",
-                )
-            if cloud_payload:
-                prepared_prompt = str(cloud_payload.get("prompt") or "").strip() or prompt_for_llm
-                cloud_system_context = cloud_payload.get("system_context")
-                cloud_history = cloud_payload.get("history")
-                placeholder_map = dict(cloud_payload.get("replacements") or {})
-                selected_llm = self.cloud_llm
-            elif not self._is_sensitive_prompt(prompt_for_llm) and not self._is_privacy_risk(prompt_for_llm):
-                self._append_activity(
-                    "[routing] cloud payload unavailable; using direct cloud prompt for non-sensitive request",
-                    level="warning",
-                )
-                selected_llm = self.cloud_llm
-                prepared_prompt = prompt_for_llm
-            else:
-                selected_llm = self.local_llm
-                prepared_prompt = prompt_for_llm
-        else:
-            selected_llm = self.local_llm
-            prepared_prompt = prompt_for_llm
-        # Generate standard execution info
-        execution_info = self._assistant_execution_info(selected_llm=selected_llm)
-        
-        # [PHASE 4] Override execution info for Collaborative routing badge
-        if privacy_mode == "balanced" and selected_llm is self.cloud_llm and bool(placeholder_map):
-            execution_info["kind"] = "collaborative"
-            execution_info["label"] = "Local + Cloud (Privacy Filter)"
-            execution_info["detail"] = "Abstracted PII before cloud processing"
-        
-        goto_post_generation = False
-        # Check for large generation task that needs orchestration
-        if selected_llm is self.cloud_llm and self._orchestrator.is_large_task(prompt_for_llm):
-            try:
-                for chunk in self._orchestrator.orchestrate(
-                    prompt_for_llm,
-                    system_context=cloud_system_context,
-                    history=cloud_history,
-                    cancel_event=self._assistant_cancel_event,
-                ):
-                    chunk_count += 1
-                    chunks.append(chunk)
-                    self._emit(
-                        "assistant_chunk",
-                        {
-                            "request_id": request_id,
-                            "chunk_index": chunk_count,
-                            "chunk": chunk,
-                            "source": "orchestrator",
-                            "execution": execution_info,
-                        },
-                    )
-                    if stream_speech and chunk:
-                        speech_buffer = f"{speech_buffer}{chunk}"
-                        now = time.monotonic()
-                        if now - last_speech_at >= self.TTS_STREAM_MIN_SECONDS:
-                            to_speak, speech_buffer = self._take_speech_chunk(speech_buffer)
-                            if to_speak:
-                                spoke_any = True
-                                last_speech_at = now
-                                self._speak_text_async(to_speak, request_id=tts_request_id)
-                # Orchestration finished successfully
-                response_text = "".join(chunks).strip()
-                goto_post_generation = True
-            except GenerationInterrupted:
-                interrupted = True
-                goto_post_generation = True
-            except Exception as e:
-                self._append_activity(f"Orchestration failed: {e}", level="error")
-                # Fallback to normal generation if orchestration fails
-                pass
-        
-        if not goto_post_generation:
-            try:
-                # [PHASE 3] If we have redacted placeholders, we need to defer streaming.
-                defer_streaming = (selected_llm is self.cloud_llm and bool(placeholder_map))
-                
-                for chunk in selected_llm.generate_response(
-                    prepared_prompt,
-                    system_context=cloud_system_context if selected_llm is self.cloud_llm else system_context,
-                    history=cloud_history if selected_llm is self.cloud_llm else history,
-                    cancel_event=self._assistant_cancel_event,
-                ):
-                    chunk_count += 1
-                    
-                    if defer_streaming:
-                        chunks.append(chunk)
-                        # [PHASE 4] Emit speculative draft to frontend
-                        self._emit(
-                            "cloud_reasoning_chunk",
-                            {
-                                "request_id": request_id,
-                                "chunk": chunk,
-                            },
-                        )
-                        continue
-                        
-                    chunks.append(chunk)
-                    self._emit(
-                        "assistant_chunk",
-                        {
-                            "request_id": request_id,
-                            "chunk_index": chunk_count,
-                            "chunk": chunk,
-                            "source": source,
-                            "execution": execution_info,
-                        },
-                    )
-                    if stream_speech and chunk:
-                        speech_buffer = f"{speech_buffer}{chunk}"
-                        now = time.monotonic()
-                        if now - last_speech_at >= self.TTS_STREAM_MIN_SECONDS:
-                            to_speak, speech_buffer = self._take_speech_chunk(speech_buffer)
-                            if to_speak:
-                                spoke_any = True
-                                last_speech_at = now
-                                self._speak_text_async(to_speak, request_id=tts_request_id)
-            except GenerationInterrupted:
-                interrupted = True
 
-        if not goto_post_generation:
-            response_text = "".join(chunks).strip()
-            
-            # [PHASE 3] Local LLM interpolates sensitive details back into the redacted cloud reasoning
-            defer_streaming = (selected_llm is self.cloud_llm and bool(placeholder_map))
-            if defer_streaming and not interrupted:
-                self._append_activity(
-                    "[routing] cloud reasoning complete — delegating to local model for PII interpolation",
-                    level="info",
-                )
-                
-                interpolation_context = (
-                    "You are the final step in a privacy-preserving pipeline. "
-                    "The following text received from a reasoning engine contains abstract placeholders (e.g. <<NAME_1>>). "
-                    "Replace them with the real data provided in the mapping and return the final text. "
-                    "Do NOT alter the meaning or tone of the original text. ONLY replace the placeholders.\n\n"
-                    f"MAPPING: {json.dumps(placeholder_map)}"
-                )
-                
-                interpolated_chunks = []
-                for i_chunk in self.local_llm.generate_response(
-                    response_text,
-                    system_context=interpolation_context,
-                    history=None,
-                    cancel_event=self._assistant_cancel_event,
-                ):
-                    interpolated_chunks.append(i_chunk)
-                    self._emit(
-                        "assistant_chunk",
-                        {
-                            "request_id": request_id,
-                            "chunk_index": len(interpolated_chunks),
-                            "chunk": i_chunk,
-                            "source": "local_interpolation",
-                            "execution": self._assistant_execution_info(kind="local", detail="interpolation_pass"),
-                        },
-                    )
-                    if stream_speech and i_chunk:
-                        speech_buffer = f"{speech_buffer}{i_chunk}"
-                        now = time.monotonic()
-                        if now - last_speech_at >= self.TTS_STREAM_MIN_SECONDS:
-                            to_speak, speech_buffer = self._take_speech_chunk(speech_buffer)
-                            if to_speak:
-                                spoke_any = True
-                                last_speech_at = now
-                                self._speak_text_async(to_speak, request_id=tts_request_id)
-                                
-                interpolated_text = "".join(interpolated_chunks).strip()
-                # Fallback to absolute regex if model somehow failed to output anything
-                if interpolated_text:
-                    response_text = interpolated_text
-                else:
-                    response_text = self._restore_placeholders(response_text, placeholder_map)
-                    
-                # Update chunks array so it matches the final response text
-                chunks = interpolated_chunks if interpolated_text else chunks
-        if not interrupted and not response_text:
-            raise RuntimeError(
-                "LLM returned an empty response. "
-                f"Verify LLM service/model (provider={selected_llm.base_url}, model={selected_llm.model})."
-            )
-        if (
-            not interrupted
-            and memory_context
-            and self._is_identity_memory_query(prompt_for_llm)
-            and self._response_denies_memory(response_text)
-        ):
-            memory_lines = self._extract_memory_lines_from_context(memory_context)
-            rewritten = self._compose_memory_recall_reply(memory_lines)
-            if rewritten:
-                response_text = rewritten
-                self._append_activity(
-                    "Assistant reply rewritten to use long-term memory for identity query.",
-                    level="warning",
-                )
-
-        if (
-            self._assistant_llm_mode == "hybrid"
-            and self._assistant_privacy_mode == "balanced"
-            and selected_llm is self.local_llm
-            and self.cloud_llm.is_configured()
-        ):
-            confidence = self._estimate_local_confidence(prompt_for_llm, response_text)
-            if confidence is not None and confidence < 0.65:
-                cloud_payload = self._prepare_cloud_payload(prompt_for_llm, system_context, history)
-                if cloud_payload:
-                    placeholder_map = dict(cloud_payload.get("replacements") or {})
-                    cloud_chunks: List[str] = []
-                    for chunk in self.cloud_llm.generate_response(
-                        str(cloud_payload.get("prompt") or ""),
-                        system_context=cloud_payload.get("system_context"),
-                        history=cloud_payload.get("history"),
-                        cancel_event=self._assistant_cancel_event,
-                    ):
-                        cloud_chunks.append(chunk)
-                    cloud_response = "".join(cloud_chunks).strip()
-                    if cloud_response:
-                        if placeholder_map:
-                            for entity, code in placeholder_map.items():
-                                cloud_response = cloud_response.replace(code, entity)
-                        response_text = cloud_response
-                        selected_llm = self.cloud_llm
-                        # Provide execution info (and override for collaborative)
-                        execution_info = self._assistant_execution_info(selected_llm=selected_llm)
-                        if privacy_mode == "balanced" and selected_llm is self.cloud_llm and bool(placeholder_map):
-                            execution_info["kind"] = "collaborative"
-                            execution_info["label"] = "Local + Cloud (Privacy Filter)"
-                            execution_info["detail"] = "Abstracted PII before cloud processing"
-
-        if self._should_auto_continue_response(response_text, interrupted, selected_llm):
-            attempts = 0
-            while attempts < self._assistant_auto_continue_max:
-                if not self._should_auto_continue_response(response_text, interrupted, selected_llm):
-                    break
-                attempts += 1
-                self._append_activity(
-                    "Assistant reply may be truncated; requesting continuation.",
-                    level="info",
-                )
-                if selected_llm is self.cloud_llm:
-                    continuation_history = list(cloud_history or [])
-                    continuation_history.append({"role": "user", "content": prepared_prompt})
-                    redacted_response = self._apply_placeholders(response_text, placeholder_map) if placeholder_map else response_text
-                    continuation_history.append({"role": "assistant", "content": redacted_response})
-                else:
-                    continuation_history = list(history or [])
-                    continuation_history.append({"role": "user", "content": prompt_for_llm})
-                    continuation_history.append({"role": "assistant", "content": response_text})
-                prev_text = response_text
-                seed = prev_text[-420:] if len(prev_text) > 420 else prev_text
-                continuation_prompt = (
-                    "Your previous response was truncated. "
-                    "Pick up exactly where you left off, starting with the next word after the text below. "
-                    "Do not repeat the seed text or start over with a new greeting.\n\n"
-                    f"PREVIOUS TEXT ENDED WITH: \"{seed}\""
-                )
-                continuation_chunks: List[str] = []
-                try:
-                    for chunk in selected_llm.generate_response(
-                        continuation_prompt,
-                        system_context=cloud_system_context if selected_llm is self.cloud_llm else system_context,
-                        history=continuation_history,
-                        cancel_event=self._assistant_cancel_event,
-                    ):
-                        chunk_count += 1
-                        if selected_llm is self.cloud_llm and placeholder_map:
-                            chunk = self._restore_placeholders(chunk, placeholder_map)
-                        continuation_chunks.append(chunk)
-                        self._emit(
-                            "assistant_chunk",
-                            {
-                                "request_id": request_id,
-                                "chunk_index": chunk_count,
-                                "chunk": chunk,
-                                "source": source,
-                                "execution": execution_info,
-                            },
-                        )
-                        if stream_speech and chunk:
-                            speech_buffer = f"{speech_buffer}{chunk}"
-                            now = time.monotonic()
-                            if now - last_speech_at >= self.TTS_STREAM_MIN_SECONDS:
-                                to_speak, speech_buffer = self._take_speech_chunk(speech_buffer)
-                                if to_speak:
-                                    spoke_any = True
-                                    last_speech_at = now
-                                    self._speak_text_async(to_speak, request_id=tts_request_id)
-                except GenerationInterrupted:
-                    interrupted = True
-                    break
-                continuation_text = "".join(continuation_chunks).strip()
-                response_text = self._merge_continuation(prev_text, continuation_text)
-                if len(response_text) <= len(prev_text):
-                    break
-                response_text = self._collapse_repeated_prefix(response_text)
+        generation_plan = self._assistant_generation_flow.select_plan(
+            prompt_for_llm=prompt_for_llm,
+            system_context=system_context,
+            history=history,
+            decision=decision,
+            privacy_mode=privacy_mode,
+        )
+        generation_state = self._assistant_generation_flow.stream_initial(
+            plan=generation_plan,
+            prompt_for_llm=prompt_for_llm,
+            system_context=system_context,
+            history=history,
+            request_id=request_id,
+            source=source,
+            stream_speech=stream_speech,
+            tts_request_id=tts_request_id,
+            speech_buffer=speech_buffer,
+            last_speech_at=last_speech_at,
+            spoke_any=spoke_any,
+        )
+        response_text = generation_state.response_text
+        chunks = generation_state.chunks
+        chunk_count = generation_state.chunk_count
+        interrupted = generation_state.interrupted
+        speech_buffer = generation_state.speech_buffer
+        last_speech_at = generation_state.last_speech_at
+        spoke_any = generation_state.spoke_any
+        selected_llm = generation_state.selected_llm
+        execution_info = generation_state.execution_info
+        prepared_prompt = generation_state.prepared_prompt
+        cloud_system_context = generation_state.cloud_system_context
+        cloud_history = generation_state.cloud_history
+        placeholder_map = generation_state.placeholder_map
+        post_state = self._assistant_post_generation_flow.run(
+            prompt_for_llm=prompt_for_llm,
+            response_text=response_text,
+            interrupted=interrupted,
+            selected_llm=selected_llm,
+            execution_info=execution_info,
+            placeholder_map=placeholder_map,
+            chunk_count=chunk_count,
+            speech_buffer=speech_buffer,
+            last_speech_at=last_speech_at,
+            spoke_any=spoke_any,
+            memory_context=memory_context,
+            privacy_mode=privacy_mode,
+            system_context=system_context,
+            history=history,
+            cloud_history=cloud_history,
+            cloud_system_context=cloud_system_context,
+            prepared_prompt=prepared_prompt,
+            source=source,
+            request_id=request_id,
+            stream_speech=stream_speech,
+            tts_request_id=tts_request_id,
+        )
+        response_text = post_state.response_text
+        interrupted = post_state.interrupted
+        selected_llm = post_state.selected_llm
+        execution_info = post_state.execution_info
+        placeholder_map = post_state.placeholder_map
+        chunk_count = post_state.chunk_count
+        speech_buffer = post_state.speech_buffer
+        last_speech_at = post_state.last_speech_at
+        spoke_any = post_state.spoke_any
 
         if self.event_bus is not None and response_text:
             try:
