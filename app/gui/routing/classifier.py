@@ -1,5 +1,6 @@
 from typing import Any, Dict, Optional
 import json
+import os
 import re
 from app.llm_client import OllamaClient
 try:
@@ -186,7 +187,29 @@ def _fallback_classify(prompt: str) -> Dict[str, Any]:
     }
 
 def classify_intent(prompt: str) -> Dict[str, Any]:
-    router = OllamaClient(timeout=30)
+    def _apply_privacy_overlay(result: Dict[str, Any]) -> Dict[str, Any]:
+        if compute_privacy is not None:
+            priv = compute_privacy(prompt)
+            try:
+                s = float(priv.get("score", 0.0) or 0.0)
+            except Exception:
+                s = 0.0
+            result["sensitivity"] = float(min(max(max(result.get("sensitivity", 0.0), s), 0.0), 1.0))
+        return result
+
+    # Fast lexical classification first so routing does not hard-depend on Ollama availability.
+    fallback = _fallback_classify(prompt)
+    if float(fallback.get("confidence", 0.0)) >= 0.75:
+        return _apply_privacy_overlay(fallback)
+
+    timeout_raw = str(os.getenv("ROUTER_LLM_TIMEOUT_SEC", "3") or "3").strip()
+    try:
+        timeout = int(timeout_raw)
+    except Exception:
+        timeout = 3
+    timeout = max(1, min(timeout, 10))
+
+    router = OllamaClient(timeout=timeout)
     original_options = dict(router.generation_options)
     try:
         router.generation_options["temperature"] = 0.0
@@ -195,7 +218,7 @@ def classify_intent(prompt: str) -> Dict[str, Any]:
         text = _run_router(router, prompt)
         parsed = _safe_parse_json(text)
         if not parsed:
-            result = _fallback_classify(prompt)
+            result = fallback
         else:
             intent = str(parsed.get("intent", "casual")) or "casual"
             sensitivity = float(parsed.get("sensitivity", 0.0))
@@ -211,16 +234,9 @@ def classify_intent(prompt: str) -> Dict[str, Any]:
                 "requires_long_context": bool(requires_long_context),
                 "confidence": float(min(max(confidence, 0.0), 1.0)),
             }
-        if compute_privacy is not None:
-            priv = compute_privacy(prompt)
-            try:
-                s = float(priv.get("score", 0.0) or 0.0)
-            except Exception:
-                s = 0.0
-            result["sensitivity"] = float(min(max(max(result.get("sensitivity", 0.0), s), 0.0), 1.0))
-        return result
+        return _apply_privacy_overlay(result)
     except Exception:
-        return _fallback_classify(prompt)
+        return _apply_privacy_overlay(fallback)
     finally:
         router.generation_options = original_options
 

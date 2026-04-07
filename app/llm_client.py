@@ -574,13 +574,50 @@ class AssistantLLM:
         fallback_to_local: bool = True,
     ) -> Generator[str, None, None]:
         try:
+            def _run_cloud_call(fn: Any) -> str:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise GenerationInterrupted("Generation was interrupted.")
+                done = threading.Event()
+                result_box: Dict[str, str] = {}
+                error_box: Dict[str, Exception] = {}
+
+                def _worker() -> None:
+                    try:
+                        result_box["text"] = str(fn() or "")
+                    except Exception as worker_exc:
+                        error_box["exc"] = worker_exc
+                    finally:
+                        done.set()
+
+                thread = threading.Thread(target=_worker, daemon=True)
+                thread.start()
+                while not done.wait(0.1):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise GenerationInterrupted("Generation was interrupted.")
+                if cancel_event is not None and cancel_event.is_set():
+                    raise GenerationInterrupted("Generation was interrupted.")
+                if "exc" in error_box:
+                    raise error_box["exc"]
+                return str(result_box.get("text", "") or "")
+
             if self.provider == "gemini":
-                response_text = self.client.generate_text(prompt=prompt, system_context=system_context)
+                response_text = _run_cloud_call(
+                    lambda: self.client.generate_text(
+                        prompt=prompt,
+                        system_context=system_context,
+                    )
+                )
                 if response_text:
                     yield response_text
                 return
             if self.provider == "openai":
-                response_text = self.client.generate_text(prompt=prompt, system_context=system_context, history=history)
+                response_text = _run_cloud_call(
+                    lambda: self.client.generate_text(
+                        prompt=prompt,
+                        system_context=system_context,
+                        history=history,
+                    )
+                )
                 if response_text:
                     yield response_text
                 return
@@ -591,6 +628,8 @@ class AssistantLLM:
                 cancel_event=cancel_event,
             )
         except Exception as exc:
+            if isinstance(exc, GenerationInterrupted):
+                raise
             # If cloud provider fails and fallback is enabled, try local Ollama
             if fallback_to_local and self.provider in ("openai", "gemini"):
                 print(f"[AssistantLLM] Cloud provider {self.provider} failed: {exc}. Falling back to local Ollama.")

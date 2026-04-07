@@ -252,14 +252,19 @@ class SecretaryService:
         self.cloud_llm = AssistantLLM(provider=self._assistant_cloud_provider)
         try:
             self._system_profile = self._build_system_profile()
-        except Exception:
+        except Exception as exc:
             self._system_profile = {
                 "ram_gb": 0,
                 "gpu_vram_gb": 0,
                 "model_size_b": 0,
                 "tokens_per_sec": None,
                 "capability_level": 0,
+                "error": str(exc),
             }
+            try:
+                self._append_activity(f"System profile detection failed: {exc}", level="warning")
+            except Exception:
+                pass
         self.dispatcher: Optional[ActionDispatcher] = None
         self.event_bus: Optional[EventBus] = None
         self.event_callbacks: Dict[str, Callable[[dict], None]] = {}
@@ -4181,7 +4186,7 @@ class SecretaryService:
                     "[Constraint] User is in distress. Keep response concise, supportive, and avoid over-analysis. "
                     "Use natural language and ask at most ONE question."
                 )
-            elif not is_complex_task(prompt_for_llm) and not has_belief_match and not is_substantive:
+            elif not self._is_complex_task(prompt_for_llm) and not has_belief_match and not is_substantive:
                 # No help asked, no belief relevance, short message -> "Do Nothing" style
                 context_parts.append("[Constraint] No specific request or belief match. Provide a minimal, grounded presence (e.g. 'Got it' or 'I see').")
         elif mental_support_request:
@@ -4190,7 +4195,7 @@ class SecretaryService:
             )
 
         # Cognitive Pacing Hint
-        if is_complex_task(prompt_for_llm) or emotion in ("distress", "overwhelmed"):
+        if self._is_complex_task(prompt_for_llm) or emotion in ("distress", "overwhelmed"):
             context_parts.append("[Pacing] Slower, more considered response. Acknowledge depth before proceeding.")
         else:
             context_parts.append("[Pacing] Direct and efficient.")
@@ -4328,19 +4333,40 @@ class SecretaryService:
 
                     response_text = "\n".join(response_parts)
 
-                    # Optionally ask the cloud LLM to summarize the tool results naturally
+                    # Optionally ask the cloud LLM to summarize tool results naturally.
+                    # In balanced mode, redact prompt/result before sending cloud summary.
                     if self.cloud_llm.is_configured() and self._assistant_privacy_mode != "strict":
                         try:
-                            summary_prompt = (
+                            summary_payload_text = (
                                 f"The user asked: {prompt_for_llm}\n\n"
                                 f"Tool results:\n{response_text}\n\n"
                                 "Provide a brief, natural-language summary of the result for the user."
                             )
-                            summary = self.cloud_llm.generate_text(
-                                prompt=summary_prompt,
-                                system_context=system_context_for_tools,
-                            )
+                            summary_prompt = summary_payload_text
+                            summary_system = system_context_for_tools
+                            summary_replacements: Dict[str, str] = {}
+                            if self._assistant_privacy_mode == "balanced":
+                                summary_payload = self._prepare_cloud_payload(
+                                    summary_payload_text,
+                                    system_context_for_tools,
+                                    None,
+                                )
+                                if not summary_payload:
+                                    summary_prompt = ""
+                                else:
+                                    summary_prompt = str(summary_payload.get("prompt") or "").strip()
+                                    summary_system = summary_payload.get("system_context")
+                                    summary_replacements = dict(summary_payload.get("replacements") or {})
+                            if summary_prompt:
+                                summary = self.cloud_llm.generate_text(
+                                    prompt=summary_prompt,
+                                    system_context=summary_system,
+                                )
+                            else:
+                                summary = ""
                             if summary:
+                                if summary_replacements:
+                                    summary = self._restore_placeholders(summary, summary_replacements)
                                 response_text = summary
                         except Exception:
                             pass  # Keep raw tool results if summarization fails
@@ -10282,6 +10308,10 @@ _SECRETARY_AGENTMANAGER_COMPAT_METHODS = (
     "_run_web_search",
     "_should_route_to_cloud",
     "_validate_automation_command",
+    "_build_system_profile",
+    "_detect_ram_gb",
+    "_detect_gpu_vram_gb",
+    "_parse_model_size_b",
 )
 
 for _method_name in _SECRETARY_AGENTMANAGER_COMPAT_METHODS:
