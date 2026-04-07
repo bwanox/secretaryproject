@@ -276,6 +276,29 @@ input, textarea {
   color: var(--body);
 }
 
+.message-execution {
+  border: 1px solid var(--seam);
+  padding: 1px 6px;
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  color: var(--dim);
+}
+
+.message-execution.execution-local {
+  color: var(--amber);
+  border-color: rgba(230, 179, 74, 0.35);
+}
+
+.message-execution.execution-cloud {
+  color: #7fd4ff;
+  border-color: rgba(127, 212, 255, 0.35);
+}
+
+.message-execution.execution-tool {
+  color: #7ce0a0;
+  border-color: rgba(124, 224, 160, 0.35);
+}
+
 .header-line {
   flex: 1;
   height: 1px;

@@ -15,9 +15,11 @@ import uuid
 
 class MemoryLane(str, Enum):
     """Memory lane types."""
-    RAW = "raw"
-    FACT = "fact"
-    SUMMARY = "summary"
+    MOMENT = "moment"  # Formerly Raw
+    TRAIT = "trait"    # Formerly Fact
+    PATTERN = "pattern"  # Formerly Summary
+    BELIEF = "belief"  # New lane
+    STATE = "state"    # New lane for current user state
 
 
 class SummaryType(str, Enum):
@@ -45,7 +47,7 @@ class RawMemory:
     def to_dict(self) -> Dict[str, Any]:
         return {
             "id": self.id,
-            "lane": MemoryLane.RAW.value,
+            "lane": MemoryLane.MOMENT.value,
             "user_key": self.user_key,
             "role": self.role,
             "content": self.content,
@@ -97,10 +99,15 @@ class FactMemory:
     last_seen: datetime = field(default_factory=datetime.utcnow)
     expires_at: Optional[datetime] = None
     importance: int = 0  # 0-10 scale
+    is_outdated: bool = False
+    usage_count: int = 0
+    last_used_at: Optional[datetime] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
 
     @property
     def is_expired(self) -> bool:
+        if self.is_outdated:
+            return True
         if self.expires_at is None:
             return False
         return datetime.utcnow() > self.expires_at
@@ -114,6 +121,18 @@ class FactMemory:
         self.confidence = min(1.0, self.confidence + delta)
         self.touch()
 
+    def weaken_confidence(self, delta: float = 0.1) -> None:
+        """Decrease confidence when fact is challenged."""
+        self.confidence = max(0.0, self.confidence - delta)
+        self.touch()
+
+    def decay(self, rate: float = 0.05) -> None:
+        """Gradually weaken unused memories over time."""
+        # Unused memories decay more significantly
+        self.confidence = max(0.0, self.confidence - rate)
+        if self.confidence < 0.2:
+            self.is_outdated = True
+
     def add_source_ref(self, ref_id: str) -> None:
         """Add a source reference if not already present."""
         if ref_id and ref_id not in self.source_refs:
@@ -122,7 +141,7 @@ class FactMemory:
     def to_dict(self) -> Dict[str, Any]:
         return {
             "id": self.id,
-            "lane": MemoryLane.FACT.value,
+            "lane": MemoryLane.TRAIT.value,
             "user_key": self.user_key,
             "content": self.content,
             "confidence": self.confidence,
@@ -132,6 +151,9 @@ class FactMemory:
             "last_seen": self.last_seen.isoformat() if self.last_seen else None,
             "expires_at": self.expires_at.isoformat() if self.expires_at else None,
             "importance": self.importance,
+            "is_outdated": self.is_outdated,
+            "usage_count": self.usage_count,
+            "last_used_at": self.last_used_at.isoformat() if self.last_used_at else None,
             "metadata": self.metadata,
         }
 
@@ -160,6 +182,138 @@ class FactMemory:
             last_seen=parse_dt(data.get("last_seen")) or datetime.utcnow(),
             expires_at=parse_dt(data.get("expires_at")),
             importance=int(data.get("importance", 0)),
+            is_outdated=bool(data.get("is_outdated", False)),
+            usage_count=int(data.get("usage_count", 0)),
+            last_used_at=parse_dt(data.get("last_used_at")),
+            metadata=data.get("metadata") or {},
+        )
+
+
+@dataclass
+class UserState:
+    """Current mental/emotional/physical state of the user."""
+    id: str = field(default_factory=lambda: str(uuid.uuid4()))
+    user_key: str = "default"
+    mentally: str = "balanced"  # e.g. "tired", "focused", "scattered"
+    emotionally: str = "neutral" # e.g. "excited", "anxious", "demotivated"
+    physically: str = "neutral"  # e.g. "energetic", "tired", "recovering"
+    updated_at: datetime = field(default_factory=datetime.utcnow)
+    confidence: float = 0.5
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "lane": MemoryLane.STATE.value,
+            "user_key": self.user_key,
+            "mentally": self.mentally,
+            "emotionally": self.emotionally,
+            "physically": self.physically,
+            "updated_at": self.updated_at.isoformat(),
+            "confidence": self.confidence,
+            "metadata": self.metadata,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> UserState:
+        def parse_dt(val: Any) -> datetime:
+            if isinstance(val, datetime): return val
+            try: return datetime.fromisoformat(val)
+            except: return datetime.utcnow()
+
+        return cls(
+            id=str(data.get("id") or uuid.uuid4()),
+            user_key=str(data.get("user_key", "default")),
+            mentally=str(data.get("mentally", "balanced")),
+            emotionally=str(data.get("emotionally", "neutral")),
+            physically=str(data.get("physically", "neutral")),
+            updated_at=parse_dt(data.get("updated_at")),
+            confidence=float(data.get("confidence", 0.5)),
+            metadata=data.get("metadata") or {},
+        )
+
+
+@dataclass
+class BeliefMemory:
+    """
+    Belief lane entry: high-level interpretations of user behavior/values.
+    - confidence: 0.0-1.0
+    - source_refs: list of contributing fact/raw IDs
+    - reinforcement: count of user confirmations vs. rejections
+    """
+    id: str = field(default_factory=lambda: str(uuid.uuid4()))
+    user_key: str = "default"
+    content: str = ""
+    confidence: float = 0.5
+    source_refs: List[str] = field(default_factory=list)
+    created_at: datetime = field(default_factory=datetime.utcnow)
+    last_seen: datetime = field(default_factory=datetime.utcnow)
+    importance: int = 5
+    is_outdated: bool = False
+    usage_count: int = 0
+    last_used_at: Optional[datetime] = None
+    conflict_id: Optional[str] = None
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+    def reinforce(self, delta: float = 0.1) -> None:
+        self.confidence = min(1.0, self.confidence + delta)
+        self.last_seen = datetime.utcnow()
+
+    def weaken(self, delta: float = 0.1) -> None:
+        self.confidence = max(0.0, self.confidence - delta)
+        self.last_seen = datetime.utcnow()
+
+    def decay(self, rate: float = 0.03) -> None:
+        """Beliefs decay more slowly than facts."""
+        self.confidence = max(0.0, self.confidence - rate)
+        if self.confidence < 0.15:
+            self.is_outdated = True
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "lane": MemoryLane.BELIEF.value,
+            "user_key": self.user_key,
+            "content": self.content,
+            "confidence": self.confidence,
+            "source_refs": self.source_refs,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "last_seen": self.last_seen.isoformat() if self.last_seen else None,
+            "importance": self.importance,
+            "is_outdated": self.is_outdated,
+            "usage_count": self.usage_count,
+            "last_used_at": self.last_used_at.isoformat() if self.last_used_at else None,
+            "conflict_id": self.conflict_id,
+            "metadata": self.metadata,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> BeliefMemory:
+        def parse_dt(val: Any) -> Optional[datetime]:
+            if val is None:
+                return None
+            if isinstance(val, datetime):
+                return val
+            if isinstance(val, str):
+                try:
+                    return datetime.fromisoformat(val)
+                except Exception:
+                    return None
+            return None
+
+        return cls(
+            id=str(data.get("id") or uuid.uuid4()),
+            user_key=str(data.get("user_key", "default")),
+            content=str(data.get("content", "")),
+            confidence=float(data.get("confidence", 0.5)),
+            source_refs=list(data.get("source_refs") or []),
+            created_at=parse_dt(data.get("created_at")) or datetime.utcnow(),
+            last_seen=parse_dt(data.get("last_seen")) or datetime.utcnow(),
+            importance=int(data.get("importance", 5)),
+            is_outdated=bool(data.get("is_outdated", False)),
+            usage_count=int(data.get("usage_count", 0)),
+            last_used_at=parse_dt(data.get("last_used_at")),
+            conflict_id=data.get("conflict_id"),
             metadata=data.get("metadata") or {},
         )
 
@@ -182,7 +336,7 @@ class SummaryMemory:
     def to_dict(self) -> Dict[str, Any]:
         return {
             "id": self.id,
-            "lane": MemoryLane.SUMMARY.value,
+            "lane": MemoryLane.PATTERN.value,
             "user_key": self.user_key,
             "summary_type": self.summary_type.value,
             "content": self.content,
@@ -231,13 +385,15 @@ class RetrievalBudget:
     """
     identity_profile: int = 2  # 1-2 identity/profile memories
     task_context_facts: int = 3  # 2-3 task/context-relevant facts
+    beliefs: int = 2  # 1-2 high-level beliefs
     recent_conversation: int = 1  # 1 recent conversational snippet
-    max_total_chars: int = 2000  # Maximum total characters for context
+    max_total_tokens: int = 500  # Maximum total tokens for context (approx 2000 chars)
 
     def to_dict(self) -> Dict[str, int]:
         return {
             "identity_profile": self.identity_profile,
             "task_context_facts": self.task_context_facts,
+            "beliefs": self.beliefs,
             "recent_conversation": self.recent_conversation,
-            "max_total_chars": self.max_total_chars,
+            "max_total_tokens": self.max_total_tokens,
         }

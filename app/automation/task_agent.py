@@ -205,6 +205,9 @@ ALLOWED_ACTIONS: Tuple[str, ...] = (
     "skill.research_ai_news",
     "skill.research_web",
     "skill.write_report",
+    "skill.export_chat_to_pdf",
+    "skill.search_files",
+    "skill.ocr_image",
     "done",
     "stuck",
     "run_procedure",
@@ -267,7 +270,11 @@ AVAILABLE ACTIONS:
 - Search the live web and collect sources: {{"action": "skill.research_web", "query": "latest AI coding agents", "max_results": 3}}
 - Run a web search and return result URLs: {{"action": "skill.web_search", "query": "OpenAI latest announcements"}}
 - Summarize provided content: {{"action": "skill.summarize", "text": "content to summarize"}}
-- Write and save a report/document: {{"action": "skill.write_report", "title": "AI Agents Report", "summary": "research notes and findings", "format": "rtf", "open": true}}
+- CONVERT CONTENT TO DOCUMENT — use when the user says "make it into PDF", "save that as a document", "turn it into a report", or similar referential commands. The summary can be left empty; the system will auto-fill from the last assistant response: {{"action": "skill.write_report", "title": "Report Title", "summary": "...", "format": "pdf"}}
+- Write and save a research report/summary to disk: {{"action": "skill.write_report", "title": "Research Report", "summary": "actual content here", "format": "rtf"}}
+- EXPORT ENTIRE CHAT TRANSCRIPT TO PDF (use ONLY when the user explicitly asks to export/save the full conversation/chat history): {{"action": "skill.export_chat_to_pdf", "title": "Chat Export", "path": "/path/to/export.pdf", "open": true}}
+- Search for files on macOS (Spotlight): {{"action": "skill.search_files", "query": "filename part"}}
+- Extract text from image (OCR): {{"action": "skill.ocr_image", "path": "/path/to/image.png"}}
 - Get weather: {{"action": "get_weather", "location": "San Francisco"}}
 - Resume/toggle music (NO specific content): {{"action": "play_music", "application": "Spotify"}}
 - Stop music: {{"action": "stop_music", "application": "Spotify"}}
@@ -309,7 +316,10 @@ TOOLS REGISTRY:
 - skill.research_web(query, max_results) → search the web, scrape top sources, and return cited research notes
 - skill.web_search(query) → search the web and return result URLs
 - skill.summarize(text) → summarize provided content with sources preserved when present
-- skill.write_report(title, summary, format?, output_path?, open?) → save a generated document to disk (RTF by default)
+- skill.write_report(title, summary, format?, output_path?, open?) → convert content to a document file (PDF, RTF, MD). Use this for "make it into PDF", "save that as a document", or "turn it into a report". If summary is not provided, the system will automatically use the last assistant response.
+- skill.export_chat_to_pdf(title?, path?, open?) → export the ENTIRE conversation transcript to a PDF. Use ONLY when the user says "export the chat" or "save our conversation". Do NOT use for "make it into PDF" (use write_report instead).
+- skill.search_files(query) → search for local files by name using macOS Spotlight index (mdfind)
+- skill.ocr_image(path) → extract text from an image file using OCR
 Think: map sub-goals to tools explicitly before choosing the next action.
 
 LEARNED MACRO TOOLS:
@@ -3196,8 +3206,14 @@ def is_complex_task(prompt: str) -> bool:
     if not prompt:
         return False
     lower = prompt.lower().strip()
+    
+    # [PHASE 5] Document or concept-based operations should always be evaluated as complex
+    format_verbs = ["convert", "export", "extract", "summarize", "pdf", "print", "document"]
+    is_format_task = any(fv in lower for fv in format_verbs)
+    if is_format_task:
+        return True
 
-    # Short commands are almost always simple
+    # Short commands are almost always simple, unless they explicitly require formatting
     word_count = len(lower.split())
     if word_count <= 4:
         return False
@@ -3214,6 +3230,13 @@ def is_complex_task(prompt: str) -> bool:
         # e.g. "open safari and open a new window and open youtube"
         r"\band\b.*\band\b",
     ]
+    
+    # Generation-only requests should NOT be considered complex automation tasks
+    generation_keywords = ["essay", "report", "article", "thesis", "summary", "paper", "blog post"]
+    if any(word in lower for word in generation_keywords) and "save" not in lower and "export" not in lower and "pdf" not in lower:
+        # If it's just "write an essay" without "save as pdf", it's a chat task
+        return False
+
     for pattern in multi_step_patterns:
         if re.search(pattern, lower):
             return True

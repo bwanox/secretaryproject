@@ -4,6 +4,9 @@ contextBridge.exposeInMainWorld("secretaryApi", {
   invoke(method, params = {}) {
     return ipcRenderer.invoke("secretary:invoke", { method, params });
   },
+  pickLocalPath(options = {}) {
+    return ipcRenderer.invoke("secretary:pickLocalPath", options);
+  },
   openExternal(url) {
     return ipcRenderer.invoke("secretary:openExternal", { url });
   },

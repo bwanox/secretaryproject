@@ -42,6 +42,9 @@ class AssistantMemory(Base):
     user_key = Column(String(128), nullable=False, default="default")
     role = Column(String(16), nullable=False)
     content = Column(Text, nullable=False)
+    confidence = Column(JSON, nullable=True, default=0.5)
+    importance = Column(Integer, nullable=True, default=0)
+    is_outdated = Column(JSON, nullable=True, default=False)
     extra_metadata = Column("metadata", JSON, nullable=True)
 
 
@@ -56,6 +59,35 @@ class AssistantSetting(Base):
     user_key = Column(String(128), nullable=False, default="default")
     key = Column(String(128), nullable=False)
     value = Column(Text, nullable=False)
+    extra_metadata = Column("metadata", JSON, nullable=True)
+
+class AssistantBelief(Base):
+    __tablename__ = "assistant_beliefs"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    updated_at = Column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+    user_key = Column(String(128), nullable=False, default="default")
+    statement = Column(Text, nullable=False)
+    confidence = Column(JSON, nullable=False) # Store float confidence (0-1)
+    volatility = Column(JSON, nullable=False) # Store float volatility (0-1)
+    evidence_ids = Column(JSON, nullable=True) # List of AssistantMemory IDs
+    extra_metadata = Column("metadata", JSON, nullable=True)
+
+class TemporalPattern(Base):
+    __tablename__ = "temporal_patterns"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    updated_at = Column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+    user_key = Column(String(128), nullable=False, default="default")
+    pattern_name = Column(String(128), nullable=False) # e.g. "late-night overthinking"
+    frequency = Column(Integer, nullable=False, default=1)
+    last_seen = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
     extra_metadata = Column("metadata", JSON, nullable=True)
 
 class EpisodicEpisode(Base):
@@ -73,6 +105,8 @@ Index("idx_assistant_memory_created_at", AssistantMemory.created_at)
 Index("idx_assistant_memory_user_key", AssistantMemory.user_key)
 Index("idx_assistant_settings_user_key", AssistantSetting.user_key)
 Index("uq_assistant_settings_user_key_key", AssistantSetting.user_key, AssistantSetting.key, unique=True)
+Index("idx_assistant_beliefs_user_key", AssistantBelief.user_key)
+Index("idx_temporal_patterns_user_key", TemporalPattern.user_key)
 Index("idx_episodic_created_at", EpisodicEpisode.created_at)
 Index("idx_episodic_user_key", EpisodicEpisode.user_key)
 Index("idx_episodic_category", EpisodicEpisode.category)

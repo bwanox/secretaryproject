@@ -109,7 +109,11 @@ class AssistantService:
         if not h._assistant_memory_enabled:
             return h._recent_history_from_memory(safe_limit)
 
-        cache_rows = h._get_memory_cache_snapshot()[-safe_limit:]
+        cache_rows = [
+            row
+            for row in h._get_memory_cache_snapshot()
+            if h._history_entry_after_session_cutoff(row)
+        ][-safe_limit:]
         history_rows: List[Dict[str, Any]] = []
         for row in cache_rows:
             role = str(row.get("role", "")).strip().lower()
@@ -117,8 +121,8 @@ class AssistantService:
             if role not in ("user", "assistant", "system") or not content:
                 continue
             source = h._normalize_memory_source(row.get("source", "gui"))
-            memory_kind = h._normalize_memory_kind(row.get("memory_kind", "chat"))
-            if memory_kind != "chat" or source == "memory":
+            memory_kind = h._normalize_memory_kind(row.get("memory_kind", "moment"))
+            if memory_kind != "moment" or source == "memory":
                 continue
             created_at = row.get("created_at")
             timestamp = created_at.strftime("%H:%M:%S") if isinstance(created_at, datetime) else ""
@@ -137,8 +141,14 @@ class AssistantService:
         with h._assistant_history_lock:
             h._assistant_history = []
         h._last_assistant_response = ""
+        cutoff = h._now_local()
+        h._set_assistant_session_cutoff(cutoff)
         h._append_activity("Assistant session context cleared. Long-term memory preserved.")
-        return {"cleared": True, "memory_preserved": True}
+        return {
+            "cleared": True,
+            "memory_preserved": True,
+            "session_cutoff_at": cutoff.isoformat(),
+        }
 
     def clear_assistant_context(self) -> Dict[str, Any]:
         session_result = self.reset_assistant_session()
@@ -197,19 +207,31 @@ class AssistantService:
         )
 
         try:
-            result = h._run_assistant_request(
-                prompt=clean_prompt,
-                use_persona=resolved_use_persona,
-                persona_mode=resolved_persona_mode,
-                source=request_source,
-                request_id=request_id,
-                publish_user_event=publish_user_event,
-            )
+            orchestrator = getattr(h, "_request_orchestrator", None)
+            if orchestrator is not None and hasattr(orchestrator, "process_prompt"):
+                result = orchestrator.process_prompt(
+                    prompt=clean_prompt,
+                    use_persona=resolved_use_persona,
+                    persona_mode=resolved_persona_mode,
+                    source=request_source,
+                    request_id=request_id,
+                    publish_user_event=publish_user_event,
+                )
+            else:
+                result = h._run_assistant_request(
+                    prompt=clean_prompt,
+                    use_persona=resolved_use_persona,
+                    persona_mode=resolved_persona_mode,
+                    source=request_source,
+                    request_id=request_id,
+                    publish_user_event=publish_user_event,
+                )
             prompt_used = result.get("prompt_used") or clean_prompt
             h._append_assistant_history(
                 prompt_used,
                 result.get("response", ""),
                 source=request_source,
+                system_note=result.get("attachment_history_note"),
             )
             if result.get("interrupted"):
                 h._append_activity("Assistant generation interrupted.")

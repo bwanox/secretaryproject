@@ -182,10 +182,27 @@ class ConversationContext:
     recent_goals: List[Dict[str, Any]]
     unfinished_tasks: List[Dict[str, Any]]
     current_topic: Optional[str] = None
+    last_assistant_content: Optional[str] = None
     
     def to_context_items(self) -> List[ContextItem]:
         """Convert to context items."""
         items = []
+
+        # Surface the last assistant response prominently — this is the
+        # content most likely referenced by "it" in commands like
+        # "make it into PDF" or "save that as a document".
+        if self.last_assistant_content:
+            # Truncate to a reasonable length for the prompt
+            preview = self.last_assistant_content[:2000]
+            items.append(ContextItem(
+                type=ContextType.CONVERSATION,
+                content=f"[LAST ASSISTANT RESPONSE]\n{preview}",
+                metadata={
+                    "source": "last_assistant_message",
+                    "full_length": len(self.last_assistant_content),
+                },
+                relevance_score=ContextRelevance.CRITICAL,
+            ))
         
         if self.recent_requests:
             request_summary = []
@@ -281,9 +298,13 @@ class ContextSnapshot:
     conversation: Optional[ConversationContext] = None
     system_state: Optional[SystemStateContext] = None
     created_at: datetime = field(default_factory=datetime.utcnow)
+    limited_items: Optional[List[ContextItem]] = None
     
     def get_all_items(self) -> List[ContextItem]:
         """Get all context items from this snapshot."""
+        if self.limited_items is not None:
+            return list(self.limited_items)
+
         items = []
         
         if self.temporal:

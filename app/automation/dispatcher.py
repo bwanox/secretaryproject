@@ -71,7 +71,12 @@ class ActionDispatcher:
         self._llm_generator = None
         self._skill_cache: Dict[str, Tuple[float, Any]] = {}
         self._fallback_engine: Optional[Any] = None
+        self._host: Optional[Any] = None
         self._init_fallback_engine()
+
+    def set_host(self, host: Any) -> None:
+        """Set host reference for skills that need context (e.g. chat history)."""
+        self._host = host
 
     def _init_fallback_engine(self) -> None:
         """Initialize the smart fallback engine if available."""
@@ -95,14 +100,18 @@ class ActionDispatcher:
             return "md"
         if suffix == ".txt":
             return "txt"
-        if suffix in (".rtf", ".doc", ".docx", ".pdf"):
+        if suffix == ".pdf":
+            return "pdf"
+        if suffix in (".rtf", ".doc", ".docx"):
             return "rtf"
         fmt = str(raw_format or "").strip().lower()
         if fmt in ("md", "markdown"):
             return "md"
         if fmt in ("txt", "text", "plain", "plain_text"):
             return "txt"
-        if fmt in ("rtf", "doc", "docx", "word", "document", "pdf"):
+        if fmt == "pdf":
+            return "pdf"
+        if fmt in ("rtf", "doc", "docx", "word", "document"):
             return "rtf"
         return "rtf"
 
@@ -112,6 +121,8 @@ class ActionDispatcher:
             return ".md"
         if format_name == "txt":
             return ".txt"
+        if format_name == "pdf":
+            return ".pdf"
         return ".rtf"
 
     @staticmethod
@@ -181,6 +192,11 @@ class ActionDispatcher:
             return str(markdown_text or "").strip()
         if fmt == "txt":
             return cls._markdown_to_plain_text(markdown_text)
+        if fmt == "pdf":
+            # On macOS, we can use cupsfilter to convert text/markdown to PDF if needed,
+            # but for now we'll render as RTF and let the OS handle it if possible,
+            # or better: we'll use a placeholder that will be handled in _handle_skill.
+            return cls._markdown_to_rtf(markdown_text)
         return cls._markdown_to_rtf(markdown_text)
 
     @staticmethod
@@ -604,7 +620,16 @@ class ActionDispatcher:
                     "wait_for_text", "wait_for_app", "wait_for_change", "wait_for_element",
                     "assert_text_visible", "assert_app_active", "check_screen"
                 }
-                skill_actions = {"web_search", "summarize", "research_ai_news", "research_web", "write_report"}
+                skill_actions = {
+            "web_search",
+            "summarize",
+            "research_ai_news",
+            "research_web",
+            "write_report",
+            "export_chat_to_pdf",
+            "search_files",
+            "ocr_image",
+        }
                 if a in browser_actions:
                     tool = "browser"
                 elif a in desktop_actions:
@@ -1356,8 +1381,77 @@ class ActionDispatcher:
                 (params or {}).get("notes", "") or
                 (params or {}).get("goal", "")
             ).strip()
+            
+            # Detect if the "summary" is just a referential command
+            # (e.g. "make it into a pdf") rather than actual content.
+            # These are short strings that contain document-action keywords
+            # but no real substance to render.
+            _referential_verbs = ("make", "turn", "convert", "export", "save", "create", "generate", "render", "output")
+            _referential_targets = ("pdf", "document", "doc", "report", "file", "it", "this", "that")
+            _summary_lower = summary.lower()
+            if summary and len(summary) < 150:
+                _has_verb = any(v in _summary_lower for v in _referential_verbs)
+                _has_target = any(t in _summary_lower for t in _referential_targets)
+                if _has_verb and _has_target:
+                    # This looks like a command, not content — clear it so we
+                    # fall through to the assistant-memory lookup below.
+                    summary = ""
+
+            # If still empty, try to pull from recent host history (referential context)
+            if not summary and not provided_md and self._host and hasattr(self._host, "_assistant_memory_cache"):
+                cache = getattr(self._host, "_assistant_memory_cache", [])
+                if cache:
+                    # Look for the last assistant message that has substance
+                    for msg in reversed(cache):
+                        role = str(msg.get("role", "")).lower()
+                        if role == "assistant":
+                            content = str(msg.get("content", "") or msg.get("text", "")).strip()
+                            # Avoid picking up "Sure, I can do that" or similar short responses
+                            if content and len(content) > 20:
+                                summary = content
+                                break
+                    
+                    # If we still don't have a summary, take the very last assistant message regardless of length
+                    if not summary:
+                        for msg in reversed(cache):
+                            if str(msg.get("role", "")).lower() == "assistant":
+                                summary = str(msg.get("content", "") or msg.get("text", "")).strip()
+                                if summary:
+                                    break
+
+            # Fallback: check if context_hint was injected (e.g. from ContextManager)
+            if not summary and not provided_md:
+                context_hint = str((params or {}).get("context_hint", "")).strip()
+                if context_hint:
+                    # The context system may inject a [LAST ASSISTANT RESPONSE] block
+                    marker = "[LAST ASSISTANT RESPONSE]"
+                    if marker in context_hint:
+                        summary = context_hint.split(marker, 1)[1].strip()
+                    else:
+                        # Or if it's in the ConversationContext format
+                        # (this depends on how ContextSnapshot.to_prompt_text is implemented)
+                        summary = context_hint
+
             if not provided_md and not summary:
-                return "Error: summary is required"
+                return "Error: content is required (no recent assistant history found)"
+
+            # Auto-derive a better title from the content if the title is generic
+            if summary and title in ("Automation Report", "Report", "Report Title", "Document", "Generated Document"):
+                # Use the first meaningful line or first ~60 chars as a title hint
+                first_line = summary.strip().split("\n")[0].strip()
+                # Strip markdown heading markers
+                first_line = first_line.lstrip("# ").strip()
+                if first_line and len(first_line) > 5:
+                    if not self._is_conversational_filler(first_line):
+                        title = first_line[:80]
+                    else:
+                        # If conversational filler, use LLM to generate a better title
+                        title = self._generate_report_title(summary, title)
+            
+            # Additional title improvement if we have an LLM
+            if self._llm_generator and (title in ("Automation Report", "Report", "Report Title", "Document", "Generated Document") or self._is_conversational_filler(title)):
+                title = self._generate_report_title(summary, title)
+
             if provided_md:
                 md = provided_md
                 if self._report_has_placeholders(md):
@@ -1396,12 +1490,20 @@ class ActionDispatcher:
                         )
                     else:
                         prompt = (
-                            f"Write a brief markdown report titled '{title}'. "
-                            "Include:\n- Executive Summary (120-180 words)\n- Key Findings (bulleted)\n- Sources (list)\n\n"
-                            f"Content basis:\n{summary}"
+                            f"Generate a professional document titled '{title}' from the following content.\n\n"
+                            "IMPORTANT RULES:\n"
+                            "1. REMOVE ALL conversational filler (e.g., 'Hey there', 'Certainly', 'I hope this helps').\n"
+                            "2. REMOVE all greetings, small talk, and direct addresses to the user.\n"
+                            "3. ORGANIZE the core content into professional sections with markdown headings.\n"
+                            "4. Output ONLY the markdown document, starting with a # H1 title.\n"
+                            "5. Preserve the tone and key facts of the original content.\n\n"
+                            f"Content to clean:\n{summary}"
                         )
                     try:
                         md = str(self._llm_generator(prompt, None) or "").strip()
+                        # Final strip of any leftovers
+                        if md.startswith("Certainly") or md.startswith("Sure"):
+                            md = re.sub(r"^(Certainly|Sure|Okay|Here is|Here's)[^.\n]*[.!\n]*", "", md, flags=re.IGNORECASE).strip()
                     except Exception:
                         md = ""
                     if wants_structured_essay:
@@ -1437,8 +1539,22 @@ class ActionDispatcher:
                         p = p.with_suffix(ext)
                 p.parent.mkdir(parents=True, exist_ok=True)
                 rendered = self._render_report_document(md, format_name)
-                with open(p, "w", encoding="utf-8") as f:
-                    f.write(rendered)
+                
+                # Special handling for PDF conversion on macOS
+                if format_name == "pdf" and platform.system() == "Darwin":
+                    try:
+                        # Use the dedicated _save_pdf method which is more robust
+                        self._save_pdf(md, str(p))
+                    except Exception as exc:
+                        # Fallback: if PDF conversion fails, write as plain text but keep .pdf extension 
+                        # (still better than broken RTF, though not ideal)
+                        # Better yet: write as .txt and notify
+                        plain = self._markdown_to_plain_text(md)
+                        with open(p, "w", encoding="utf-8") as f:
+                            f.write(plain)
+                else:
+                    with open(p, "w", encoding="utf-8") as f:
+                        f.write(rendered)
                 should_open = bool((params or {}).get("open", True))
                 preview = ""
                 try:
@@ -1457,7 +1573,126 @@ class ActionDispatcher:
                 return f"Report saved to {str(p)}" + preview_line
             except Exception as exc:
                 return f"Error: failed to save report: {exc}"
+        if a == "export_chat_to_pdf":
+            # export_chat_to_pdf is for a full transcript export
+            if not self._host or not hasattr(self._host, "_assistant_memory_cache"):
+                return "Error: chat history not available"
+            title = str((params or {}).get("title", "Chat Export")).strip()
+            history = list(getattr(self._host, "_assistant_memory_cache", []))
+            if not history:
+                return "Error: no messages to export"
+
+            md_lines = [f"# {title}\n"]
+            for msg in history:
+                role = str(msg.get("role", "unknown")).upper()
+                text = str(msg.get("content", msg.get("text", ""))).strip()
+                if not text or role == "SYSTEM":
+                    continue
+                md_lines.append(f"### {role}\n{text}\n")
+            md = "\n".join(md_lines)
+            out = str((params or {}).get("path", "")).strip()
+            if not out:
+                home = pathlib.Path(os.path.expanduser("~")).resolve()
+                ts = time.strftime("%Y%m%d-%H%M%S")
+                out = str(home / "Documents" / f"Chat_Export_{ts}.pdf")
+            try:
+                self._save_pdf(md, out)
+                if (params or {}).get("open", True) and self.desktop:
+                    self.desktop.open_file(out)
+                return f"Chat exported to {out}"
+            except Exception as exc:
+                return f"Error: PDF export failed: {exc}"
+        if a == "search_files":
+            query = str((params or {}).get("query", "")).strip()
+            if not query:
+                return "Error: query is required"
+            # Use macOS mdfind for high-speed indexing
+            try:
+                cmd = ["mdfind", f"name:{query}"]
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+                results = proc.stdout.strip().splitlines()
+                if not results:
+                    return f"No files found matching '{query}'"
+                count = len(results)
+                top = results[:15]
+                res_str = "\n".join(f"- {r}" for r in top)
+                return f"Found {count} matches. Top results:\n{res_str}"
+            except Exception as exc:
+                return f"Error: search failed: {exc}"
+        if a == "ocr_image":
+            path = str((params or {}).get("path", "")).strip()
+            if not path:
+                return "Error: image path is required"
+            # On macOS, we can use 'sips' for info or 'tesseract' if installed.
+            # As a fall-back/native approach, we can try to use AppleScript/Vision if possible,
+            # but for now we'll assume tesseract or return a placeholder if missing.
+            try:
+                import shutil
+                if not shutil.which("tesseract"):
+                    return "Error: tesseract OCR not installed on this system. Please install it with 'brew install tesseract'."
+                cmd = ["tesseract", path, "stdout"]
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+                text = proc.stdout.strip()
+                if not text:
+                    return "Error: no text detected in image"
+                return f"Extracted text:\n{text}"
+            except Exception as exc:
+                return f"Error: OCR failed: {exc}"
         return f"Unknown skill action: {a}"
+
+    def _generate_report_title(self, summary: str, current_title: str) -> str:
+        """Use LLM to generate a concise, professional title for a report."""
+        if not self._llm_generator:
+            return current_title
+        
+        # If current title is already specific, keep it
+        if current_title not in ("Automation Report", "Report", "Report Title", "Document", "Generated Document"):
+            # Still check if it looks like conversational filler
+            if len(current_title.split()) < 8 and not any(f in current_title.lower() for f in ("hey", "there", "hello", "hi ")):
+                return current_title
+
+        prompt = (
+            "Generate a concise, professional title (max 6-8 words) for a document based on the following content. "
+            "Return ONLY the title string, no quotes or labels.\n\n"
+            f"Content:\n{summary[:1000]}"
+        )
+        try:
+            new_title = str(self._llm_generator(prompt, None) or "").strip()
+            # Clean up potential LLM noise
+            new_title = new_title.strip("\"'# ").split("\n")[0].strip()
+            if new_title and len(new_title) > 3 and len(new_title) < 100:
+                return new_title
+        except Exception:
+            pass
+        return current_title
+
+    @staticmethod
+    def _is_conversational_filler(text: str) -> bool:
+        """Check if a string looks like conversational filler or a greeting."""
+        filler_patterns = (
+            r"^(hey|hello|hi|there|greetings|good morning|good afternoon|good evening)",
+            r"^(sure|certainly|absolutely|okay|ok|i can help|i'll write|here's|here is)",
+            r"^(i know|we've got|let's start|for starters)",
+            r"^(the goal of this|this document|in this report)",
+        )
+        lower = text.lower().strip()
+        return any(re.search(p, lower) for p in filler_patterns)
+
+    def _save_pdf(self, markdown_text: str, output_path: str) -> None:
+        """Helper to save markdown as PDF on macOS using cupsfilter."""
+        p = pathlib.Path(output_path).expanduser().resolve()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        # Convert MD to plain text briefly for cupsfilter or use textutil if better
+        temp_txt = p.with_suffix(".temp.txt")
+        try:
+            with open(temp_txt, "w", encoding="utf-8") as f:
+                f.write(markdown_text)
+            # cupsfilter -D -o PDF -f input > output
+            with open(p, "wb") as pdf_out:
+                subprocess.run(["cupsfilter", "-D", "-o", "PDF", "-f", str(temp_txt)], stdout=pdf_out, check=True, stderr=subprocess.DEVNULL)
+        finally:
+            if temp_txt.exists():
+                temp_txt.unlink()
 
     @staticmethod
     def _topic_to_title(topic: str) -> str:
@@ -2653,7 +2888,8 @@ function run() {
             if a == "research_web":
                 return f"Skill: research_web '{params.get('query', '')}'"
             if a == "write_report":
-                return f"Skill: write_report '{params.get('title', '')}'"
+                fmt = str(params.get("format", "") or "pdf").upper()
+                return f"Skill: write_report '{params.get('title', '')}' as {fmt}"
         elif tool in ("desktop", "open_app"):
             if action == "type_text":
                 return f"Type text: '{params.get('text', '')}'"

@@ -11,8 +11,10 @@ ROUTER_SYSTEM_CONTEXT = (
     "You are a routing classifier. Return a strict JSON object with keys: "
     'intent, sensitivity, complexity, tool_required, requires_long_context, confidence. '
     "Valid intents: reasoning, memory_query, automation, casual, coding, analysis. "
-    "Prioritize intent over exact words (e.g., 'I need to shut down Chrome', 'please open safari', 'volume up' are all automation). "
-    "If the user asks to perform an action on the computer (open, close, type, click, volume), intent is ALWAYS automation. "
+    "Rules:\n"
+    "1. If the user asks to perform an action on the computer (open, close, type, click, volume, screenshot), intent is ALWAYS 'automation'.\n"
+    "2. If the user asks to write, generate, or create content (essay, story, report, email draft), intent is 'reasoning' or 'analysis', NOT 'automation'.\n"
+    "3. Only use 'automation' if a tool or app needs to be controlled.\n"
     "All numbers must be between 0 and 1. Return only JSON."
 )
 
@@ -124,6 +126,11 @@ def _fallback_classify(prompt: str) -> Dict[str, Any]:
             "countdown",
             "weather",
             "forecast",
+            "pdf",
+            "turn into",
+            "convert to",
+            "save as",
+            "export",
         )
     ):
         intent = "automation"
@@ -265,6 +272,11 @@ def classify_high_level_intent_lightweight(prompt: str, _file_refs: Optional[Any
         "countdown",
         "weather",
         "forecast",
+        "pdf",
+        "turn into",
+        "convert to",
+        "save as",
+        "export",
     )
     if any(sig in lower for sig in automation_signals):
         multi_step = bool(

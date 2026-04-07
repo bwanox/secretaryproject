@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from datetime import datetime, timedelta
 
-from app.llm_client import GeminiClient, AssistantLLM
+from app.llm_client import AssistantLLM
 from app.automation.capability_groups import CapabilityGroup, CapabilityGroupManager
 
 
@@ -164,11 +164,12 @@ class CloudPlanner:
     
     def __init__(
         self,
-        gemini_client: Optional[GeminiClient] = None,
+        cloud_client: Optional[AssistantLLM] = None,
         capability_manager: Optional[CapabilityGroupManager] = None,
         daily_token_limit: int = 100000
     ):
-        self.gemini_client = gemini_client or GeminiClient()
+        cloud_provider = os.getenv("ASSISTANT_LLM_CLOUD", "gemini").strip().lower() or "gemini"
+        self.cloud_client = cloud_client or AssistantLLM(provider=cloud_provider)
         self.capability_manager = capability_manager or CapabilityGroupManager()
         self.token_budget = TokenBudget(daily_limit=daily_token_limit)
         self.security_guard = SecurityGuard()
@@ -238,7 +239,7 @@ class CloudPlanner:
         
         try:
             # Generate plan with cloud LLM
-            response = self.gemini_client.generate_text(prompt)
+            response = self.cloud_client.generate_text(prompt)
             
             # Parse and validate response
             plan = self._parse_cloud_response(response, planning_mode)

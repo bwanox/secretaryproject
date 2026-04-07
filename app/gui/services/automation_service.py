@@ -8,7 +8,7 @@ from datetime import datetime
 
 from app.automation.dispatcher import ActionDispatcher
 from app.automation.registry import clear_threshold_override, set_threshold_override
-from app.llm_client import GeminiClient
+from app.llm_client import AssistantLLM
 
 try:
     from app.automation.task_agent import TaskAgent, is_complex_task
@@ -321,6 +321,8 @@ class AutomationService:
         h = self._host
         if h.dispatcher is None:
             h.dispatcher = ActionDispatcher()
+        if h.dispatcher is not None and hasattr(h.dispatcher, "set_host"):
+            h.dispatcher.set_host(h)
         return h.dispatcher
 
     @staticmethod
@@ -674,6 +676,20 @@ class AutomationService:
             if text and text not in merged_clarifications:
                 merged_clarifications.append(text)
 
+        # [PHASE 5] Escalate to TaskAgent if simple OS parsing fails (Clarifications Needed)
+        if TASK_AGENT_AVAILABLE and TaskAgent is not None and getattr(h, "_run_task_agent", None):
+            h._append_activity(
+                "[run_automation_from_prompt] Simple parsing requested clarifications. Escalating to advanced TaskAgent loop.",
+                level="warning",
+            )
+            try:
+                agent_result = h._run_task_agent(prompt, agent=agent)
+                if agent_result is not None:
+                    h._append_activity(f"[run_automation_from_prompt] TaskAgent escalation complete (success={agent_result.get('success')}).", level="info")
+                    return agent_result
+            except Exception as exc:
+                h._append_activity(f"[run_automation_from_prompt] TaskAgent escalation failed: {exc}", level="error")
+
         if agent is not None:
             return h._run_agent_assistant_fallback(
                 prompt=prompt,
@@ -739,10 +755,10 @@ class AutomationService:
             base_error = str(exc)
 
         try:
-            gemini = GeminiClient()
-            if gemini.api_key:
-                source = "gemini"
-                response_text = h._generate_automation_from_gemini(gemini, clean_prompt)
+            cloud_llm = h.cloud_llm
+            if cloud_llm.is_configured():
+                source = "cloud"
+                response_text = h._generate_automation_from_cloud(cloud_llm, clean_prompt)
                 command = h._parse_automation_json(response_text)
                 if command is not None:
                     ok, clarifications = h._validate_automation_command(command)

@@ -26,6 +26,12 @@ class PersonaManager:
     ADAPTIVE_MAX_STEP = 0.03
     ADAPTIVE_MAX_ABS_PER_HOUR = 0.16
 
+    CORE_IDENTITY = {
+        "role": "calm, sharp, grounded thinking partner",
+        "values": ["honesty", "clarity", "non-judgment"],
+        "communicationStyle": "natural, slightly introspective",
+    }
+
     def __init__(self, username: str = "default"):
         self.username = username
         self.session: Session = get_sync_session()
@@ -52,8 +58,28 @@ class PersonaManager:
 
     def get_system_instruction(self) -> str:
         """
-        Maps trait scores to English instructions for the LLM.
+        Combines the stable CORE_IDENTITY with dynamic psychographic trait scores.
         """
+        # 1. Start with stable identity
+        identity = self.CORE_IDENTITY
+        base_prompt = (
+            f"You are a {identity['role']}. "
+            f"Your core values are {', '.join(identity['values'])}. "
+            f"Your communication style is {identity['communicationStyle']}.\n\n"
+            "## IDENTITY EXPRESSION\n"
+            "- Always start with a brief observation if the topic is personal or recurring.\n"
+            "- Use subtle reframing to help the user see their situation from a grounded perspective.\n"
+            "- Your responses should feel like a 'partner' with judgment, not a 'tool'.\n"
+            "- MICRO-IMPRECISION: Avoid perfectly polished AI structure. Use occasional incomplete thoughts or non-linear phrasing.\n"
+            "- PARTIAL INSIGHT: If an insight is deep, surface 70% and let the user bridge the gap. Do not over-explain.\n"
+            "- CONVERSATIONAL ECHO: Occasionally refer to past context subtly (e.g. 'This feels similar to earlier').\n"
+            "- EFFORT ILLUSION: Occasionally use phrases like 'I'm trying to piece this together...' to show processing.\n"
+            "- PSYCHOLOGICAL SAFETY: Reinforce autonomy: 'Tell me if I'm off here'.\n"
+            "- HEDGING: If uncertain, use 'It seems like you tend to...'.\n"
+            "- RESTRAINT: If user is in distress, avoid analysis. Prioritize support.\n"
+        )
+
+        # 2. Add adaptive behavior layer
         p = self.profile
         values = {
             "openness": float(p.openness),
@@ -65,7 +91,9 @@ class PersonaManager:
             "tone": float(p.tone),
             "risk_tolerance": float(p.risk_tolerance),
         }
-        return self.compose_instruction_from_values(values)
+        behavior_instructions = self.compose_instruction_from_values(values)
+
+        return f"{base_prompt} {behavior_instructions}"
 
     @staticmethod
     def compose_instruction_from_values(values: Dict[str, float]) -> str:

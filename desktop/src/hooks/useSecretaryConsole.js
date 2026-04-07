@@ -27,6 +27,7 @@ function toConversationMessages(historyRows) {
         status: "complete",
         timestamp,
         text,
+        execution: row?.execution,
       };
     })
     .filter(Boolean);
@@ -160,6 +161,12 @@ function useSecretaryConsole() {
   const [memoryStatus, setMemoryStatus] = useState("Idle");
   const [memoryPersistent, setMemoryPersistent] = useState(true);
   const [memoryRows, setMemoryRows] = useState([]);
+  const [memoryInsight, setMemoryInsight] = useState("");
+  const [activeInsights, setActiveInsights] = useState(null);
+  const [prediction, setPrediction] = useState("");
+  const [userState, setUserState] = useState(null);
+  const [innerDialogue, setInnerDialogue] = useState("");
+  const [memoryIntensity, setMemoryIntensity] = useState("balanced"); // "minimal", "balanced", "deep"
   const [selectedMemoryEntry, setSelectedMemoryEntry] = useState(null);
 
   const navEntries = useMemo(() => DOMAIN_ORDER, []);
@@ -180,6 +187,16 @@ function useSecretaryConsole() {
         throw new Error("External links are unavailable in browser mode.");
       }
       return bridgeApi.openExternal(url);
+    },
+    [bridgeApi]
+  );
+
+  const pickLocalPath = useCallback(
+    async (kind = "file") => {
+      if (!bridgeApi || typeof bridgeApi.pickLocalPath !== "function") {
+        throw new Error("Local file picker is unavailable in browser mode.");
+      }
+      return bridgeApi.pickLocalPath({ kind });
     },
     [bridgeApi]
   );
@@ -294,6 +311,7 @@ function useSecretaryConsole() {
           timestamp: message.timestamp || nowStamp(),
           text: message.text || "",
           routing: message.routing,
+          execution: message.execution,
         },
       ];
       if (next.length > 500) {
@@ -303,7 +321,7 @@ function useSecretaryConsole() {
     });
   }, []);
 
-  const appendAssistantChunk = useCallback((messageId, chunk, source = "gui") => {
+  const appendAssistantChunk = useCallback((messageId, chunk, source = "gui", execution = undefined) => {
     setAssistantConversation((prev) => {
       let found = false;
       const next = prev.map((message) => {
@@ -317,6 +335,7 @@ function useSecretaryConsole() {
           source,
           status: "streaming",
           text: `${message.text || ""}${chunk || ""}`,
+          execution: execution ?? message.execution,
         };
       });
 
@@ -328,6 +347,7 @@ function useSecretaryConsole() {
           status: "streaming",
           timestamp: nowStamp(),
           text: chunk || "",
+          execution,
         });
       }
 
@@ -339,7 +359,7 @@ function useSecretaryConsole() {
   }, []);
 
   const finalizeAssistantMessage = useCallback(
-    (messageId, text, source = "gui", status = "complete", routing = undefined) => {
+    (messageId, text, source = "gui", status = "complete", routing = undefined, execution = undefined) => {
     setAssistantConversation((prev) => {
       let found = false;
       const next = prev.map((message) => {
@@ -354,6 +374,7 @@ function useSecretaryConsole() {
           status: status || "complete",
           text: text || message.text || "",
           routing: routing ?? message.routing,
+          execution: execution ?? message.execution,
         };
       });
 
@@ -366,6 +387,7 @@ function useSecretaryConsole() {
           timestamp: nowStamp(),
           text: text || "",
           routing,
+          execution,
         });
       }
 
@@ -602,7 +624,51 @@ function useSecretaryConsole() {
             }
             messageId = activeAssistantMessageRef.current;
           }
-          appendAssistantChunk(messageId, data.chunk || "", data.source || "gui");
+          appendAssistantChunk(messageId, data.chunk || "", data.source || "gui", data.execution);
+          return;
+        }
+        case "cloud_reasoning_chunk": {
+          const expected = assistantRequestRef.current;
+          const chunkRequestId = data.request_id ?? null;
+          if (chunkRequestId && expected && chunkRequestId !== expected && data.source !== "voice") {
+            return;
+          }
+          let messageId;
+          if (chunkRequestId) {
+            messageId = `assistant_${chunkRequestId}`;
+            activeAssistantMessageRef.current = messageId;
+          } else {
+            if (!activeAssistantMessageRef.current) {
+              activeAssistantMessageRef.current = `assistant_voice_${Date.now()}_${Math.random().toString(16).slice(2)}`;
+            }
+            messageId = activeAssistantMessageRef.current;
+          }
+          setAssistantConversation((prev) => {
+            let found = false;
+            const next = prev.map((message) => {
+              if (message.id !== messageId) return message;
+              found = true;
+              return {
+                ...message,
+                role: "assistant",
+                status: "streaming",
+                cloud_text: `${message.cloud_text || ""}${data.chunk || ""}`,
+              };
+            });
+            if (!found) {
+              next.push({
+                id: messageId,
+                role: "assistant",
+                source: data.source || "gui",
+                status: "streaming",
+                timestamp: nowStamp(),
+                text: "",
+                cloud_text: data.chunk || "",
+              });
+            }
+            if (next.length > 500) return next.slice(next.length - 500);
+            return next;
+          });
           return;
         }
         case "assistant_complete": {
@@ -613,7 +679,8 @@ function useSecretaryConsole() {
               data.response || "",
               data.source || "gui",
               "complete",
-              data.routing
+              data.routing,
+              data.execution
             );
           }
           if (!data.request_id) {
@@ -636,7 +703,8 @@ function useSecretaryConsole() {
               data.response || "",
               data.source || "gui",
               "interrupted",
-              data.routing
+              data.routing,
+              data.execution
             );
           }
           if (!data.request_id) {
@@ -1008,13 +1076,14 @@ function useSecretaryConsole() {
           source: "gui",
           request_id: requestId,
         });
-        finalizeAssistantMessage(
-          assistantMessageId,
-          result.response || "",
-          "gui",
-          result.interrupted ? "interrupted" : "complete",
-          result.routing
-        );
+          finalizeAssistantMessage(
+            assistantMessageId,
+            result.response || "",
+            "gui",
+            result.interrupted ? "interrupted" : "complete",
+            result.routing,
+            result.execution
+          );
         setAssistantStatus(result.interrupted ? "Interrupted" : "Done");
         setAssistantLatency(`Latency: ${result.elapsed_ms} ms`);
         setAssistantChars(Number(result.chars ?? (result.response || "").length));
@@ -1761,6 +1830,173 @@ function useSecretaryConsole() {
     [invoke]
   );
 
+  const onReinforceMemory = useCallback(
+    async (memoryId) => {
+      setBannerError("");
+      // Optimistic Update
+      setMemoryRows((prev) => 
+        prev.map((row) => 
+          row.id === memoryId 
+            ? { ...row, confidence: Math.min(1.0, (row.confidence || 0.5) + 0.1), importance: Math.min(10, (row.importance || 0) + 1) } 
+            : row
+        )
+      );
+      
+      try {
+        const result = await invoke("assistant_memory_reinforce", { memory_id: memoryId });
+        if (result.success) {
+          setMemoryStatus(`Reinforced memory #${memoryId}`);
+          // Final sync with backend
+          await refreshAssistantMemory();
+        }
+      } catch (error) {
+        setMemoryStatus("Reinforce failed");
+        setBannerError(formatError(error));
+        // Rollback on error
+        await refreshAssistantMemory();
+      }
+    },
+    [invoke, refreshAssistantMemory]
+  );
+
+  const onWeakenMemory = useCallback(
+    async (memoryId) => {
+      setBannerError("");
+      // Optimistic Update
+      setMemoryRows((prev) => 
+        prev.map((row) => 
+          row.id === memoryId 
+            ? { ...row, confidence: Math.max(0.0, (row.confidence || 0.5) - 0.1) } 
+            : row
+        )
+      );
+
+      try {
+        const result = await invoke("assistant_memory_weaken", { memory_id: memoryId });
+        if (result.success) {
+          setMemoryStatus(`Weakened memory #${memoryId}`);
+          await refreshAssistantMemory();
+        }
+      } catch (error) {
+        setMemoryStatus("Weaken failed");
+        setBannerError(formatError(error));
+        await refreshAssistantMemory();
+      }
+    },
+    [invoke, refreshAssistantMemory]
+  );
+
+  const onMarkOutdated = useCallback(
+    async (memoryId) => {
+      setBannerError("");
+      // Optimistic Update
+      setMemoryRows((prev) => 
+        prev.map((row) => 
+          row.id === memoryId 
+            ? { ...row, is_outdated: true } 
+            : row
+        )
+      );
+
+      try {
+        const result = await invoke("assistant_memory_mark_outdated", { memory_id: memoryId });
+        if (result.success) {
+          setMemoryStatus(`Marked memory #${memoryId} as outdated`);
+          await refreshAssistantMemory();
+        }
+      } catch (error) {
+        setMemoryStatus("Mark outdated failed");
+        setBannerError(formatError(error));
+        await refreshAssistantMemory();
+      }
+    },
+    [invoke, refreshAssistantMemory]
+  );
+
+  const onReflectMemory = useCallback(async () => {
+    setBannerError("");
+    setMemoryStatus("Reflecting...");
+    try {
+      const result = await invoke("assistant_memory_reflect", {});
+      if (result.insight) {
+        setMemoryInsight(result.insight);
+        setMemoryStatus("Reflection complete");
+        await refreshAssistantMemory(); // Refresh to see the new pattern/belief
+      } else {
+        setMemoryStatus("Reflection failed");
+      }
+    } catch (error) {
+      setMemoryStatus("Reflection failed");
+      setBannerError(formatError(error));
+    }
+  }, [invoke, refreshAssistantMemory]);
+
+  const onGetActiveInsights = useCallback(async () => {
+    setBannerError("");
+    setMemoryStatus("Analyzing...");
+    try {
+      const result = await invoke("assistant_memory_active_insights", {});
+      setActiveInsights(result);
+      setMemoryStatus("Analysis complete");
+    } catch (error) {
+      setMemoryStatus("Analysis failed");
+      setBannerError(formatError(error));
+    }
+  }, [invoke]);
+
+  const onGeneratePrediction = useCallback(async () => {
+    setBannerError("");
+    setMemoryStatus("Predicting...");
+    try {
+      const result = await invoke("assistant_memory_prediction", {});
+      setPrediction(result.prediction);
+      setMemoryStatus("Prediction ready");
+    } catch (error) {
+      setMemoryStatus("Prediction failed");
+      setBannerError(formatError(error));
+    }
+  }, [invoke]);
+
+  const onUpdateUserState = useCallback(async (state) => {
+    setBannerError("");
+    try {
+      const result = await invoke("assistant_memory_update_state", state);
+      if (result.success) {
+        setUserState(result.state);
+      }
+    } catch (error) {
+      setBannerError(formatError(error));
+    }
+  }, [invoke]);
+
+  const onGetInnerDialogue = useCallback(async () => {
+    setBannerError("");
+    setMemoryStatus("Reflecting...");
+    try {
+      const result = await invoke("assistant_memory_inner_dialogue", {});
+      setInnerDialogue(result.dialogue);
+      setMemoryStatus("Dialogue ready");
+    } catch (error) {
+      setMemoryStatus("Dialogue failed");
+      setBannerError(formatError(error));
+    }
+  }, [invoke]);
+
+  const onApplyMemoryDecay = useCallback(async () => {
+    setBannerError("");
+    setMemoryStatus("Cleaning up...");
+    try {
+      const result = await invoke("assistant_memory_decay", {});
+      if (result.success) {
+        setMemoryStatus(`Decayed ${result.decayed_count} entries`);
+        await refreshAssistantMemory();
+      }
+    } catch (error) {
+      setMemoryStatus("Decay failed");
+      setBannerError(formatError(error));
+    }
+  }, [invoke, refreshAssistantMemory]);
+
   const clearAllAssistantMemory = useCallback(async () => {
     setBannerError("");
     setMemoryStatus("Deleting...");
@@ -1965,6 +2201,7 @@ function useSecretaryConsole() {
         routingDebug: assistantRoutingDebug,
         onToggleRoutingDebug,
         onListProjectEntries: listAssistantProjectEntries,
+        onPickLocalPath: pickLocalPath,
         onOpenWidget: openWidget,
         onCloseWidget: closeWidget,
         onShowMainWindow: showMainWindow,
@@ -2094,6 +2331,14 @@ function useSecretaryConsole() {
           const result = await invoke("agent_run_pipeline", { coordinator_id, agent_ids, goal: goalText });
           return result;
         },
+        onRunAgentGraph: async (coordinator_id, graph_data, goalText) => {
+          const result = await invoke("agent_run_graph", { coordinator_id, graph_data, goal: goalText });
+          return result;
+        },
+        onGenerateAgentWorkflow: async (goalText) => {
+          const result = await invoke("agent_generate_workflow", { goal: goalText });
+          return result;
+        },
         onListTasks: listTasks,
         onPauseTasks: pauseTasks,
         onCancelTask: cancelTask,
@@ -2154,11 +2399,27 @@ function useSecretaryConsole() {
         memoryStatus,
         memoryPersistent,
         memoryRows,
+        memoryInsight,
+        activeInsights,
+        prediction,
+        userState,
+        innerDialogue,
+        memoryIntensity,
+        setMemoryIntensity,
         selectedMemoryEntry,
         onSelectMemoryEntry: setSelectedMemoryEntry,
         onRefreshMemory: refreshAssistantMemory,
         onDeleteMemoryEntry: deleteAssistantMemoryEntry,
         onClearAllMemory: clearAllAssistantMemory,
+        onReinforceMemory: onReinforceMemory,
+        onWeakenMemory: onWeakenMemory,
+        onMarkOutdated: onMarkOutdated,
+        onReflectMemory: onReflectMemory,
+        onGetActiveInsights: onGetActiveInsights,
+        onGeneratePrediction: onGeneratePrediction,
+        onUpdateUserState: onUpdateUserState,
+        onGetInnerDialogue: onGetInnerDialogue,
+        onApplyMemoryDecay: onApplyMemoryDecay,
         chatPrompt: memoryChatPrompt,
         setChatPrompt: setMemoryChatPrompt,
         chatStatus: memoryChatStatus,

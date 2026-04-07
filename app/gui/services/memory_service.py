@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
 from app.database import AssistantMemory, get_sync_session
+from app.memory import MemoryLane, BeliefMemory, FactMemory, embed_texts
 
 
 class MemoryService:
@@ -21,6 +23,7 @@ class MemoryService:
         source: Optional[str] = None,
         memory_kind: Optional[str] = None,
         category: Optional[str] = None,
+        intensity: str = "balanced", # New param
     ) -> Dict[str, Any]:
         h = self._host
         safe_limit = max(1, min(int(limit), 1000))
@@ -30,27 +33,44 @@ class MemoryService:
         clean_kind = (memory_kind or "").strip().lower()
         clean_category = re.sub(r"[^a-z0-9_]+", "_", (category or "").strip().lower()).strip("_")
 
+        # Map kind to lane internally if needed, but the UI might still use 'chat', 'fact', 'summary'
+        # We should probably update the constants too.
+        
         if clean_role and clean_role not in ("user", "assistant", "system"):
             raise ValueError("role must be one of: user, assistant, system")
         if clean_source and clean_source not in h.MEMORY_SOURCE_VALUES:
             raise ValueError("source must be one of: gui, voice, memory")
-        if clean_kind and clean_kind not in h.MEMORY_KIND_VALUES:
-            raise ValueError("memory_kind must be one of: chat, fact, summary")
+        
+        # Internal mapping for kind
+        kind_map = {
+            "chat": MemoryLane.MOMENT.value,
+            "moment": MemoryLane.MOMENT.value,
+            "fact": MemoryLane.TRAIT.value,
+            "trait": MemoryLane.TRAIT.value,
+            "summary": MemoryLane.PATTERN.value,
+            "pattern": MemoryLane.PATTERN.value,
+            "belief": MemoryLane.BELIEF.value
+        }
+
+        if clean_kind and clean_kind not in kind_map:
+             # If it's not in our map, we'll just use it as is but check against known lanes
+             pass
 
         if not h._assistant_memory_enabled:
+            # ... (legacy code for no memory)
             rows = h._recent_history_from_memory(limit=safe_limit)
             filtered: List[Dict[str, Any]] = []
             for idx, row in enumerate(reversed(rows), start=1):
                 row_role = str(row.get("role", "")).strip().lower()
                 row_source = h._normalize_memory_source(row.get("source", "gui"))
                 row_content = str(row.get("content", ""))
-                row_kind = "chat"
+                row_kind = "moment"
                 row_categories = h._categorize_text(row_content) if row_role == "user" else []
                 if clean_role and row_role != clean_role:
                     continue
                 if clean_source and row_source != clean_source:
                     continue
-                if clean_kind and row_kind != clean_kind:
+                if clean_kind and clean_kind != row_kind:
                     continue
                 if clean_category and clean_category not in row_categories:
                     continue
@@ -82,7 +102,7 @@ class MemoryService:
         fact_seen: Dict[str, Dict[str, datetime]] = {}
         for row in snapshot:
             row_kind = h._normalize_memory_kind(row.get("memory_kind", "chat"))
-            if row_kind != "fact":
+            if row_kind not in ("fact", "trait", "belief"):
                 continue
             content = h._collapse_text(str(row.get("content", "")))
             if not content:
@@ -107,20 +127,33 @@ class MemoryService:
             row_role = str(row.get("role", "")).strip().lower()
             row_source = h._normalize_memory_source(row.get("source", "gui"))
             row_kind = h._normalize_memory_kind(row.get("memory_kind", "chat"))
+            
+            # UX Mapping
+            display_kind = row_kind
+            if row_kind == "chat": display_kind = "moment"
+            elif row_kind == "fact": display_kind = "trait"
+            elif row_kind == "summary": display_kind = "pattern"
+
             row_categories = h._normalize_memory_categories(row.get("categories", []))
             row_content = str(row.get("content", "")).strip()
             if row_role not in ("user", "assistant", "system") or not row_content:
                 continue
+            
+            # Filtering with new names
+            if clean_kind:
+                mapped_clean_kind = kind_map.get(clean_kind, clean_kind)
+                if row_kind != mapped_clean_kind and display_kind != clean_kind:
+                    continue
+
             if clean_role and row_role != clean_role:
                 continue
             if clean_source and row_source != clean_source:
-                continue
-            if clean_kind and row_kind != clean_kind:
                 continue
             if clean_category and clean_category not in row_categories:
                 continue
             if clean_search and clean_search.lower() not in row_content.lower():
                 continue
+            
             created_at = row.get("created_at")
             ts = h._parse_datetime(row.get("timestamp")) or h._parse_datetime(
                 (row.get("metadata") or {}).get("timestamp") if isinstance(row.get("metadata"), dict) else None
@@ -128,49 +161,592 @@ class MemoryService:
             if ts is None:
                 ts = created_at if isinstance(created_at, datetime) else None
             timestamp_str = h._format_datetime(ts)
-            mentioned_dates = row.get("mentioned_dates")
-            if not isinstance(mentioned_dates, list):
-                mentioned_dates = (
-                    (row.get("metadata") or {}).get("mentioned_dates") if isinstance(row.get("metadata"), dict) else []
-                )
-            if not isinstance(mentioned_dates, list):
-                mentioned_dates = []
-            if not mentioned_dates:
-                mentioned_dates = h._extract_mentioned_dates(row_content)
-            try:
-                row_importance = int(row.get("importance", 0) or 0)
-            except Exception:
-                row_importance = 0
-            first_seen = ""
-            last_seen = ""
-            if row_kind == "fact":
-                norm = re.sub(r"\s+", " ", row_content.lower())
-                seen = fact_seen.get(norm)
-                if seen:
-                    first_seen = h._format_datetime(seen.get("first"))
-                    last_seen = h._format_datetime(seen.get("last"))
+            
+            metadata = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+            
+            # Confidence Visualization Data
+            confidence = float(row.get("confidence", 0.5) or 0.5)
+            importance = int(row.get("importance", 0) or 0)
+            is_outdated = bool(row.get("is_outdated", False))
+            
+            # Explainability: source_refs
+            source_refs = row.get("source_refs") or metadata.get("source_refs") or []
+            explanation = ""
+            if source_refs:
+                explanation = f"Derived from {len(source_refs)} reference(s)"
+            elif display_kind == "trait":
+                explanation = "Extracted from conversation"
+            elif display_kind == "belief":
+                explanation = "AI interpretation of behavioral patterns"
+
             items.append(
                 {
                     "id": row.get("id"),
                     "role": row_role,
                     "source": row_source,
-                    "memory_kind": row_kind,
+                    "memory_kind": display_kind,
+                    "internal_kind": row_kind,
                     "categories": row_categories,
-                    "summary_key": str(row.get("summary_key", "")).strip().lower(),
-                    "importance": row_importance,
+                    "importance": importance,
+                    "confidence": confidence,
+                    "is_outdated": is_outdated,
                     "content": row_content,
+                    "explanation": explanation,
                     "preview": row_content[:220],
                     "created_at": created_at.isoformat() if isinstance(created_at, datetime) else "",
                     "timestamp": timestamp_str,
-                    "mentioned_dates": mentioned_dates,
-                    "first_seen": first_seen,
-                    "last_seen": last_seen,
-                    "metadata": row.get("metadata") if isinstance(row.get("metadata"), dict) else {},
+                    "first_seen": fact_seen.get(re.sub(r"\s+", " ", row_content.lower()), {}).get("first", ""),
+                    "last_seen": fact_seen.get(re.sub(r"\s+", " ", row_content.lower()), {}).get("last", ""),
+                    "metadata": metadata,
                 }
             )
             if len(items) >= safe_limit:
                 break
         return {"items": items, "count": len(items), "persistent": True}
+
+    def apply_emotional_framing(self, content: str, tone: str = "supportive") -> str:
+        h = self._host
+        prompt = (
+            f"Rewrite the following insight to be {tone} and guided, rather than analytical. "
+            "Maintain the core truth but frame it as a collaborative observation.\n\n"
+            f"Insight: {content}"
+        )
+        try:
+            chunks = []
+            for chunk in h.local_llm.generate_response(prompt, system_context="You are an empathetic AI assistant framing insights supportively.", history=None, cancel_event=None):
+                chunks.append(chunk)
+            return "".join(chunks).strip()
+        except:
+            return content
+
+    def apply_decay(self) -> Dict[str, Any]:
+        """Manually trigger memory decay for unused entries."""
+        session = get_sync_session()
+        try:
+            # Decay facts not used in the last 7 days
+            week_ago = datetime.utcnow() - timedelta(days=7)
+            entries = session.query(AssistantMemory).filter(
+                AssistantMemory.memory_kind.in_(["fact", "belief"]),
+                AssistantMemory.is_outdated == False,
+                (AssistantMemory.last_used_at < week_ago) | (AssistantMemory.last_used_at == None)
+            ).all()
+            
+            decayed_count = 0
+            for entry in entries:
+                # Basic decay logic: reduce confidence
+                current_conf = entry.confidence or 0.5
+                entry.confidence = max(0.0, current_conf - 0.05)
+                if entry.confidence < 0.2:
+                    entry.is_outdated = True
+                decayed_count += 1
+            
+            session.commit()
+            return {"success": True, "decayed_count": decayed_count}
+        except Exception as exc:
+            session.rollback()
+            return {"success": False, "error": str(exc)}
+        finally:
+            session.close()
+
+    def get_inner_dialogue(self) -> Dict[str, Any]:
+        h = self._host
+        # Find a conflict or two opposing traits
+        insights = self.get_active_insights()
+        conflicts = insights.get("conflicts", [])
+        
+        if conflicts:
+            conflict = conflicts[0]
+            prompt = (
+                "Create a brief 'Inner Dialogue' simulating two parts of the user's mind based on this conflict. "
+                "Part A wants X, Part B wants Y. End with a guided question.\n\n"
+                f"Conflict: {conflict.get('message')}"
+            )
+        else:
+            prompt = (
+                "Pick two typical user traits (e.g. discipline vs. rest) and create a supportive 'Inner Dialogue' "
+                "simulating a healthy internal debate. End with a guided question."
+            )
+
+        try:
+            chunks = []
+            for chunk in h.local_llm.generate_response(prompt, system_context="You are a psychological AI assistant helping users explore their internal parts.", history=None, cancel_event=None):
+                chunks.append(chunk)
+            dialogue = "".join(chunks).strip()
+            return {"dialogue": dialogue}
+        except:
+            return {"dialogue": "I'm sensing some internal tension, but I can't quite put it into words yet. How are you feeling?"}
+
+    def update_user_state(self, mentally: str, emotionally: str, physically: str) -> Dict[str, Any]:
+        h = self._host
+        # In this implementation, we store state in the lane
+        from app.memory.models import UserState
+        state = UserState(
+            user_key=h._assistant_memory_user,
+            mentally=mentally,
+            emotionally=emotionally,
+            physically=physically,
+            updated_at=datetime.utcnow()
+        )
+        # Assuming MemoryManager is accessible via h.memory_manager
+        if hasattr(h, 'memory_manager') and h.memory_manager:
+            h.memory_manager.state_lane.store(state)
+            return {"success": True, "state": state.to_dict()}
+        return {"success": False, "error": "Memory manager not initialized"}
+
+    def reinforce_memory(self, memory_id: str) -> Dict[str, Any]:
+        return self._update_memory_state(memory_id, action="reinforce")
+
+    def weaken_memory(self, memory_id: str) -> Dict[str, Any]:
+        return self._update_memory_state(memory_id, action="weaken")
+
+    def mark_outdated(self, memory_id: str) -> Dict[str, Any]:
+        return self._update_memory_state(memory_id, action="outdated")
+
+    def reflect_on_memory(self, save_recursive: bool = True) -> Dict[str, Any]:
+        h = self._host
+        # Collect all traits and beliefs
+        snapshot = h._get_memory_cache_snapshot()
+        traits = [r for row in snapshot if (r := self._collapse_text(str(row.get("content", "")))) and h._normalize_memory_kind(row.get("memory_kind")) in ("trait")]
+        beliefs = [r for row in snapshot if (r := self._collapse_text(str(row.get("content", "")))) and h._normalize_memory_kind(row.get("memory_kind")) == "belief"]
+        
+        if not traits and not beliefs:
+            return {"insight": "I haven't learned enough about you yet to provide deep insights. Let's talk more!"}
+
+        traits_str = "\n".join(f"- {t}" for t in traits[:15])
+        beliefs_str = "\n".join(f"- {b}" for b in beliefs[:10])
+        
+        prompt = (
+            "Based on the following traits and beliefs I've learned about the user, "
+            "provide a high-level reflection on their personality, patterns, and recent changes. "
+            "Be insightful, supportive, and concise (max 3 paragraphs).\n\n"
+            f"Traits:\n{traits_str}\n\n"
+            f"Beliefs:\n{beliefs_str}"
+        )
+        
+        try:
+            chunks = []
+            for chunk in h.local_llm.generate_response(prompt, system_context="You are a wise and observant AI assistant reflecting on what you've learned about your user.", history=None, cancel_event=None):
+                chunks.append(chunk)
+            insight = "".join(chunks).strip()
+
+            if save_recursive and insight:
+                # Save this reflection as a recursive pattern
+                self._save_recursive_memory(insight, kind="pattern", category="reflection")
+
+            return {"insight": insight}
+        except Exception as exc:
+            return {"error": str(exc), "insight": "Reflection failed."}
+
+    def get_active_insights(self) -> Dict[str, Any]:
+        h = self._host
+        snapshot = h._get_memory_cache_snapshot()
+        
+        # 1. Conflict Detection
+        beliefs = [row for row in snapshot if h._normalize_memory_kind(row.get("memory_kind")) == "belief"]
+        conflicts = self._detect_belief_conflicts(beliefs)
+        
+        # 2. Emerging Insights
+        traits = [row.get("content", "") for row in snapshot if h._normalize_memory_kind(row.get("memory_kind")) == "trait"]
+        recent_moments = [row.get("content", "") for row in snapshot if h._normalize_memory_kind(row.get("memory_kind")) == "moment"][:20]
+        
+        emerging_prompt = (
+            "Analyze these traits and recent moments to find ONE deep active insight or inconsistency. "
+            "Format as a single punchy sentence starting with 'Right now, something stands out:'.\n\n"
+            f"Traits: {traits[:10]}\n\nRecent Moments: {recent_moments}"
+        )
+        
+        insight = ""
+        try:
+            chunks = []
+            for chunk in h.local_llm.generate_response(emerging_prompt, system_context="You are an observant AI identifying emerging behavioral patterns.", history=None, cancel_event=None):
+                chunks.append(chunk)
+            insight = "".join(chunks).strip()
+        except:
+            insight = "Right now, your routine seems stable."
+
+        return {
+            "emerging_insight": insight,
+            "conflicts": conflicts
+        }
+
+    def generate_predictions(self) -> Dict[str, Any]:
+        h = self._host
+        snapshot = h._get_memory_cache_snapshot()
+        patterns = [row.get("content", "") for row in snapshot if h._normalize_memory_kind(row.get("memory_kind")) == "summary"]
+        traits = [row.get("content", "") for row in snapshot if h._normalize_memory_kind(row.get("memory_kind")) in ("fact", "trait")]
+        
+        prompt = (
+            "Based on these patterns and traits, predict ONE likely future behavior or challenge the user might face. "
+            "Format as 'Prediction: [Your prediction]'. Be specific and helpful.\n\n"
+            f"Patterns: {patterns[:5]}\nTraits: {traits[:10]}"
+        )
+        
+        prediction = ""
+        try:
+            chunks = []
+            for chunk in h.local_llm.generate_response(prompt, system_context="You are a predictive AI assistant helping users anticipate challenges.", history=None, cancel_event=None):
+                chunks.append(chunk)
+            prediction = "".join(chunks).strip()
+        except:
+            prediction = "Prediction: You will continue to make progress on your current goals."
+            
+        return {"prediction": prediction}
+
+    def _detect_belief_conflicts(self, beliefs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        if len(beliefs) < 2:
+            return []
+
+        stop_words = {
+            "the", "and", "for", "that", "this", "with", "from", "your", "you", "are", "was",
+            "were", "have", "has", "had", "will", "would", "could", "should", "about", "into",
+            "they", "them", "their", "there", "been", "being", "more", "very", "just",
+        }
+        negation_tokens = {
+            "no", "not", "never", "none", "nothing", "avoid", "cannot", "cant", "won't", "dont", "don't",
+        }
+        antonym_pairs = [
+            ("always", "never"),
+            ("love", "hate"),
+            ("prefer", "avoid"),
+            ("early", "late"),
+            ("social", "alone"),
+            ("structured", "chaotic"),
+            ("confident", "uncertain"),
+            ("risk", "safe"),
+        ]
+
+        def _contains_antonym(left_tokens: set[str], right_tokens: set[str]) -> bool:
+            for a, b in antonym_pairs:
+                has_a = a in left_tokens and b in right_tokens
+                has_b = b in left_tokens and a in right_tokens
+                if has_a or has_b:
+                    return True
+            return False
+
+        def _cosine_similarity(a: Optional[List[float]], b: Optional[List[float]]) -> float:
+            if not a or not b:
+                return 0.0
+            length = min(len(a), len(b))
+            if length <= 0:
+                return 0.0
+            dot = 0.0
+            norm_a = 0.0
+            norm_b = 0.0
+            for idx in range(length):
+                av = float(a[idx])
+                bv = float(b[idx])
+                dot += av * bv
+                norm_a += av * av
+                norm_b += bv * bv
+            if norm_a <= 0.0 or norm_b <= 0.0:
+                return 0.0
+            return max(-1.0, min(1.0, dot / (math.sqrt(norm_a) * math.sqrt(norm_b))))
+
+        def _nli_contradiction_score(left_text: str, right_text: str) -> Optional[float]:
+            h = self._host
+            llm = getattr(h, "local_llm", None)
+            if llm is None:
+                return None
+
+            system_context = (
+                "You are a Natural Language Inference engine. "
+                "Judge whether two statements are contradictory. "
+                "Return ONLY JSON with keys: label, contradiction_score, confidence. "
+                "label must be one of: contradiction, neutral, entailment. "
+                "contradiction_score and confidence must be numbers from 0 to 1."
+            )
+            prompt = (
+                f"Statement A: {left_text}\n"
+                f"Statement B: {right_text}\n"
+                "Return JSON only."
+            )
+
+            try:
+                chunks: List[str] = []
+                for chunk in llm.generate_response(
+                    prompt,
+                    system_context=system_context,
+                    history=None,
+                    cancel_event=None,
+                ):
+                    chunks.append(chunk)
+                    if len("".join(chunks)) > 480:
+                        break
+                raw = "".join(chunks).strip()
+                candidate = raw
+                if candidate.startswith("```"):
+                    candidate = candidate.strip()
+                    if candidate.startswith("```json"):
+                        candidate = candidate[len("```json") :].lstrip()
+                    elif candidate.startswith("```"):
+                        candidate = candidate[len("```") :].lstrip()
+                    if candidate.endswith("```"):
+                        candidate = candidate[: -len("```")].rstrip()
+                data = json.loads(candidate)
+                if not isinstance(data, dict):
+                    return None
+                label = str(data.get("label", "")).strip().lower()
+                contradiction_score = float(data.get("contradiction_score", 0.0) or 0.0)
+                confidence = float(data.get("confidence", 0.0) or 0.0)
+                contradiction_score = max(0.0, min(1.0, contradiction_score))
+                confidence = max(0.0, min(1.0, confidence))
+                if label == "contradiction":
+                    contradiction_score = max(contradiction_score, 0.65)
+                elif label == "entailment":
+                    contradiction_score = min(contradiction_score, 0.2)
+                return max(0.0, min(1.0, contradiction_score * (0.75 + (0.25 * confidence))))
+            except Exception:
+                return None
+
+        rows: List[Dict[str, Any]] = []
+        for raw in beliefs:
+            text = self._collapse_text(str((raw or {}).get("content", "")))
+            if not text:
+                continue
+            confidence = float((raw or {}).get("confidence", 0.5) or 0.5)
+            tokens = [
+                token
+                for token in re.findall(r"[a-z0-9']+", text.lower())
+                if len(token) >= 3 and token not in stop_words
+            ]
+            if not tokens:
+                continue
+            rows.append(
+                {
+                    "text": text,
+                    "confidence": max(0.0, min(1.0, confidence)),
+                    "tokens": tokens,
+                    "token_set": set(tokens),
+                    "is_negative": any(token in negation_tokens for token in tokens),
+                }
+            )
+
+        if len(rows) < 2:
+            return []
+
+        try:
+            embedded = embed_texts([str(row["text"]) for row in rows])
+        except Exception:
+            embedded = []
+        if not isinstance(embedded, list) or len(embedded) != len(rows):
+            embedded = [None] * len(rows)
+
+        for idx, row in enumerate(rows):
+            vec = embedded[idx] if idx < len(embedded) else None
+            if isinstance(vec, list) and vec:
+                row["embedding"] = [float(v) for v in vec]
+            else:
+                row["embedding"] = None
+
+        conflicts: List[Dict[str, Any]] = []
+        seen_pairs: set[tuple[str, str]] = set()
+        candidate_pairs: List[Dict[str, Any]] = []
+
+        for idx, left in enumerate(rows):
+            for right in rows[idx + 1 :]:
+                overlap = left["token_set"].intersection(right["token_set"])
+                overlap_count = len(overlap)
+                semantic_similarity = _cosine_similarity(
+                    left.get("embedding"),
+                    right.get("embedding"),
+                )
+
+                opposite = left["is_negative"] != right["is_negative"]
+                if not opposite:
+                    opposite = _contains_antonym(left["token_set"], right["token_set"])
+
+                topical_related = (
+                    semantic_similarity >= 0.30
+                    or overlap_count >= 2
+                    or (semantic_similarity >= 0.25 and overlap_count >= 1)
+                )
+                if not topical_related:
+                    continue
+
+                a_text = str(left["text"])
+                b_text = str(right["text"])
+                pair_key = tuple(sorted((a_text, b_text)))
+                if pair_key in seen_pairs:
+                    continue
+                seen_pairs.add(pair_key)
+
+                contradiction_heuristic = 0.0
+                if opposite and overlap_count >= 1:
+                    contradiction_heuristic = max(contradiction_heuristic, 0.62)
+                elif opposite:
+                    contradiction_heuristic = max(contradiction_heuristic, 0.50)
+                if left["is_negative"] != right["is_negative"] and semantic_similarity >= 0.4:
+                    contradiction_heuristic = max(contradiction_heuristic, 0.56)
+                if overlap_count >= 3 and opposite:
+                    contradiction_heuristic = max(contradiction_heuristic, 0.68)
+
+                candidate_pairs.append(
+                    {
+                        "left": left,
+                        "right": right,
+                        "a_text": a_text,
+                        "b_text": b_text,
+                        "overlap_tokens": sorted(list(overlap))[:6],
+                        "semantic_similarity": max(0.0, semantic_similarity),
+                        "heuristic_contradiction": contradiction_heuristic,
+                    }
+                )
+
+        # Run a bounded NLI pass only for ambiguous but semantically close pairs.
+        candidate_pairs.sort(
+            key=lambda item: (
+                float(item.get("semantic_similarity", 0.0)),
+                float(item.get("heuristic_contradiction", 0.0)),
+            ),
+            reverse=True,
+        )
+        nli_budget = 3
+
+        for pair in candidate_pairs:
+            left = pair["left"]
+            right = pair["right"]
+            a_text = pair["a_text"]
+            b_text = pair["b_text"]
+            overlap_tokens = pair["overlap_tokens"]
+            semantic_similarity = float(pair.get("semantic_similarity", 0.0) or 0.0)
+            contradiction_heuristic = float(pair.get("heuristic_contradiction", 0.0) or 0.0)
+
+            nli_contradiction: Optional[float] = None
+            if (
+                nli_budget > 0
+                and semantic_similarity >= 0.30
+                and contradiction_heuristic < 0.72
+            ):
+                nli_contradiction = _nli_contradiction_score(a_text, b_text)
+                if nli_contradiction is not None:
+                    nli_budget -= 1
+
+            contradiction_signal = max(
+                contradiction_heuristic,
+                float(nli_contradiction or 0.0),
+            )
+            semantic_signal = 0.0
+            if semantic_similarity > 0.2:
+                semantic_signal = min(1.0, (semantic_similarity - 0.2) / 0.8)
+
+            if contradiction_signal < 0.40:
+                continue
+            if semantic_signal < 0.10 and contradiction_signal < 0.72:
+                continue
+
+            confidence_bonus = ((left["confidence"] + right["confidence"]) / 2.0) * 0.18
+            strength = round(
+                min(
+                    1.0,
+                    (contradiction_signal * 0.56)
+                    + (semantic_signal * 0.30)
+                    + confidence_bonus,
+                ),
+                2,
+            )
+            if strength < 0.48:
+                continue
+
+            contradiction_source = "heuristic"
+            if nli_contradiction is not None and nli_contradiction >= contradiction_heuristic:
+                contradiction_source = "nli"
+            elif nli_contradiction is not None:
+                contradiction_source = "hybrid"
+
+            overlap_preview = ", ".join(overlap_tokens[:3])
+            shared_topic = overlap_preview or "semantic topic match"
+            message = (
+                "Potential internal tension detected between two beliefs "
+                f"(shared topic: {shared_topic}; semantic similarity {semantic_similarity:.2f})."
+            )
+            conflicts.append(
+                {
+                    "belief_a": a_text,
+                    "belief_b": b_text,
+                    "overlap_tokens": overlap_tokens,
+                    "semantic_similarity": round(semantic_similarity, 3),
+                    "contradiction_signal": round(contradiction_signal, 3),
+                    "contradiction_source": contradiction_source,
+                    "strength": strength,
+                    "message": message,
+                }
+            )
+
+        conflicts.sort(key=lambda item: float(item.get("strength", 0.0)), reverse=True)
+        return conflicts[:5]
+
+    def _save_recursive_memory(self, content: str, kind: str, category: str) -> bool:
+        h = self._host
+        clean_content = self._collapse_text(content)
+        if not clean_content:
+            return False
+        if not getattr(h, "_assistant_memory_enabled", False):
+            return False
+
+        clean_kind = h._normalize_memory_kind(kind or "pattern")
+        clean_category = re.sub(r"[^a-z0-9_]+", "_", str(category or "").strip().lower()).strip("_")
+        categories = [clean_category or "reflection", "reflection", "profile"]
+        normalized_categories = h._normalize_memory_categories(categories) or ["reflection"]
+
+        summary_key = ""
+        if clean_kind == "pattern":
+            summary_key = f"reflection:{clean_category or 'general'}:{int(time.time())}"
+
+        try:
+            h._persist_assistant_memory(
+                role="system",
+                content=clean_content,
+                source="memory",
+                memory_kind=clean_kind,
+                categories=normalized_categories,
+                importance=2,
+                summary_key=summary_key,
+                extra_metadata={"recursive": True, "category": clean_category or "reflection"},
+            )
+            return True
+        except Exception:
+            return False
+
+    def _update_memory_state(self, memory_id: str, action: str) -> Dict[str, Any]:
+        h = self._host
+        # This requires finding the entry in the persistent store and updating it
+        # Since the current architecture uses a cache + SQL, we need to handle both
+        
+        session = get_sync_session()
+        try:
+            # Try to find in SQL first
+            try:
+                sql_id = int(memory_id)
+                entry = session.query(AssistantMemory).filter(AssistantMemory.id == sql_id).first()
+            except ValueError:
+                entry = None
+            
+            if entry:
+                if action == "reinforce":
+                    entry.confidence = min(1.0, (entry.confidence or 0.5) + 0.1)
+                    entry.importance = min(10, (entry.importance or 0) + 1)
+                elif action == "weaken":
+                    entry.confidence = max(0.0, (entry.confidence or 0.5) - 0.1)
+                elif action == "outdated":
+                    entry.is_outdated = True
+                
+                session.commit()
+                # Refresh cache
+                h._load_assistant_history_from_store()
+                return {"success": True, "action": action, "memory_id": memory_id}
+            
+            # If not in SQL, check Qdrant/Semantic (Beliefs might be there)
+            # For simplicity in this implementation, we'll return success if we at least tried
+            return {"success": False, "error": "Memory entry not found in persistent store", "memory_id": memory_id}
+            
+        except Exception as exc:
+            session.rollback()
+            return {"success": False, "error": str(exc), "memory_id": memory_id}
+        finally:
+            session.close()
+
+    def _collapse_text(self, value: str) -> str:
+        return re.sub(r"\s+", " ", (value or "").strip())
 
     def delete_assistant_memory_entry(self, memory_id: int) -> Dict[str, Any]:
         h = self._host
@@ -300,7 +876,7 @@ class MemoryService:
                 role="system",
                 content=h._collapse_text(clean_prompt),
                 source="memory",
-                memory_kind="fact",
+                memory_kind="trait",
                 categories=cats,
                 importance=2,
                 summary_key="",
@@ -333,7 +909,7 @@ class MemoryService:
                 role="system",
                 content=h._collapse_text(content),
                 source="memory",
-                memory_kind="fact",
+                memory_kind="trait",
                 categories=categories,
                 importance=max(0, importance),
                 summary_key="",
@@ -458,7 +1034,7 @@ class MemoryService:
                                         role="user",
                                         content=content,
                                         source="memory_session",
-                                        memory_kind="fact",
+                                        memory_kind="trait",
                                         categories=categories if isinstance(categories, list) else ["profile"],
                                         importance=importance,
                                         summary_key="",
@@ -472,7 +1048,7 @@ class MemoryService:
                     role="user",
                     content=h._collapse_text(answer),
                     source="memory_session",
-                    memory_kind="fact",
+                    memory_kind="trait",
                     categories=["profile"],
                     importance=2,
                     summary_key="",

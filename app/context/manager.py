@@ -85,6 +85,7 @@ class ContextManager:
         max_items: Optional[int] = None,
         context_types: Optional[Set[ContextType]] = None,
         force_refresh: bool = False,
+        history: Optional[List[Dict[str, Any]]] = None,
     ) -> ContextSnapshot:
         """
         Get context snapshot for a given goal.
@@ -94,18 +95,21 @@ class ContextManager:
             max_items: Maximum number of context items to include
             context_types: Set of context types to include
             force_refresh: Force refresh of cached context
+            history: Optional conversation history for additional context
             
         Returns:
             ContextSnapshot with relevant context items
         """
-        # Check cache
-        if not force_refresh and self._is_cache_valid():
+        # Check cache (ignore cache if history is provided or force_refresh is True)
+        if not force_refresh and history is None and self._is_cache_valid():
             snapshot = self._context_cache
         else:
             # Collect fresh context
-            snapshot = self._collect_context()
-            self._context_cache = snapshot
-            self._cache_timestamp = datetime.utcnow()
+            snapshot = self._collect_context(history=history)
+            if history is None:  # Only cache if no specific history was provided (general context)
+                self._context_cache = snapshot
+                self._cache_timestamp = datetime.utcnow()
+
         
         # Rank context by relevance to goal
         ranked_snapshot = self._rank_context(snapshot, goal)
@@ -126,6 +130,7 @@ class ContextManager:
         max_items: Optional[int] = None,
         context_types: Optional[Set[ContextType]] = None,
         force_refresh: bool = False,
+        history: Optional[List[Dict[str, Any]]] = None,
     ) -> str:
         """Get context as formatted text for LLM prompts."""
         snapshot = self.get_context(
@@ -133,10 +138,12 @@ class ContextManager:
             max_items=max_items,
             context_types=context_types,
             force_refresh=force_refresh,
+            history=history,
         )
         return snapshot.to_prompt_text(max_items or self.max_context_items)
+
     
-    def _collect_context(self) -> ContextSnapshot:
+    def _collect_context(self, history: Optional[List[Dict[str, Any]]] = None) -> ContextSnapshot:
         """Collect context from all enabled fetchers."""
         snapshot = ContextSnapshot()
         
@@ -166,7 +173,7 @@ class ContextManager:
         # Conversation context
         if self.conversation_fetcher:
             try:
-                snapshot.conversation = self.conversation_fetcher.fetch()
+                snapshot.conversation = self.conversation_fetcher.fetch(history=history)
             except Exception as e:
                 logger.warning(f"Failed to fetch conversation context: {e}")
         
@@ -178,6 +185,7 @@ class ContextManager:
                 logger.warning(f"Failed to fetch system state context: {e}")
         
         return snapshot
+
     
     def _rank_context(self, snapshot: ContextSnapshot, goal: str) -> ContextSnapshot:
         """Rank context items by relevance to the goal."""
@@ -242,9 +250,16 @@ class ContextManager:
         # Take top items
         top_items = all_items[:max_items]
         
-        # Rebuild snapshot with limited items
-        # This is a simplified approach - in practice, we might want to limit per type
-        return snapshot
+        # Preserve typed context fields while constraining prompt-visible items.
+        return ContextSnapshot(
+            temporal=snapshot.temporal,
+            calendar=snapshot.calendar,
+            file=snapshot.file,
+            conversation=snapshot.conversation,
+            system_state=snapshot.system_state,
+            created_at=snapshot.created_at,
+            limited_items=top_items,
+        )
     
     def _is_cache_valid(self) -> bool:
         """Check if cached context is still valid."""

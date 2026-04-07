@@ -184,6 +184,7 @@ function AutomationDomain({
   onPreviewAgentPlan,
   onEnqueueAgentTask,
   onRunCoordinatorPipeline,
+  onGenerateAgentWorkflow,
   onSetAutomationPolicyAllow,
   onSetAutomationPolicyPermissive,
 }) {
@@ -200,6 +201,11 @@ function AutomationDomain({
   const [newSkillName, setNewSkillName] = useState("");
   const [newSkillKind, setNewSkillKind] = useState("automation_prompt");
   const [newSkillPayload, setNewSkillPayload] = useState("");
+  const [smartBuildGoal, setSmartBuildGoal] = useState("");
+  const [smartBuildBusy, setSmartBuildBusy] = useState(false);
+  const [smartBuildStatus, setSmartBuildStatus] = useState("");
+  const [debugMode, setDebugMode] = useState(false);
+  const [improvementBusy, setImprovementBusy] = useState(false);
   const [saveBusy, setSaveBusy] = useState(false);
   const [saveStatus, setSaveStatus] = useState("");
   const [agentFilter, setAgentFilter] = useState("");
@@ -1199,6 +1205,42 @@ function AutomationDomain({
     }
   };
 
+  const handleSmartBuild = async () => {
+    const goal = smartBuildGoal.trim();
+    if (!goal) {
+      setToastStatus("Goal required for smart build");
+      window.setTimeout(() => setToastStatus(""), 1500);
+      return;
+    }
+    setSmartBuildBusy(true);
+    setSmartBuildStatus("Generating workflow...");
+    try {
+      const result = await onGenerateAgentWorkflow(goal);
+      if (result.success && Array.isArray(result.sequence)) {
+        // Populate the pipeline sequence from the generated workflow
+        const sequence = result.sequence.map((step) => {
+          const agent = agents.find((a) => a.id === step.agent_id) || agents[0];
+          return `${agent.name} (${agent.id}): ${step.goal}`;
+        });
+        setBuilderState(selectedAgentId, { pipelineSequence: sequence });
+        setSmartBuildStatus("Workflow generated!");
+        setToastStatus("Smart workflow ready");
+      } else {
+        setSmartBuildStatus("Failed to generate workflow");
+        setToastStatus("Smart build failed");
+      }
+    } catch (error) {
+      setSmartBuildStatus("Error in smart build");
+      setToastStatus("Smart build error");
+    } finally {
+      setSmartBuildBusy(false);
+      window.setTimeout(() => {
+        setSmartBuildStatus("");
+        setToastStatus("");
+      }, 2000);
+    }
+  };
+
   const denyPlan = () => {
     setApprovalModalOpen(false);
     appendAgentConsole(selectedAgentId, "INFO", "Agent run cancelled by user");
@@ -1264,6 +1306,17 @@ function AutomationDomain({
             }}
           >
             📋 Console
+          </button>
+          <button
+            onClick={() => setDebugMode(!debugMode)}
+            style={{
+              border: "1px solid var(--seam)",
+              padding: "6px 10px",
+              color: debugMode ? "var(--amber)" : "var(--dim)",
+              backgroundColor: debugMode ? "var(--graphite)" : "transparent",
+            }}
+          >
+            🐞 Debug
           </button>
         </div>
       </div>
@@ -1772,6 +1825,39 @@ function AutomationDomain({
                 />
               </div>
             </div>
+
+            <div style={{ marginBottom: "18px", border: "1px solid var(--amber)", padding: "12px", borderRadius: "4px", backgroundColor: "rgba(255, 191, 0, 0.05)" }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: "8px" }}>
+                <div style={{ fontSize: "13px", color: "var(--amber)", fontWeight: "bold" }}>🧠 SMART BUILDER</div>
+                <div style={{ fontSize: "11px", color: "var(--dim)" }}>AI-Assisted Workflow</div>
+              </div>
+              <div style={{ display: "flex", gap: "10px" }}>
+                <input
+                  value={smartBuildGoal}
+                  onChange={(e) => setSmartBuildGoal(e.target.value)}
+                  placeholder="e.g., 'Research Rome history -> write report -> summarize'"
+                  style={{ flex: 1, border: "1px solid var(--seam)", padding: "8px 10px", background: "var(--coal)", color: "var(--bright)", fontFamily: "var(--font-mono)", fontSize: "13px" }}
+                />
+                <button
+                  onClick={handleSmartBuild}
+                  disabled={smartBuildBusy}
+                  style={{
+                    border: "1px solid var(--amber)",
+                    padding: "8px 16px",
+                    backgroundColor: "transparent",
+                    color: "var(--amber)",
+                    fontSize: "12px",
+                    cursor: smartBuildBusy ? "not-allowed" : "pointer",
+                    whiteSpace: "nowrap",
+                  }}
+                >
+                  {smartBuildBusy ? "✨ BUILDING..." : "✨ SMART BUILD"}
+                </button>
+              </div>
+              {smartBuildStatus && (
+                <div style={{ marginTop: "6px", fontSize: "11px", color: "var(--bright)" }}>{smartBuildStatus}</div>
+              )}
+            </div>
             <div
               style={{
                 display: ((selectedAgent?.builderState || {}).uiCompactOverviewMode ? "none" : "grid"),
@@ -1875,6 +1961,40 @@ function AutomationDomain({
                   <div style={{ fontSize: "12px", color: "var(--amber)", marginTop: "8px" }}>{automationGenerateStatus}</div>
                 </div>
                 <div style={{ marginTop: "12px", border: "1px solid var(--seam)", padding: "10px" }}>
+                      <div style={{ fontSize: "12px", color: "var(--dim)", marginBottom: "8px" }}>Permission Profile</div>
+                      <div style={{ display: "flex", gap: "10px" }}>
+                        <select
+                          value={(() => {
+                            const p = selectedAgent.permissions || [];
+                            if (p.includes("terminal") && p.includes("files")) return "full";
+                            if (p.includes("files")) return "dev";
+                            return "safe";
+                          })()}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            let next = ["browser"];
+                            if (val === "dev") next = ["browser", "files"];
+                            if (val === "full") next = ["browser", "files", "terminal"];
+                            setAgentFields(selectedAgentId, { permissions: next });
+                          }}
+                          style={{ border: "1px solid var(--seam)", padding: "6px 8px", background: "transparent", color: "var(--bright)", flex: 1 }}
+                        >
+                          <option value="safe">Safe Mode (Browser only)</option>
+                          <option value="dev">Dev Mode (+ Files)</option>
+                          <option value="full">Full Access (+ Terminal)</option>
+                        </select>
+                      </div>
+                      <div style={{ marginTop: "6px", fontSize: "11px", color: "var(--dim)" }}>
+                        {(() => {
+                          const p = selectedAgent.permissions || [];
+                          if (p.includes("terminal")) return "⚠️ Warning: Terminal access can modify your system!";
+                          if (p.includes("files")) return "ℹ️ Agent can read/write local files.";
+                          return "✅ Agent is restricted to the browser.";
+                        })()}
+                      </div>
+                    </div>
+
+                    <div style={{ marginTop: "12px", border: "1px solid var(--seam)", padding: "10px" }}>
                   <div style={{ fontSize: "12px", color: "var(--dim)", marginBottom: "10px" }}>Planner settings</div>
                   <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "10px" }}>
                     <div>
@@ -2051,30 +2171,68 @@ function AutomationDomain({
                       })()}
                     </div>
                   </div>
-                  <div style={{ marginTop: "10px", border: "1px solid var(--seam)", padding: "10px" }}>
-                    <div style={{ fontSize: "12px", color: "var(--dim)", marginBottom: "6px" }}>Memory</div>
+                  <div style={{ marginTop: "10px", border: "1px solid var(--amber)", padding: "12px", borderRadius: "4px" }}>
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: "8px" }}>
+                      <div style={{ fontSize: "12px", color: "var(--amber)", fontWeight: "bold" }}>🧠 AGENT MEMORY</div>
+                      <button 
+                        onClick={() => refreshAssistantMemory && refreshAssistantMemory()} 
+                        style={{ border: "1px solid var(--seam)", padding: "2px 6px", fontSize: "10px" }}
+                      >
+                        [REFRESH]
+                      </button>
+                    </div>
                     <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "12px" }}>
                       <div>
-                        <div style={{ fontSize: "11px", color: "var(--dim)", marginBottom: "4px" }}>Short-term</div>
-                        <div style={{ fontFamily: "var(--font-mono)", fontSize: "12px", color: "var(--body)", maxHeight: "120px", overflow: "auto" }}>
-                          {(selectedAgent.short_term_memory || []).slice(-10).map((m, i) => (
-                            <div key={i} style={{ borderTop: "1px solid var(--seam)", padding: "4px 0" }}>
-                              <div>{String(m.summary || "")}</div>
-                              <div style={{ color: "var(--dim)" }}>{String(m.time || "")}</div>
-                            </div>
-                          ))}
+                        <div style={{ fontSize: "11px", color: "var(--dim)", marginBottom: "4px" }}>Short-term (Last runs)</div>
+                        <div style={{ backgroundColor: "var(--coal)", padding: "6px", fontFamily: "var(--font-mono)", fontSize: "11px", color: "var(--body)", maxHeight: "150px", overflowY: "auto", border: "1px solid var(--seam)" }}>
+                          {Array.isArray(selectedAgent.short_term_memory) && selectedAgent.short_term_memory.length > 0 ? (
+                            selectedAgent.short_term_memory.slice().reverse().map((m, i) => (
+                              <div key={i} style={{ borderBottom: "1px solid var(--seam)", padding: "4px 0", marginBottom: "4px" }}>
+                                <div style={{ color: "var(--amber)" }}>{m.goal}</div>
+                                <div style={{ color: "var(--bright)", margin: "2px 0" }}>{m.summary}</div>
+                                <div style={{ color: "var(--dim)", fontSize: "10px" }}>{m.time} • {m.success ? "SUCCESS" : "FAILED"}</div>
+                                {m.metrics && (
+                                  <div style={{ display: "flex", gap: "8px", marginTop: "4px", fontSize: "9px", color: "var(--amber)" }}>
+                                    <span>Q: {m.metrics.quality_score?.toFixed(2)}</span>
+                                    <span>C: {m.metrics.coherence?.toFixed(2)}</span>
+                                    <span>Comp: {m.metrics.completeness?.toFixed(2)}</span>
+                                  </div>
+                                )}
+                              </div>
+                            ))
+                          ) : (
+                            <div style={{ color: "var(--dim)" }}>-- No recent runs --</div>
+                          )}
                         </div>
                       </div>
                       <div>
-                        <div style={{ fontSize: "11px", color: "var(--dim)", marginBottom: "4px" }}>Long-term</div>
-                        <div style={{ fontFamily: "var(--font-mono)", fontSize: "12px", color: "var(--body)", maxHeight: "120px", overflow: "auto" }}>
-                          {(selectedAgent.long_term_memory || []).slice(-10).map((m, i) => (
-                            <div key={i} style={{ borderTop: "1px solid var(--seam)", padding: "4px 0" }}>
-                              <div>{String(m.summary || "")}</div>
-                              <div style={{ color: "var(--dim)" }}>{String(m.time || "")}</div>
-                            </div>
-                          ))}
+                        <div style={{ fontSize: "11px", color: "var(--dim)", marginBottom: "4px" }}>Learned Procedures</div>
+                        <div style={{ backgroundColor: "var(--coal)", padding: "6px", fontFamily: "var(--font-mono)", fontSize: "11px", color: "var(--body)", maxHeight: "150px", overflowY: "auto", border: "1px solid var(--seam)" }}>
+                          {Array.isArray(selectedAgent.procedures) && selectedAgent.procedures.length > 0 ? (
+                            selectedAgent.procedures.map((p, i) => (
+                              <div key={i} style={{ borderBottom: "1px solid var(--seam)", padding: "4px 0", marginBottom: "4px" }}>
+                                <div style={{ color: "var(--amber)" }}>{p.name || "Unnamed Procedure"}</div>
+                                <div style={{ color: "var(--bright)", fontSize: "10px" }}>{p.description}</div>
+                              </div>
+                            ))
+                          ) : (
+                            <div style={{ color: "var(--dim)" }}>-- No procedures learned yet --</div>
+                          )}
                         </div>
+                      </div>
+                    </div>
+                    <div style={{ marginTop: "10px" }}>
+                      <div style={{ fontSize: "11px", color: "var(--dim)", marginBottom: "4px" }}>Long-term (Insights & Facts)</div>
+                      <div style={{ backgroundColor: "var(--coal)", padding: "6px", fontFamily: "var(--font-mono)", fontSize: "11px", color: "var(--body)", maxHeight: "100px", overflowY: "auto", border: "1px solid var(--seam)" }}>
+                        {Array.isArray(selectedAgent.long_term_memory) && selectedAgent.long_term_memory.length > 0 ? (
+                          selectedAgent.long_term_memory.map((m, i) => (
+                            <div key={i} style={{ borderBottom: "1px solid var(--seam)", padding: "2px 0" }}>
+                              • {m.summary || m.text || JSON.stringify(m)}
+                            </div>
+                          ))
+                        ) : (
+                          <div style={{ color: "var(--dim)" }}>-- No long-term memory --</div>
+                        )}
                       </div>
                     </div>
                   </div>

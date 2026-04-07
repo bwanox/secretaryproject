@@ -15,6 +15,7 @@ function AssistantDomain({
   onInterrupt,
   onClearConversation,
   onListProjectEntries,
+  onPickLocalPath,
   compact = false,
 }) {
   const threadRef = useRef(null);
@@ -62,6 +63,40 @@ function AssistantDomain({
     setPickerLoading(false);
   };
 
+  const appendAttachmentToken = (token) => {
+    if (!token) return;
+    setPrompt((previousPrompt) => {
+      const before = previousPrompt.endsWith(" ") || previousPrompt.length === 0 ? "" : " ";
+      return `${previousPrompt}${before}${token}`;
+    });
+  };
+
+  const openNativePicker = async (kind) => {
+    if (typeof onPickLocalPath !== "function") {
+      return false;
+    }
+    try {
+      const result = await onPickLocalPath(kind);
+      const selectedPath = String(result?.path || "").trim();
+      if (!result?.canceled && selectedPath) {
+        appendAttachmentToken(kind === "directory" ? `@files(${selectedPath})` : `@file(${selectedPath})`);
+        closePicker();
+      }
+      return true;
+    } catch (_error) {
+      return false;
+    }
+  };
+
+  const startAttachmentFlow = async (kind) => {
+    setPickerMode(kind === "directory" ? "dir" : "file");
+    setPickerQuery("");
+    const openedNative = await openNativePicker(kind);
+    if (!openedNative) {
+      setPickerOpen(true);
+    }
+  };
+
   const closePicker = () => {
     setPickerOpen(false);
     setPickerQuery("");
@@ -97,6 +132,27 @@ function AssistantDomain({
     return text;
   };
 
+  const executionBadge = (message) => {
+    if (!message || message.role !== "assistant" || !message.execution?.label) {
+      return null;
+    }
+    const kind = String(message.execution.kind || "").trim().toLowerCase() || "local";
+    const titleParts = [
+      message.execution.label,
+      message.execution.provider,
+      message.execution.model,
+      message.execution.detail,
+    ].filter(Boolean);
+    return (
+      <span
+        className={`message-execution execution-${kind}`}
+        title={titleParts.join(" | ")}
+      >
+        {message.execution.label}
+      </span>
+    );
+  };
+
   return (
     <div className="mind-container">
       <div className="chat-log" ref={threadRef}>
@@ -107,30 +163,43 @@ function AssistantDomain({
               <span className={`message-speaker ${msg.role === 'user' ? 'user' : ''}`}>
                 {msg.role === 'user' ? 'USER' : 'SECRETARY'}
               </span>
+              {executionBadge(msg)}
               <div className="header-line"></div>
             </div>
-            <div className="message-content">
-              <ReactMarkdown 
-                remarkPlugins={[remarkGfm, remarkBreaks]}
-                components={{
-                  code({node, inline, className, children, ...props}) {
-                    return !inline ? (
-                      <pre className="code-block" style={{ backgroundColor: 'var(--graphite)', padding: '10px', borderRadius: '0' }}>
-                        <code className={className} {...props}>
+              {msg.cloud_text && (
+                <details className="cloud-reasoning-draft" style={{ marginBottom: '10px', fontSize: '0.85em', color: 'var(--slate)' }}>
+                  <summary style={{ cursor: 'pointer', fontStyle: 'italic', opacity: 0.8 }}>
+                    {msg.status === 'streaming' && !msg.text ? "Abstracting details & Thinking in Cloud..." : "Cloud Reasoning (Abstracted)"}
+                  </summary>
+                  <div style={{ padding: '8px', marginTop: '4px', background: 'var(--graphite)', borderRadius: '4px', borderLeft: '2px solid var(--amber)' }}>
+                    <ReactMarkdown remarkPlugins={[remarkGfm, remarkBreaks]}>
+                      {msg.cloud_text}
+                    </ReactMarkdown>
+                  </div>
+                </details>
+              )}
+              {msg.text && (
+                <ReactMarkdown 
+                  remarkPlugins={[remarkGfm, remarkBreaks]}
+                  components={{
+                    code({node, inline, className, children, ...props}) {
+                      return !inline ? (
+                        <pre className="code-block" style={{ backgroundColor: 'var(--graphite)', padding: '10px', borderRadius: '0' }}>
+                          <code className={className} {...props}>
+                            {children}
+                          </code>
+                        </pre>
+                      ) : (
+                        <code className="inline-code" style={{ backgroundColor: 'var(--graphite)', padding: '2px 4px' }} {...props}>
                           {children}
                         </code>
-                      </pre>
-                    ) : (
-                      <code className="inline-code" style={{ backgroundColor: 'var(--graphite)', padding: '2px 4px' }} {...props}>
-                        {children}
-                      </code>
-                    )
-                  }
-                }}
-              >
-                {msg.text}
-              </ReactMarkdown>
-            </div>
+                      )
+                    }
+                  }}
+                >
+                  {msg.text}
+                </ReactMarkdown>
+              )}
           </div>
         ))}
         {assistantBusy && (
@@ -161,13 +230,13 @@ function AssistantDomain({
           <span className="action-bracket" onClick={() => setPrompt("Summarize memory")}>[MEMORY]</span>
           <span
             className="action-bracket"
-            onClick={() => { setPickerOpen(true); setPickerMode("file"); setPickerQuery(""); }}
+            onClick={() => startAttachmentFlow("file")}
           >
             [ATTACH FILE]
           </span>
           <span
             className="action-bracket"
-            onClick={() => { setPickerOpen(true); setPickerMode("dir"); setPickerQuery(""); }}
+            onClick={() => startAttachmentFlow("directory")}
           >
             [ATTACH DIR]
           </span>
@@ -247,17 +316,13 @@ function AssistantDomain({
                     onClick={() => {
                       if (entry.is_dir) {
                         if (pickerMode === "dir") {
-                          const token = `@files(${entry.path})`;
-                          const before = prompt.endsWith(" ") || prompt.length === 0 ? "" : " ";
-                          setPrompt(`${prompt}${before}${token}`);
+                          appendAttachmentToken(`@files(${entry.path})`);
                           closePicker();
                         } else {
                           loadEntries(entry.path);
                         }
                       } else {
-                        const token = `@file(${entry.path})`;
-                        const before = prompt.endsWith(" ") || prompt.length === 0 ? "" : " ";
-                        setPrompt(`${prompt}${before}${token}`);
+                        appendAttachmentToken(`@file(${entry.path})`);
                         closePicker();
                       }
                     }}

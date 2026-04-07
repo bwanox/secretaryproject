@@ -16,34 +16,49 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.memory.models import (
+    BeliefMemory,
     FactMemory,
     RawMemory,
     RetrievalBudget,
     SummaryMemory,
     SummaryType,
+    UserState,
 )
-from app.memory.lanes import FactLane, RawLane, SummaryLane
+from app.memory.lanes import BeliefLane, FactLane, RawLane, StateLane, SummaryLane
+from app.core.token_manager import count_tokens
 
 
 @dataclass
 class RetrievedContext:
     """Container for retrieved memory context."""
+    user_state: Optional[Dict[str, Any]]
     identity_memories: List[Dict[str, Any]]
     task_facts: List[Dict[str, Any]]
+    beliefs: List[Dict[str, Any]]
     recent_conversation: List[Dict[str, Any]]
-    total_chars: int
+    total_tokens: int
     
     def to_prompt_text(self) -> str:
         """Format retrieved context for LLM prompt."""
         parts = []
         
+        if self.user_state:
+            parts.append("### Current User State")
+            s = self.user_state
+            parts.append(f"- Mentally: {s.get('mentally')}, Emotionally: {s.get('emotionally')}, Physically: {s.get('physically')}")
+
         if self.identity_memories:
-            parts.append("### User Profile")
+            parts.append("\n### User Profile")
             for mem in self.identity_memories:
                 parts.append(f"- {mem.get('content', '')}")
         
+        if self.beliefs:
+            parts.append("\n### Core Beliefs (Interpreted)")
+            for belief in self.beliefs:
+                parts.append(f"- {belief.get('content', '')}")
+        
         if self.task_facts:
-            parts.append("\n### Relevant Context")
+            parts.append("\n### Relevant Context (Observed)")
             for fact in self.task_facts:
                 confidence = fact.get("confidence", 0.5)
                 content = fact.get("content", "")
@@ -61,10 +76,12 @@ class RetrievedContext:
     
     def to_dict(self) -> Dict[str, Any]:
         return {
+            "user_state": self.user_state,
             "identity_memories": self.identity_memories,
             "task_facts": self.task_facts,
+            "beliefs": self.beliefs,
             "recent_conversation": self.recent_conversation,
-            "total_chars": self.total_chars,
+            "total_tokens": self.total_tokens,
         }
 
 
@@ -73,7 +90,9 @@ class BudgetedRetriever:
     Retrieves memory context within a defined budget.
     
     Budget allocation:
+    - Current user state (mentally/emotionally/physically)
     - 1-2 identity/profile memories (from fact lane + profile summary)
+    - 1-2 core beliefs (from belief lane)
     - 2-3 task/context-relevant facts (from fact lane, scored by relevance)
     - 1 recent conversational snippet (from summary lane or raw lane)
     """
@@ -81,8 +100,9 @@ class BudgetedRetriever:
     DEFAULT_BUDGET = RetrievalBudget(
         identity_profile=2,
         task_context_facts=3,
+        beliefs=2,
         recent_conversation=1,
-        max_total_chars=2000,
+        max_total_tokens=500,
     )
     
     def __init__(
@@ -90,11 +110,15 @@ class BudgetedRetriever:
         raw_lane: RawLane,
         fact_lane: FactLane,
         summary_lane: SummaryLane,
+        belief_lane: BeliefLane,
+        state_lane: StateLane,
         budget: Optional[RetrievalBudget] = None,
     ) -> None:
         self.raw_lane = raw_lane
         self.fact_lane = fact_lane
         self.summary_lane = summary_lane
+        self.belief_lane = belief_lane
+        self.state_lane = state_lane
         self.budget = budget or self._load_budget_from_env()
     
     def _load_budget_from_env(self) -> RetrievalBudget:
@@ -102,8 +126,9 @@ class BudgetedRetriever:
         return RetrievalBudget(
             identity_profile=int(os.getenv("MEMORY_BUDGET_IDENTITY", "2")),
             task_context_facts=int(os.getenv("MEMORY_BUDGET_FACTS", "3")),
+            beliefs=int(os.getenv("MEMORY_BUDGET_BELIEFS", "2")),
             recent_conversation=int(os.getenv("MEMORY_BUDGET_CONVERSATION", "1")),
-            max_total_chars=int(os.getenv("MEMORY_BUDGET_MAX_CHARS", "2000")),
+            max_total_tokens=int(os.getenv("MEMORY_BUDGET_MAX_TOKENS", "500")),
         )
     
     def retrieve(
@@ -124,56 +149,111 @@ class BudgetedRetriever:
             RetrievedContext with allocated memories
         """
         budget = budget_override or self.budget
-        total_chars = 0
+        total_tokens = 0
+        
+        # 0. Retrieve user state
+        user_state_obj = self.state_lane.get_current(user_key)
+        user_state = user_state_obj.to_dict() if user_state_obj else None
         
         # 1. Retrieve identity/profile memories
-        identity_memories, identity_chars = self._retrieve_identity(
-            user_key, budget.identity_profile, budget.max_total_chars
+        identity_memories, identity_tokens = self._retrieve_identity(
+            user_key, budget.identity_profile, budget.max_total_tokens
         )
-        total_chars += identity_chars
-        remaining_chars = budget.max_total_chars - total_chars
+        total_tokens += identity_tokens
+        remaining_tokens = budget.max_total_tokens - total_tokens
         
-        # 2. Retrieve task/context-relevant facts
-        task_facts, facts_chars = self._retrieve_task_facts(
-            user_key, query, budget.task_context_facts, remaining_chars
+        # 2. Retrieve core beliefs
+        beliefs, belief_tokens = self._retrieve_beliefs(
+            user_key, query, budget.beliefs, remaining_tokens
         )
-        total_chars += facts_chars
-        remaining_chars = budget.max_total_chars - total_chars
+        total_tokens += belief_tokens
+        remaining_tokens = budget.max_total_tokens - total_tokens
         
-        # 3. Retrieve recent conversation
-        recent_conversation, conv_chars = self._retrieve_recent_conversation(
-            user_key, budget.recent_conversation, remaining_chars
+        # 3. Retrieve task/context-relevant facts
+        task_facts, facts_tokens = self._retrieve_task_facts(
+            user_key, query, budget.task_context_facts, remaining_tokens
         )
-        total_chars += conv_chars
+        total_tokens += facts_tokens
+        remaining_tokens = budget.max_total_tokens - total_tokens
+        
+        # 4. Retrieve recent conversation
+        recent_conversation, conv_tokens = self._retrieve_recent_conversation(
+            user_key, budget.recent_conversation, remaining_tokens
+        )
+        total_tokens += conv_tokens
         
         return RetrievedContext(
+            user_state=user_state,
             identity_memories=identity_memories,
             task_facts=task_facts,
+            beliefs=beliefs,
             recent_conversation=recent_conversation,
-            total_chars=total_chars,
+            total_tokens=total_tokens,
         )
+
+    def _retrieve_beliefs(
+        self,
+        user_key: str,
+        query: str,
+        limit: int,
+        max_tokens: int,
+    ) -> Tuple[List[Dict[str, Any]], int]:
+        """Retrieve core beliefs relevant to query."""
+        beliefs = []
+        total_tokens = 0
+        
+        if not query.strip():
+            # If no query, just get top beliefs
+            search_results = [(b, 1.0) for b in self.belief_lane.list_all(user_key, limit=limit)]
+        else:
+            search_results = self.belief_lane.search(
+                user_key=user_key,
+                query=query,
+                limit=limit,
+                min_confidence=0.5,
+            )
+            
+        for belief, score in search_results:
+            if len(beliefs) >= limit:
+                break
+            
+            content = belief.content.strip()
+            tokens = count_tokens(content)
+            if tokens + total_tokens > max_tokens:
+                continue
+                
+            beliefs.append({
+                "type": "belief",
+                "content": content,
+                "confidence": belief.confidence,
+                "relevance_score": score,
+            })
+            total_tokens += tokens
+            
+        return beliefs, total_tokens
     
     def _retrieve_identity(
         self,
         user_key: str,
         limit: int,
-        max_chars: int,
+        max_tokens: int,
     ) -> Tuple[List[Dict[str, Any]], int]:
         """Retrieve identity/profile memories."""
         memories = []
-        total_chars = 0
+        total_tokens = 0
         
         # First, try to get the profile summary
         profile = self.summary_lane.get_profile_summary(user_key)
         if profile and profile.content:
             content = profile.content.strip()
-            if len(content) + total_chars <= max_chars:
+            tokens = count_tokens(content)
+            if tokens + total_tokens <= max_tokens:
                 memories.append({
                     "type": "profile_summary",
                     "content": content,
                     "created_at": profile.created_at.isoformat() if profile.created_at else None,
                 })
-                total_chars += len(content)
+                total_tokens += tokens
         
         # Then get identity facts
         if len(memories) < limit:
@@ -185,7 +265,8 @@ class BudgetedRetriever:
                 if len(memories) >= limit:
                     break
                 content = fact.content.strip()
-                if len(content) + total_chars > max_chars:
+                tokens = count_tokens(content)
+                if tokens + total_tokens > max_tokens:
                     continue
                 
                 # Avoid duplicates with profile summary
@@ -199,23 +280,23 @@ class BudgetedRetriever:
                     "categories": fact.categories,
                     "last_seen": fact.last_seen.isoformat() if fact.last_seen else None,
                 })
-                total_chars += len(content)
+                total_tokens += tokens
         
-        return memories, total_chars
+        return memories, total_tokens
     
     def _retrieve_task_facts(
         self,
         user_key: str,
         query: str,
         limit: int,
-        max_chars: int,
+        max_tokens: int,
     ) -> Tuple[List[Dict[str, Any]], int]:
         """Retrieve task/context-relevant facts based on query."""
         facts = []
-        total_chars = 0
+        total_tokens = 0
         
         if not query.strip():
-            return facts, total_chars
+            return facts, total_tokens
         
         # Search for relevant facts
         search_results = self.fact_lane.search(
@@ -238,7 +319,8 @@ class BudgetedRetriever:
                 continue
             
             content = fact.content.strip()
-            if len(content) + total_chars > max_chars:
+            tokens = count_tokens(content)
+            if tokens + total_tokens > max_tokens:
                 continue
             
             facts.append({
@@ -250,9 +332,9 @@ class BudgetedRetriever:
                 "importance": fact.importance,
                 "last_seen": fact.last_seen.isoformat() if fact.last_seen else None,
             })
-            total_chars += len(content)
+            total_tokens += tokens
         
-        return facts, total_chars
+        return facts, total_tokens
     
     def _retrieve_recent_conversation(
         self,
@@ -336,11 +418,11 @@ class ContextBuilder:
         self,
         retriever: BudgetedRetriever,
         max_history_messages: int = 10,
-        max_total_context_chars: int = 4000,
+        max_total_context_tokens: int = 1000,
     ) -> None:
         self.retriever = retriever
         self.max_history_messages = max_history_messages
-        self.max_total_context_chars = max_total_context_chars
+        self.max_total_context_tokens = max_total_context_tokens
     
     def build(
         self,
@@ -371,9 +453,10 @@ class ContextBuilder:
         system_context = "\n\n".join(system_parts) if system_parts else None
         
         # Trim history to fit budget
+        sys_tokens = count_tokens(system_context or "")
         trimmed_history = self._trim_history(
             history or [],
-            self.max_total_context_chars - len(system_context or ""),
+            self.max_total_context_tokens - sys_tokens,
         )
         
         return {
@@ -385,17 +468,23 @@ class ContextBuilder:
     def _trim_history(
         self,
         history: List[Dict[str, str]],
-        max_chars: int,
+        max_tokens: int,
     ) -> List[Dict[str, str]]:
-        """Trim history to fit within character budget."""
+        """Trim history to fit within token budget."""
         if not history:
             return []
         
         # Take most recent messages first
-        recent = history[-self.max_history_messages:]
+        recent = [m for m in history][-self.max_history_messages:]
         
-        # Calculate total chars
-        total = sum(len(m.get("content", "")) for m in recent)
+        # Calculate total tokens
+        total = sum(count_tokens(m.get("content", "")) for m in recent)
+        
+        while total > max_tokens and len(recent) > 1:
+            removed = recent.pop(0)
+            total -= count_tokens(removed.get("content", ""))
+            
+        return recent
         
         # Trim from oldest if needed
         while recent and total > max_chars:

@@ -17,11 +17,13 @@ from typing import Any, Dict, List, Optional, Tuple
 from qdrant_client.http import models as qmodels
 
 from app.memory.models import (
+    BeliefMemory,
     FactMemory,
     MemoryLane,
     RawMemory,
     SummaryMemory,
     SummaryType,
+    UserState,
 )
 from app.memory.embeddings import get_embedding_provider
 from app.vector_store import get_qdrant_client
@@ -112,7 +114,7 @@ class RawLane(BaseLane):
         collection_name: Optional[str] = None,
         retention_hours: Optional[int] = None,
     ) -> None:
-        super().__init__(MemoryLane.RAW, collection_name)
+        super().__init__(MemoryLane.MOMENT, collection_name)
         self.retention_hours = retention_hours or int(
             os.getenv("MEMORY_RAW_RETENTION_HOURS", str(self.DEFAULT_RETENTION_HOURS))
         )
@@ -255,7 +257,7 @@ class FactLane(BaseLane):
     IDENTITY_CATEGORIES = ("identity", "profile", "preferences")
     
     def __init__(self, collection_name: Optional[str] = None) -> None:
-        super().__init__(MemoryLane.FACT, collection_name)
+        super().__init__(MemoryLane.TRAIT, collection_name)
     
     def store(self, fact: FactMemory) -> str:
         """Store or update a fact. Returns the fact ID."""
@@ -466,7 +468,7 @@ class SummaryLane(BaseLane):
     """
     
     def __init__(self, collection_name: Optional[str] = None) -> None:
-        super().__init__(MemoryLane.SUMMARY, collection_name)
+        super().__init__(MemoryLane.PATTERN, collection_name)
     
     def store(self, summary: SummaryMemory) -> str:
         """Store a summary. Returns the summary ID."""
@@ -668,3 +670,137 @@ class SummaryLane(BaseLane):
         # Sort by created_at descending
         summaries.sort(key=lambda s: s.created_at or datetime.min, reverse=True)
         return summaries[:limit]
+
+
+class StateLane(BaseLane):
+    """
+    State lane: stores current mental/emotional state of the user.
+    """
+    def __init__(self, collection_name: Optional[str] = None) -> None:
+        super().__init__(MemoryLane.STATE, collection_name)
+
+    def store(self, state: UserState) -> str:
+        self._ensure_collection()
+        vector = self._embed(f"User state: {state.mentally}, {state.emotionally}, {state.physically}")
+        payload = state.to_dict()
+        point_id = self._point_id(state.user_key, state.id)
+        point = qmodels.PointStruct(id=point_id, vector=vector, payload=payload)
+        self._get_client().upsert(collection_name=self.collection_name, points=[point])
+        return state.id
+
+    def get_current(self, user_key: str) -> Optional[UserState]:
+        self._ensure_collection()
+        filter_cond = qmodels.Filter(
+            must=[qmodels.FieldCondition(key="user_key", match=qmodels.MatchValue(value=user_key))]
+        )
+        results = self._get_client().scroll(
+            collection_name=self.collection_name,
+            scroll_filter=filter_cond,
+            limit=1,
+            with_payload=True,
+        )
+        if results[0]:
+            return UserState.from_dict(dict(results[0][0].payload))
+        return None
+
+
+class BeliefLane(BaseLane):
+    """
+    Belief lane: stores high-level interpretations of user behavior/values.
+    Beliefs can be reinforced, weakened, or marked as outdated.
+    """
+    
+    def __init__(self, collection_name: Optional[str] = None) -> None:
+        super().__init__(MemoryLane.BELIEF, collection_name)
+    
+    def store(self, belief: BeliefMemory) -> str:
+        """Store or update a belief. Returns the belief ID."""
+        self._ensure_collection()
+        
+        vector = self._embed(belief.content)
+        payload = belief.to_dict()
+        point_id = self._point_id(belief.user_key, belief.id)
+        
+        point = qmodels.PointStruct(id=point_id, vector=vector, payload=payload)
+        self._get_client().upsert(collection_name=self.collection_name, points=[point])
+        
+        return belief.id
+    
+    def search(
+        self,
+        user_key: str,
+        query: str,
+        limit: int = 5,
+        min_confidence: float = 0.0,
+        include_outdated: bool = False,
+    ) -> List[Tuple[BeliefMemory, float]]:
+        """Search beliefs by semantic similarity."""
+        self._ensure_collection()
+        
+        vector = self._embed(query)
+        
+        must_conditions = [
+            qmodels.FieldCondition(
+                key="user_key",
+                match=qmodels.MatchValue(value=user_key),
+            ),
+        ]
+        
+        filter_cond = qmodels.Filter(must=must_conditions)
+        
+        results = self._get_client().search(
+            collection_name=self.collection_name,
+            query_vector=vector,
+            query_filter=filter_cond,
+            limit=limit * 2 if not include_outdated else limit,
+            with_payload=True,
+        )
+        
+        beliefs = []
+        for point in results:
+            payload = dict(point.payload or {})
+            belief = BeliefMemory.from_dict(payload)
+            
+            if belief.confidence < min_confidence:
+                continue
+            if not include_outdated and belief.is_outdated:
+                continue
+            
+            beliefs.append((belief, float(point.score)))
+        
+        return beliefs[:limit]
+
+    def list_all(
+        self,
+        user_key: str,
+        limit: int = 100,
+        include_outdated: bool = False,
+    ) -> List[BeliefMemory]:
+        """List all beliefs for a user."""
+        self._ensure_collection()
+        
+        filter_cond = qmodels.Filter(
+            must=[
+                qmodels.FieldCondition(
+                    key="user_key",
+                    match=qmodels.MatchValue(value=user_key),
+                ),
+            ]
+        )
+        
+        results = self._get_client().scroll(
+            collection_name=self.collection_name,
+            scroll_filter=filter_cond,
+            limit=limit,
+            with_payload=True,
+        )
+        
+        beliefs = []
+        for point in results[0]:
+            payload = dict(point.payload or {})
+            belief = BeliefMemory.from_dict(payload)
+            if not include_outdated and belief.is_outdated:
+                continue
+            beliefs.append(belief)
+            
+        return beliefs

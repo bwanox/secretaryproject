@@ -17,12 +17,14 @@ Retrieval budget:
 - 1 recent conversational snippet
 """
 from app.memory.models import (
+    BeliefMemory,
     FactMemory,
     MemoryLane,
     RawMemory,
     RetrievalBudget,
     SummaryMemory,
     SummaryType,
+    UserState,
 )
 from app.memory.embeddings import (
     EmbeddingProvider,
@@ -32,8 +34,10 @@ from app.memory.embeddings import (
 )
 from app.memory.lanes import (
     BaseLane,
+    BeliefLane,
     FactLane,
     RawLane,
+    StateLane,
     SummaryLane,
 )
 from app.memory.retrieval import (
@@ -50,12 +54,14 @@ from app.memory.summarizer import (
 
 __all__ = [
     # Models
+    "BeliefMemory",
     "FactMemory",
     "MemoryLane",
     "RawMemory",
     "RetrievalBudget",
     "SummaryMemory",
     "SummaryType",
+    "UserState",
     # Embeddings
     "EmbeddingProvider",
     "embed_text",
@@ -63,6 +69,7 @@ __all__ = [
     "get_embedding_provider",
     # Lanes
     "BaseLane",
+    "BeliefLane",
     "FactLane",
     "RawLane",
     "SummaryLane",
@@ -106,12 +113,16 @@ class MemorySystem:
         self.raw_lane = RawLane()
         self.fact_lane = FactLane()
         self.summary_lane = SummaryLane()
+        self.belief_lane = BeliefLane()
+        self.state_lane = StateLane()
         
         # Initialize retriever
         self.retriever = BudgetedRetriever(
             raw_lane=self.raw_lane,
             fact_lane=self.fact_lane,
             summary_lane=self.summary_lane,
+            belief_lane=self.belief_lane,
+            state_lane=self.state_lane,
             budget=budget,
         )
         

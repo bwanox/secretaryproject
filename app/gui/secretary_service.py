@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import queue
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -11,15 +12,17 @@ import threading
 import time
 import calendar
 import uuid
+import zipfile
 from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional, Tuple
+from xml.etree import ElementTree as ET
 
 from app.automation.dispatcher import ActionDispatcher
 from app.automation.registry import set_threshold_override, clear_threshold_override
 from app.check_bedrock import check_database, check_llm, check_vector_store
 from app.core.event_bus import EventBus
-from app.database import AssistantMemory, AssistantSetting, Log, get_sync_session, log_event
-from app.llm_client import AssistantLLM, GenerationInterrupted, GeminiClient, OllamaClient
+from app.database import AssistantMemory, AssistantSetting, AssistantBelief, TemporalPattern, Log, get_sync_session, log_event
+from app.llm_client import AssistantLLM, GenerationInterrupted, OllamaClient, ToolCallResponse
 try:
     from app.memory_manager import MemoryManager
 
@@ -47,6 +50,19 @@ from app.gui.services.assistant_service import AssistantService
 from app.gui.services.automation_service import AutomationService
 from app.gui.services.memory_service import MemoryService
 from app.gui.services.voice_service import VoiceService
+from app.llm_orchestrator import TextGenerationOrchestrator
+from app.orchestrator.orchestrator import AssistantOrchestrator
+
+try:
+    from app.tools.definitions import *  # noqa: F401,F403 — registers tools at import
+    from app.tools.registry import tool_registry
+    from app.tools.executor import ToolExecutor, ToolCallResult
+    NATIVE_TOOL_CALLING_AVAILABLE = True
+except Exception:
+    tool_registry = None  # type: ignore[assignment]
+    ToolExecutor = None  # type: ignore[assignment,misc]
+    ToolCallResult = None  # type: ignore[assignment,misc]
+    NATIVE_TOOL_CALLING_AVAILABLE = False
 
 try:
     from app.automation.screen_state import ScreenStateCapture, ScreenState
@@ -119,6 +135,8 @@ class SecretaryService:
     ASSISTANT_FILE_CONTEXT_MAX_FILES = 4
     ASSISTANT_FILE_CONTEXT_MAX_CHARS = 6000
     ASSISTANT_FILE_CONTEXT_FILE_MAX_CHARS = 2500
+    ASSISTANT_FILE_HISTORY_NOTE_MAX_CHARS = 1400
+    ASSISTANT_FILE_HISTORY_MARKER = "[Attached File Context]"
     ASSISTANT_FILE_PICKER_IGNORES: Tuple[str, ...] = (
         ".git",
         ".venv",
@@ -137,11 +155,12 @@ class SecretaryService:
     ASSISTANT_MEMORY_SUMMARY_FACTS_PER_CATEGORY = 3
     ASSISTANT_MEMORY_SUMMARY_MAX_CATEGORIES = 6
     ASSISTANT_MEMORY_SUMMARY_MAX_CHARS = 900
+    ASSISTANT_MEMORY_MEANING_INTERVAL = 50
     ASSISTANT_SEMANTIC_MEMORY_ENABLED = True
     ASSISTANT_SEMANTIC_TOP_K = 6
     ASSISTANT_SEMANTIC_MIN_SCORE = 0.35
     ASSISTANT_SEMANTIC_BOOTSTRAP_LIMIT = 300
-    ASSISTANT_SEMANTIC_MEMORY_KINDS: Tuple[str, ...] = ("fact", "summary", "chat")
+    ASSISTANT_SEMANTIC_MEMORY_KINDS: Tuple[str, ...] = ("trait", "pattern", "moment", "belief")
     EVENT_BUS_AUTO_START_DEFAULT = True
     ONBOARDING_REQUIRED_FIELDS: Tuple[str, ...] = ("name", "goals", "routine", "focus", "tone")
     ONBOARDING_PROFILE_DEFAULT_TONE = "friendly"
@@ -151,6 +170,7 @@ class SecretaryService:
     ROUTING_DEBUG_SETTING_KEY = "assistant_routing_debug"
     AUTOMATION_TEMPLATES_SETTING_KEY = "automation_templates"
     PERSONA_MODE_SETTING_KEY = "assistant_persona_mode"
+    ASSISTANT_SESSION_CUTOFF_SETTING_KEY = "assistant_session_cutoff_at"
     TTS_BACKEND_VALUES: Tuple[str, ...] = ("auto", "coqui", "system", "none")
     TTS_BACKEND_DEFAULT = "auto"
     TTS_COQUI_MODEL_DEFAULT = "tts_models/en/vctk/vits"
@@ -159,7 +179,7 @@ class SecretaryService:
     TTS_STREAM_MIN_CHARS = 60
     TTS_STREAM_MAX_CHARS = 220
     TTS_STREAM_MIN_SECONDS = 1.2
-    MEMORY_KIND_VALUES = ("chat", "fact", "summary")
+    MEMORY_KIND_VALUES = ("moment", "trait", "pattern", "belief")
     MEMORY_SOURCE_VALUES = ("gui", "voice", "memory")
     MEMORY_UNRESTRICTED_SETTING_KEY = "assistant_memory_unrestricted"
     MEMORY_CATEGORY_ORDER = (
@@ -279,6 +299,8 @@ class SecretaryService:
         self._memory_service = MemoryService(self)
         self._automation_service = AutomationService(self)
         self._assistant_service = AssistantService(self)
+        self._orchestrator = TextGenerationOrchestrator(self)
+        self._request_orchestrator = AssistantOrchestrator(self)
 
         self._assistant_running = False
         self._assistant_use_persona = True
@@ -288,6 +310,7 @@ class SecretaryService:
         self._last_assistant_response = ""
         self._assistant_cancel_event = threading.Event()
         self._assistant_history: List[Dict[str, Any]] = []
+        self._assistant_session_cutoff_at: Optional[datetime] = None
         self._project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
         self._assistant_memory_enabled = False
         self._assistant_memory_cache_lock = threading.Lock()
@@ -419,6 +442,7 @@ class SecretaryService:
             self._load_assistant_routing_debug()
             self._load_assistant_memory_unrestricted()
             self._load_assistant_persona_mode()
+            self._load_assistant_session_cutoff()
         except Exception as exc:
             self._assistant_settings_enabled = False
             self._saved_voice_access_key = ""
@@ -468,6 +492,7 @@ class SecretaryService:
         except Exception:
             self._automation_templates = []
         self._agent_manager = AgentManager(service=self)
+        self._last_challenge_index = -20 # Initialize to allow first challenge
         try:
             self._agent_manager.load()
             self._agent_manager.start_schedulers()
@@ -699,9 +724,14 @@ class SecretaryService:
 
     @classmethod
     def _normalize_memory_kind(cls, value: Any) -> str:
-        kind = str(value or "chat").strip().lower() or "chat"
+        kind = str(value or "moment").strip().lower() or "moment"
+        # Backward compatibility for enums or old data
+        if kind == "chat": return "moment"
+        if kind == "fact": return "trait"
+        if kind == "summary": return "pattern"
+        
         if kind not in cls.MEMORY_KIND_VALUES:
-            return "chat"
+            return "moment"
         return kind
 
     @classmethod
@@ -769,16 +799,123 @@ class SecretaryService:
         return None
 
     def _read_file_context(self, path: str, max_chars: int) -> str:
+        suffix = os.path.splitext(path)[1].lower()
+        specialized_readers = {
+            ".docx": self._read_docx_context,
+            ".pdf": self._read_pdf_context,
+            ".rtf": self._read_rtf_context,
+        }
+        reader = specialized_readers.get(suffix)
+        if reader is not None:
+            return reader(path, max_chars).strip()
         try:
             with open(path, "r", encoding="utf-8", errors="replace") as handle:
                 payload = handle.read(max_chars + 1)
         except Exception as exc:
             self._append_activity(f"Failed to read file {path}: {exc}", level="warning")
             return ""
+        return self._truncate_file_context(payload, max_chars)
+
+    @staticmethod
+    def _truncate_file_context(payload: str, max_chars: int) -> str:
         if len(payload) > max_chars:
             payload = payload[:max_chars].rstrip()
             payload = f"{payload}\n[truncated]"
         return payload.strip()
+
+    @staticmethod
+    def _xml_local_name(tag: str) -> str:
+        if "}" in tag:
+            return tag.rsplit("}", 1)[-1]
+        return tag
+
+    def _read_docx_context(self, path: str, max_chars: int) -> str:
+        try:
+            with zipfile.ZipFile(path) as archive:
+                xml_payload = archive.read("word/document.xml")
+        except Exception as exc:
+            self._append_activity(f"Failed to read Word document {path}: {exc}", level="warning")
+            return ""
+
+        try:
+            root = ET.fromstring(xml_payload)
+        except ET.ParseError as exc:
+            self._append_activity(f"Failed to parse Word document {path}: {exc}", level="warning")
+            return ""
+
+        paragraphs: List[str] = []
+        current_parts: List[str] = []
+        for node in root.iter():
+            local_name = self._xml_local_name(node.tag)
+            if local_name == "p":
+                if current_parts:
+                    paragraph = "".join(current_parts).strip()
+                    if paragraph:
+                        paragraphs.append(paragraph)
+                    current_parts = []
+                continue
+            if local_name == "t":
+                if node.text:
+                    current_parts.append(node.text)
+                continue
+            if local_name == "tab":
+                current_parts.append("\t")
+                continue
+            if local_name in {"br", "cr"}:
+                current_parts.append("\n")
+        if current_parts:
+            paragraph = "".join(current_parts).strip()
+            if paragraph:
+                paragraphs.append(paragraph)
+
+        payload = "\n".join(paragraphs)
+        payload = re.sub(r"\n{3,}", "\n\n", payload)
+        return self._truncate_file_context(payload, max_chars)
+
+    def _read_pdf_context(self, path: str, max_chars: int) -> str:
+        try:
+            from pypdf import PdfReader  # type: ignore
+        except Exception:
+            return ""
+
+        try:
+            reader = PdfReader(path)
+        except Exception as exc:
+            self._append_activity(f"Failed to open PDF {path}: {exc}", level="warning")
+            return ""
+
+        parts: List[str] = []
+        total_chars = 0
+        for page in reader.pages:
+            try:
+                text = str(page.extract_text() or "").strip()
+            except Exception:
+                continue
+            if not text:
+                continue
+            parts.append(text)
+            total_chars += len(text) + 1
+            if total_chars >= max_chars:
+                break
+        payload = "\n".join(parts)
+        return self._truncate_file_context(payload, max_chars)
+
+    def _read_rtf_context(self, path: str, max_chars: int) -> str:
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as handle:
+                payload = handle.read((max_chars * 4) + 1)
+        except Exception as exc:
+            self._append_activity(f"Failed to read RTF file {path}: {exc}", level="warning")
+            return ""
+
+        payload = payload.replace("\\par", "\n")
+        payload = re.sub(r"\\'[0-9a-fA-F]{2}", " ", payload)
+        payload = re.sub(r"\\[a-zA-Z]+-?\d* ?", "", payload)
+        payload = payload.replace("{", "").replace("}", "")
+        payload = re.sub(r"\n{3,}", "\n\n", payload)
+        payload = re.sub(r"[ \t]+\n", "\n", payload)
+        payload = re.sub(r"[ \t]{2,}", " ", payload)
+        return self._truncate_file_context(payload, max_chars)
 
     def _iter_directory_files(self, directory: str) -> List[str]:
         files: List[str] = []
@@ -839,6 +976,95 @@ class SecretaryService:
         if not blocks:
             return None
         return "\n\n".join(blocks)
+
+    def _format_context_display_path(self, path: str) -> str:
+        normalized = os.path.abspath(str(path or "").strip())
+        if normalized.startswith(self._project_root):
+            return os.path.relpath(normalized, self._project_root)
+        return normalized
+
+    def _build_attachment_instruction(self, raw_paths: List[str], file_context: Optional[str]) -> Optional[str]:
+        if not file_context:
+            return None
+        labels: List[str] = []
+        seen: set = set()
+        for raw in raw_paths or []:
+            resolved_entry = self._resolve_context_path(str(raw))
+            if not resolved_entry:
+                continue
+            label = self._format_context_display_path(resolved_entry[0])
+            if label in seen:
+                continue
+            labels.append(label)
+            seen.add(label)
+            if len(labels) >= self._assistant_file_context_max_files:
+                break
+        label_text = ", ".join(labels) if labels else "the attached file content"
+        return (
+            "[Attached File Guidance]\n"
+            f"The user attached file context for this turn ({label_text}). "
+            "Base your answer primarily on that attached content. "
+            "Do not ignore it in favor of unrelated memory or prior conversation. "
+            "If the user's prompt is brief or vague, treat it as a request to read and react to the attached file. "
+            "If the attachment is unreadable or insufficient, say that directly."
+        )
+
+    def _build_attachment_history_note(self, raw_paths: List[str], file_context: Optional[str]) -> Optional[str]:
+        if not file_context:
+            return None
+        excerpt = self._truncate_file_context(file_context, self.ASSISTANT_FILE_HISTORY_NOTE_MAX_CHARS)
+        if not excerpt:
+            return None
+        labels: List[str] = []
+        seen: set = set()
+        for raw in raw_paths or []:
+            resolved_entry = self._resolve_context_path(str(raw))
+            if not resolved_entry:
+                continue
+            label = self._format_context_display_path(resolved_entry[0])
+            if label in seen:
+                continue
+            labels.append(label)
+            seen.add(label)
+            if len(labels) >= self._assistant_file_context_max_files:
+                break
+        lines = [
+            self.ASSISTANT_FILE_HISTORY_MARKER,
+            "Use this attached-file context for follow-up questions in the current session.",
+        ]
+        if labels:
+            lines.append(f"Attached paths: {', '.join(labels)}")
+        lines.append(excerpt)
+        return "\n".join(lines)
+
+    @classmethod
+    def _history_has_attachment_context(cls, history: Optional[List[Dict[str, str]]]) -> bool:
+        for item in history or []:
+            role = str(item.get("role", "")).strip().lower()
+            content = str(item.get("content", "")).strip()
+            if role == "system" and cls.ASSISTANT_FILE_HISTORY_MARKER in content:
+                return True
+        return False
+
+    @staticmethod
+    def _prompt_requests_memory_blend(prompt: str) -> bool:
+        lowered = str(prompt or "").strip().lower()
+        if not lowered:
+            return False
+        memory_terms = (
+            "based on what you know",
+            "from what you know",
+            "from memory",
+            "what do you remember",
+            "remember about me",
+            "compare to earlier",
+            "compared to earlier",
+            "previous chats",
+            "previous conversation",
+            "our chats",
+            "along with what you know",
+        )
+        return any(term in lowered for term in memory_terms)
 
     def list_project_entries(self, path: str = "", kind: str = "all") -> Dict[str, Any]:
         raw_path = str(path or "").strip()
@@ -948,46 +1174,42 @@ class SecretaryService:
             categories.append("profile")
         return categories[:4]
 
-    @classmethod
-    def _extract_structured_facts(cls, prompt: str) -> List[Tuple[str, List[str]]]:
-        segments = re.split(r"[\n\r\.!?;]+", prompt or "")
-        facts: List[Tuple[str, List[str]]] = []
-        seen: set[str] = set()
-        for segment in segments:
-            clean = cls._collapse_text(segment)
-            if len(clean) < 8:
-                continue
-            lowered = clean.lower()
-            if lowered.startswith(
-                (
-                    "can you",
-                    "could you",
-                    "would you",
-                    "please ",
-                    "what ",
-                    "when ",
-                    "where ",
-                    "why ",
-                    "how ",
-                    "do you",
-                )
-            ):
-                continue
-            if "?" in clean:
-                continue
-            if not re.search(r"\b(i|i'm|i am|my|me)\b", lowered):
-                continue
-            normalized = re.sub(r"\s+", " ", lowered)
-            if normalized in seen:
-                continue
-            seen.add(normalized)
-            categories = cls._categorize_text(clean)
-            if not categories:
-                continue
-            facts.append((clean[:260], categories))
-            if len(facts) >= 6:
-                break
-        return facts
+    def _extract_structured_facts(self, prompt: str) -> List[Tuple[str, List[str]]]:
+        """
+        Uses LLM to extract clean, canonical user traits/facts from user text.
+        Returns: [(fact_text, categories_list), ...]
+        """
+        if not prompt or len(prompt.split()) < 4:
+            return []
+
+        # 1. Lightweight pre-filter for questions/requests
+        lowered = prompt.lower()
+        if lowered.startswith(("can you", "could you", "would you", "please ", "what ", "when ", "where ", "why ", "how ", "do you")):
+            return []
+
+        extract_prompt = (
+            "Extract clean, canonical user traits or facts from the following text. "
+            "Convert raw statements into stable 'observed' characteristics. \n"
+            "Example: 'i need therapy' -> ('User is seeking mental health support', ['health', 'wellbeing']) \n"
+            "Example: 'Remind me to study on June 17' -> ('User has a study session on June 17', ['studies', 'goals']) \n\n"
+            f"Text: \"{prompt}\" \n\n"
+            "Return a JSON list of objects: [{\"fact\": \"...\", \"categories\": [...]}]"
+        )
+
+        try:
+            response = ""
+            for chunk in self.local_llm.generate_response(extract_prompt, system_context="You are a trait extraction engine. Be concise and canonical.", format="json"):
+                response += chunk
+            
+            json_match = re.search(r"\[.*\]", response, re.DOTALL)
+            if json_match:
+                data = json.loads(json_match.group(0))
+                if isinstance(data, list):
+                    return [(item.get("fact", ""), item.get("categories", [])) for item in data if item.get("fact")]
+        except:
+            pass
+        
+        return []
 
     @classmethod
     def _memory_cache_entry_from_row(cls, row: AssistantMemory) -> Optional[Dict[str, Any]]:
@@ -1000,11 +1222,14 @@ class SecretaryService:
         memory_kind = cls._normalize_memory_kind(metadata.get("memory_kind", "chat"))
         categories = cls._normalize_memory_categories(metadata.get("categories", []))
         summary_key = str(metadata.get("summary_key", "")).strip().lower()
-        importance = 0
         try:
-            importance = int(metadata.get("importance", 0))
+            importance = int(row.importance if row.importance is not None else metadata.get("importance", 0))
         except Exception:
             importance = 0
+        
+        confidence = float(row.confidence if row.confidence is not None else metadata.get("confidence", 0.5))
+        is_outdated = bool(row.is_outdated if row.is_outdated is not None else metadata.get("is_outdated", False))
+
         return {
             "id": row.id,
             "role": role,
@@ -1014,6 +1239,8 @@ class SecretaryService:
             "categories": categories,
             "summary_key": summary_key,
             "importance": max(0, importance),
+            "confidence": confidence,
+            "is_outdated": is_outdated,
             "metadata": metadata,
             "created_at": row.created_at,
             "timestamp": str(metadata.get("timestamp") or ""),
@@ -1485,6 +1712,41 @@ class SecretaryService:
             return
         self._assistant_persona_mode = normalize_persona_mode(value)
 
+    def _load_assistant_session_cutoff(self) -> None:
+        value = self._get_assistant_setting(self.ASSISTANT_SESSION_CUTOFF_SETTING_KEY)
+        if value is None:
+            return
+        self._assistant_session_cutoff_at = self._parse_datetime(value)
+
+    def _set_assistant_session_cutoff(self, cutoff: Optional[datetime]) -> None:
+        self._assistant_session_cutoff_at = cutoff
+        if not self._assistant_settings_enabled:
+            return
+        serialized = cutoff.isoformat() if isinstance(cutoff, datetime) else ""
+        self._set_assistant_setting(self.ASSISTANT_SESSION_CUTOFF_SETTING_KEY, serialized)
+
+    def _history_entry_after_session_cutoff(self, row: Dict[str, Any]) -> bool:
+        cutoff = self._assistant_session_cutoff_at
+        if cutoff is None:
+            return True
+
+        timestamp = self._parse_datetime(row.get("timestamp"))
+        if timestamp is None:
+            metadata = row.get("metadata")
+            if isinstance(metadata, dict):
+                timestamp = self._parse_datetime(metadata.get("timestamp"))
+        if timestamp is None:
+            timestamp = self._parse_datetime(row.get("created_at"))
+        if timestamp is None:
+            return True
+
+        compare_cutoff = cutoff
+        if timestamp.tzinfo is None and compare_cutoff.tzinfo is not None:
+            compare_cutoff = compare_cutoff.replace(tzinfo=None)
+        elif timestamp.tzinfo is not None and compare_cutoff.tzinfo is None:
+            timestamp = timestamp.replace(tzinfo=None)
+        return timestamp >= compare_cutoff
+
     @staticmethod
     def _clamp_unit(value: Any) -> float:
         try:
@@ -1564,13 +1826,15 @@ class SecretaryService:
 
         loaded: List[Dict[str, Any]] = []
         for item in cache_rows:
+            if not self._history_entry_after_session_cutoff(item):
+                continue
             role = str(item.get("role", "")).strip().lower()
             source = str(item.get("source", "gui")).strip().lower() or "gui"
-            memory_kind = self._normalize_memory_kind(item.get("memory_kind", "chat"))
+            memory_kind = self._normalize_memory_kind(item.get("memory_kind", "moment"))
             content = str(item.get("content", "")).strip()
             if role not in ("user", "assistant", "system") or not content:
                 continue
-            if memory_kind != "chat" or source == "memory":
+            if memory_kind != "moment" or source == "memory":
                 continue
             loaded.append(
                 {
@@ -1592,7 +1856,7 @@ class SecretaryService:
             1
             for item in cache_rows
             if str(item.get("role", "")).strip().lower() == "user"
-            and self._normalize_memory_kind(item.get("memory_kind", "chat")) == "chat"
+            and self._normalize_memory_kind(item.get("memory_kind", "moment")) == "moment"
         )
         self._refresh_onboarding_profile_from_cache()
 
@@ -2004,55 +2268,96 @@ class SecretaryService:
         approx_tokens = float(len(response_text)) / 4.0
         if num_predict and approx_tokens >= (float(num_predict) * 0.9):
             return not re.search(r"[.!?][\"'\]\)]?\s*$", response_text)
-        if len(response_text) >= 320 and not re.search(r"[.!?][\"'\]\)]?\\s*$", response_text):
+        if len(response_text) >= 500 and not re.search(r"[.!?][\"'\]\)]?\s*$", response_text):
             return True
         return False
 
     @staticmethod
     def _collapse_repeated_prefix(text: str) -> str:
-        raw = text or ""
-        if len(raw) < 260:
+        """
+        Deduplicates the assistant response by looking for repeated blocks.
+        """
+        raw = (text or "").strip()
+        if len(raw) < 200:
             return raw
+
+        # 1. Verbatim Prefix Repeat (e.g. "A B A B C" -> "A B C")
         max_k = min(4000, len(raw) // 2)
-        for k in range(max_k, 200, -1):
+        for k in range(max_k, 100, -1):
             if raw[:k] == raw[k : 2 * k]:
-                return raw[:k] + raw[2 * k :]
+                return raw[:k] + raw[2 * k :].lstrip()
+
+        # 2. Block Duplication anywhere (e.g. "Hello. [Block]. [Block] Bye.")
+        # We split by sentence and check if a sequence of sentences repeats
+        sentences = re.split(r'(?<=[.!?])\s+', raw)
+        if len(sentences) < 4:
+            return raw
+
+        # Find the longest repeating sequence of sentences (verbatim or fuzzy)
+        for size in range(len(sentences) // 2, 1, -1):
+            for i in range(len(sentences) - 2 * size + 1):
+                block1 = " ".join(sentences[i : i + size]).lower().strip()
+                words1 = set(re.findall(r"\w+", block1))
+                if len(words1) < 5:
+                    continue
+                for j in range(i + size, len(sentences) - size + 1):
+                    block2 = " ".join(sentences[j : j + size]).lower().strip()
+                    words2 = set(re.findall(r"\w+", block2))
+                    
+                    # Fuzzy match: high keyword overlap
+                    overlap = len(words1.intersection(words2))
+                    max_w = max(len(words1), len(words2))
+                    if overlap / float(max_w) > 0.75: # 75% keyword overlap
+                        # Remove the second (fuzzy) occurrence
+                        new_sentences = sentences[:j] + sentences[j + size :]
+                        return " ".join(new_sentences).strip()
+
         return raw
 
     @staticmethod
     def _merge_continuation(prev_text: str, continuation_text: str) -> str:
+        """
+        Merges a continuation from the LLM, deduplicating any overlap or repeated greeting.
+        """
         prev = (prev_text or "").rstrip()
         cont = (continuation_text or "").lstrip()
         if not cont:
             return prev
-        if cont in prev and len(cont) >= 200:
+
+        # 1. Semantic Check: If the continuation starts with a fresh greeting or repeats the goal
+        # and it's already in prev, we should find the transition point.
+        if cont in prev and len(cont) >= 100:
             return prev
 
-        max_prefix = min(len(prev), len(cont))
-        i = 0
-        while i < max_prefix and prev[i] == cont[i]:
-            i += 1
-        if i >= 200:
-            tail = cont[i:]
-            if not tail:
-                return prev
-            if prev and tail and not prev.endswith((" ", "\n")) and not tail.startswith((" ", "\n")):
-                return f"{prev} {tail}"
-            return f"{prev}{tail}"
-
+        # 2. Perfect Overlap (suffix of prev == prefix of cont)
         max_overlap = min(len(prev), len(cont), 4000)
-        for k in range(max_overlap, 50, -1):
+        for k in range(max_overlap, 20, -1):
             if prev.endswith(cont[:k]):
                 tail = cont[k:]
                 if not tail:
                     return prev
-                if prev and tail and not prev.endswith((" ", "\n")) and not tail.startswith((" ", "\n")):
-                    return f"{prev} {tail}"
-                return f"{prev}{tail}"
+                sep = " " if not prev.endswith((" ", "\n")) and not tail.startswith((" ", "\n")) else ""
+                return f"{prev}{sep}{tail}"
 
-        if prev and not prev.endswith(("\n", " ")) and not cont.startswith(("\n", " ")):
-            return f"{prev}\n{cont}"
-        return f"{prev}{cont}"
+        # 3. Handle cases where the LLM starts a new response ("Sure thing!", "Absolutely!")
+        # if the previous response already feels complete.
+        # We check if the continuation starts with a greeting/confirmation
+        common_starts = ("sure thing", "absolutely", "no problem", "of course", "i can help", "hello", "hi")
+        if any(cont.lower().startswith(s) for s in common_starts):
+            # If the previous text already has content and ends with a complete sentence
+            if len(prev) > 100 and re.search(r"[.!?][\"'\]\)]?$", prev):
+                # Check if they are semantically similar by looking for keyword overlap
+                prev_words = set(re.findall(r"\w+", prev.lower()))
+                cont_words = set(re.findall(r"\w+", cont.lower()))
+                overlap = len(prev_words.intersection(cont_words))
+                if overlap > 10: # Significant semantic overlap
+                    # If the continuation is just a different phrasing of the same thing, 
+                    # we might want to discard it or pick the longer one.
+                    # For safety, let's just return prev if it's already long enough.
+                    return prev
+
+        sep = "\n" if not prev.endswith(("\n", " ")) and not cont.startswith(("\n", " ")) else ""
+        return f"{prev}{sep}{cont}"
 
     @staticmethod
     def _extract_memory_lines_from_context(memory_context: str) -> List[str]:
@@ -2106,6 +2411,8 @@ class SecretaryService:
         keywords: List[str],
         identity_prompt: bool,
         recency_rank: int,
+        intent: str = "general",
+        emotion: str = "neutral",
     ) -> int:
         def _wf(name: str, default: float, min_v: float = 0.0, max_v: float = 2.0) -> float:
             raw = os.getenv(name)
@@ -2123,8 +2430,11 @@ class SecretaryService:
         w_identity = _wf("MEMORY_WEIGHT_IDENTITY", 1.0)
         w_semantic = _wf("MEMORY_WEIGHT_SEMANTIC", 1.0)
         w_recency = _wf("MEMORY_WEIGHT_RECENCY", 1.0)
+        w_intent = _wf("MEMORY_WEIGHT_INTENT", 1.0)
+        w_emotion = _wf("MEMORY_WEIGHT_EMOTION", 1.0)
+
         role = str(row.get("role", "")).strip().lower()
-        memory_kind = self._normalize_memory_kind(row.get("memory_kind", "chat"))
+        memory_kind = self._normalize_memory_kind(row.get("memory_kind", "moment"))
         categories = set(self._normalize_memory_categories(row.get("categories", [])))
         content_lower = str(row.get("content", "")).lower()
         try:
@@ -2133,11 +2443,15 @@ class SecretaryService:
             importance = 0
 
         score = 0
-        if memory_kind == "fact":
+        if memory_kind == "belief":
+            score += int(85 * w_kind) # Beliefs are very high value
+        elif memory_kind == "meaning":
+            score += int(75 * w_kind) 
+        elif memory_kind == "trait":
             score += int(60 * w_kind)
-        elif memory_kind == "summary":
+        elif memory_kind == "pattern":
             score += int(52 * w_kind)
-        elif role == "user":
+        elif memory_kind == "moment" and role == "user":
             score += int(30 * w_kind)
         elif role == "system":
             score += int(22 * w_kind)
@@ -2161,7 +2475,35 @@ class SecretaryService:
         ):
             score += int(28 * w_identity)
 
-        if memory_kind == "chat" and role == "assistant":
+        # Emotional weighting
+        if emotion != "neutral":
+            # If user is in distress, boost 'meaning' and 'personal' categories
+            is_personal = any(cat in categories for cat in ("identity", "profile", "preferences", "relationships", "health"))
+            if emotion in ("distress", "sad", "angry"):
+                if memory_kind == "meaning":
+                    score += int(40 * w_emotion)
+                if is_personal:
+                    score += int(30 * w_emotion)
+                if "technical" in categories or "work" in categories:
+                    score -= int(20 * w_emotion)
+            elif emotion in ("happy", "excited"):
+                if is_personal:
+                    score += int(15 * w_emotion)
+
+        # Intent weighting
+        if intent == "task":
+            # Boost technical/automation traits, reduce emotional/personal
+            if "technical" in categories or "work" in categories or "projects" in categories:
+                score += int(35 * w_intent)
+            if memory_kind == "belief":
+                score -= int(15 * w_intent)
+        elif intent == "emotional":
+             if memory_kind == "belief":
+                score += int(50 * w_intent)
+             if "identity" in categories or "profile" in categories:
+                score += int(30 * w_intent)
+
+        if memory_kind == "moment" and role == "assistant":
             score -= 30
 
         semantic_score = float(row.get("_semantic_score", 0.0) or 0.0)
@@ -2172,7 +2514,14 @@ class SecretaryService:
         score += int(w_recency * max(0, 10 - min(10, recency_rank // 5)))
         return score
 
-    def _get_memory_candidates(self, prompt: str, limit: int) -> List[Dict[str, Any]]:
+    def _get_memory_candidates(
+        self,
+        prompt: str,
+        limit: int,
+        intent: str = "general",
+        emotion: str = "neutral",
+        is_short: bool = False,
+    ) -> List[Dict[str, Any]]:
         if not self._assistant_memory_enabled:
             return []
 
@@ -2195,13 +2544,13 @@ class SecretaryService:
             if summary_key.startswith("onboarding:"):
                 continue
 
-            memory_kind = self._normalize_memory_kind(raw.get("memory_kind", "chat"))
+            memory_kind = self._normalize_memory_kind(raw.get("memory_kind", "moment"))
             source = self._normalize_memory_source(raw.get("source", "gui"))
-            if memory_kind == "chat" and role == "assistant":
+            if memory_kind == "moment" and role == "assistant":
                 continue
 
             categories = self._normalize_memory_categories(raw.get("categories", []))
-            if memory_kind == "chat" and role in ("user", "system") and not categories:
+            if memory_kind == "moment" and role in ("user", "system") and not categories:
                 categories = self._categorize_text(content)
 
             row = dict(raw)
@@ -2270,12 +2619,13 @@ class SecretaryService:
         if not indexed_rows:
             return []
 
-        summary_rows = [row for row in indexed_rows if row.get("memory_kind") == "summary"]
-        fact_rows = [row for row in indexed_rows if row.get("memory_kind") == "fact"]
+        summary_rows = [row for row in indexed_rows if row.get("memory_kind") == "pattern"]
+        meaning_rows = [row for row in indexed_rows if row.get("memory_kind") in ("belief", "meaning")]
+        fact_rows = [row for row in indexed_rows if row.get("memory_kind") == "trait"]
         chat_rows = [
             row
             for row in indexed_rows
-            if row.get("memory_kind") == "chat" and str(row.get("role", "")).lower() in ("user", "system")
+            if row.get("memory_kind") == "moment" and str(row.get("role", "")).lower() in ("user", "system")
         ]
 
         def _sorted(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -2287,6 +2637,8 @@ class SecretaryService:
                     keywords=keywords,
                     identity_prompt=identity_prompt,
                     recency_rank=int(row.get("_recency_rank", 0) or 0),
+                    intent=intent,
+                    emotion=emotion,
                 ),
                 reverse=True,
             )
@@ -2326,22 +2678,34 @@ class SecretaryService:
         if identity_prompt:
             identity_structured = [
                 row
-                for row in (fact_rows + summary_rows)
+                for row in (fact_rows + summary_rows + meaning_rows)
                 if any(cat in set(row.get("categories", [])) for cat in ("identity", "profile"))
             ]
             _push(_sorted(identity_structured), max_items=max(2, safe_limit // 2))
+            if len(selected) < safe_limit:
+                # Limit meaning/beliefs for short inputs
+                max_meaning = 1 if is_short else 3
+                _push(_sorted(meaning_rows), max_items=max_meaning)
             if len(selected) < safe_limit and has_query_terms:
                 _push(_sorted(fact_rows), require_match=True)
             if len(selected) < safe_limit and has_query_terms:
                 _push(_sorted(summary_rows), require_match=True)
         else:
             if has_query_terms:
+                # Limit meaning/beliefs for short inputs
+                max_meaning = 1 if is_short else 3
+                _push(_sorted(meaning_rows), max_items=max_meaning)
                 _push(_sorted(summary_rows), require_match=True)
                 if len(selected) < safe_limit:
                     _push(_sorted(fact_rows), require_match=True)
                 if len(selected) < safe_limit:
                     _push(_sorted(chat_rows), require_match=True)
             else:
+                default_meaning = [
+                    row
+                    for row in meaning_rows
+                    if any(cat in set(row.get("categories", [])) for cat in ("profile", "identity", "preferences"))
+                ]
                 default_summary = [
                     row
                     for row in summary_rows
@@ -2352,10 +2716,17 @@ class SecretaryService:
                     for row in fact_rows
                     if any(cat in set(row.get("categories", [])) for cat in ("identity", "preferences", "goals", "work"))
                 ]
+                # Limit meaning/beliefs for short inputs
+                max_meaning = 1 if is_short else 2
+                _push(_sorted(default_meaning if is_short else meaning_rows), max_items=max_meaning)
                 _push(_sorted(default_summary), max_items=2)
                 if len(selected) < safe_limit:
                     _push(_sorted(default_facts), max_items=2)
 
+        if len(selected) < safe_limit:
+            # Final fallback limit
+            max_meaning = 1 if is_short else 5
+            _push(_sorted(meaning_rows), max_items=max_meaning)
         if len(selected) < safe_limit:
             _push(_sorted(fact_rows))
         if len(selected) < safe_limit:
@@ -2368,12 +2739,27 @@ class SecretaryService:
                 del row["_recency_rank"]
         return selected
 
-    def _build_long_term_memory_context(self, prompt: str) -> str:
-        rows = self._get_memory_candidates(prompt, limit=self._assistant_memory_snippet_limit)
+    def _build_long_term_memory_context(
+        self,
+        prompt: str,
+        intent: str = "general",
+        emotion: str = "neutral",
+        beliefs: Optional[List[Dict[str, Any]]] = None,
+        temporal_patterns: Optional[List[Dict[str, Any]]] = None,
+        is_short: bool = False,
+    ) -> str:
+        rows = self._get_memory_candidates(
+            prompt,
+            limit=self._assistant_memory_snippet_limit,
+            intent=intent,
+            emotion=emotion,
+            is_short=is_short,
+        )
         if not rows:
             return ""
 
-        lines: List[str] = []
+        meaning_lines: List[str] = []
+        memory_lines: List[str] = []
         total_chars = 0
         for row in rows:
             role = str(row.get("role", "")).strip().lower()
@@ -2384,8 +2770,13 @@ class SecretaryService:
             if summary_key.startswith("onboarding:"):
                 continue
             source = self._normalize_memory_source(row.get("source", "gui"))
-            memory_kind = self._normalize_memory_kind(row.get("memory_kind", "chat"))
+            memory_kind = self._normalize_memory_kind(row.get("memory_kind", "moment"))
             categories = self._normalize_memory_categories(row.get("categories", []))
+            
+            if memory_kind == "belief":
+                meaning_lines.append(f"- {content}")
+                continue
+
             prefix_parts = [memory_kind, role, source]
             if categories:
                 prefix_parts.append(",".join(categories[:2]))
@@ -2402,10 +2793,17 @@ class SecretaryService:
             line = f"- {prefix} {clipped}"
             if total_chars + len(line) > self._assistant_memory_context_char_limit:
                 break
-            lines.append(line)
+            memory_lines.append(line)
             total_chars += len(line)
 
+        # Retrieve scored Beliefs and Temporal Patterns if not provided
+        if beliefs is None:
+            beliefs = self._get_active_beliefs(prompt=prompt, limit=2)
+        if temporal_patterns is None:
+            temporal_patterns = self._get_temporal_patterns(limit=2)
+
         episodes_lines: List[str] = []
+        # ... (episode logic)
         try:
             recent_eps = list_episodes(
                 user_key=self._assistant_memory_user,
@@ -2420,19 +2818,36 @@ class SecretaryService:
         except Exception:
             pass
 
-        if not lines and not episodes_lines:
+        if not memory_lines and not episodes_lines and not meaning_lines and not beliefs and not temporal_patterns:
             return ""
         context_parts: List[str] = []
-        context_parts.append("You are given persisted long-term memory snippets about this user from previous conversations.")
-        context_parts.append("Prioritize structured facts/summaries first, then raw snippets when needed.")
-        context_parts.append("Do not claim you cannot remember the user when these snippets are present.")
-        context_parts.append("If memory is incomplete or conflicting, say what you do know and ask a clarifying question.")
-        context_parts.append("If the user uses relative dates (today/yesterday/last week), resolve against the current time above and mention the absolute date.")
+        context_parts.append("You are given persisted long-term memory snippets and behavioral patterns about this user.")
+        context_parts.append("Prioritize [System Beliefs] for core strategy, [User Patterns] for insight, then facts/summaries.")
+        
+        if beliefs:
+            context_parts.append("[System Beliefs]")
+            for b in beliefs:
+                context_parts.append(f"- {b['statement']} ({b['confidence']:.2f} confidence)")
+            context_parts.append("")
+
+        if temporal_patterns:
+            context_parts.append("[Temporal Behavioral Loops]")
+            for tp in temporal_patterns:
+                context_parts.append(f"- {tp['pattern_name']} (Frequency: {tp['frequency']})")
+            context_parts.append("")
+
+        if meaning_lines:
+            context_parts.append("[User Patterns]")
+            context_parts.extend(meaning_lines)
+            context_parts.append("")
+
         context_parts.append("Long-term memory about the user:")
-        context_parts.append("\n".join(lines))
+        context_parts.extend(memory_lines)
+        
         if episodes_lines:
-            context_parts.append("Recent episodes:")
-            context_parts.append("\n".join(episodes_lines))
+            context_parts.append("\nRecent episodes:")
+            context_parts.extend(episodes_lines)
+            
         return "\n".join(context_parts)
 
     def _recent_history_from_memory(self, limit: int) -> List[Dict[str, Any]]:
@@ -2603,7 +3018,7 @@ class SecretaryService:
         fact_rows = [
             row
             for row in cache_rows
-            if self._normalize_memory_kind(row.get("memory_kind", "chat")) == "fact"
+            if self._normalize_memory_kind(row.get("memory_kind", "moment")) == "trait"
             and str(row.get("role", "")).strip().lower() in ("user", "system")
             and str(row.get("content", "")).strip()
         ]
@@ -2689,7 +3104,7 @@ class SecretaryService:
             1
             for row in snapshot
             if str(row.get("role", "")).strip().lower() == "user"
-            and self._normalize_memory_kind(row.get("memory_kind", "chat")) == "chat"
+            and self._normalize_memory_kind(row.get("memory_kind", "moment")) == "moment"
         )
         if user_chat_count <= 0:
             return
@@ -2706,7 +3121,7 @@ class SecretaryService:
 
         summary_map: Dict[str, Dict[str, Any]] = {}
         for row in reversed(snapshot):
-            if self._normalize_memory_kind(row.get("memory_kind", "chat")) != "summary":
+            if self._normalize_memory_kind(row.get("memory_kind", "moment")) != "pattern":
                 continue
             key = str(row.get("summary_key", "")).strip().lower()
             if not key:
@@ -2724,7 +3139,7 @@ class SecretaryService:
 
             metadata = {
                 "source": "memory",
-                "memory_kind": "summary",
+                "memory_kind": "pattern",
                 "categories": categories,
                 "summary_key": summary_key,
                 "importance": max(0, importance),
@@ -2741,7 +3156,7 @@ class SecretaryService:
                     existing["content"] = content
                     existing["categories"] = categories
                     existing["importance"] = max(0, importance)
-                    existing["memory_kind"] = "summary"
+                    existing["memory_kind"] = "pattern"
                     existing["summary_key"] = summary_key
                     existing["source"] = "memory"
                     existing["metadata"] = metadata
@@ -2750,13 +3165,272 @@ class SecretaryService:
                     role="system",
                     content=content,
                     source="memory",
-                    memory_kind="summary",
+                    memory_kind="pattern",
                     categories=categories,
                     importance=max(0, importance),
                     summary_key=summary_key,
                 )
 
         self._assistant_last_summary_user_count = user_chat_count
+
+        # Periodic background Meaning Layer analysis
+        if user_chat_count % self.ASSISTANT_MEMORY_MEANING_INTERVAL == 0 or force:
+            threading.Thread(target=self._refresh_meaning_memories, daemon=True).start()
+
+    def _refresh_meaning_memories(self) -> None:
+        """
+        Background job to extract 'meaning', 'beliefs', and 'temporal patterns' from recent interactions.
+        """
+        if not self._assistant_memory_enabled:
+            return
+
+        self._append_activity("Starting periodic cognitive layer analysis (Meanings, Beliefs, Temporal Patterns)...")
+        
+        # 1. Fetch last 50 relevant chat interactions
+        snapshot = self._get_memory_cache_snapshot()
+        recent_chat = [
+            row for row in reversed(snapshot)
+            if self._normalize_memory_kind(row.get("memory_kind", "moment")) == "moment"
+        ][:50]
+        
+        if not recent_chat:
+            return
+
+        conversation_text = ""
+        recent_ids = []
+        for msg in reversed(recent_chat):
+            role = str(msg.get("role", "user")).upper()
+            content = str(msg.get("content", ""))
+            conversation_text += f"{role}: {content}\n"
+            if msg.get("id"):
+                recent_ids.append(msg["id"])
+
+        # 2. Feed to a model to extract meanings, beliefs, and temporal patterns
+        system_prompt = (
+            "You are an expert cognitive and psychological analyst. Analyze the following conversation fragments. "
+            "Identify: \n"
+            "1. Patterns: Behavioral loops and recurring themes (e.g. 'Struggles with mental exhaustion when working long hours'). \n"
+            "2. Beliefs: Core assumptions or drivers (Interpreted) (e.g. 'Values autonomy but seeks external validation'). \n"
+            "3. TemporalPatterns: Behavioral loops tied to time (e.g. 'late-night overthinking'). \n\n"
+            "Return a JSON object with three keys: 'meanings', 'beliefs', and 'temporal_patterns'. \n"
+            "Meanings: [{topic, interpretation, evolution, confidence}] \n"
+            "Beliefs: [{statement, confidence, volatility}] \n"
+            "TemporalPatterns: [{pattern_name}] \n"
+        )
+        
+        try:
+            analysis_json = ""
+            for chunk in self.local_llm.generate_response(
+                prompt=f"Analyze this conversation:\n\n{conversation_text}",
+                system_context=system_prompt,
+            ):
+                analysis_json += chunk
+            
+            # 3. Parse and store
+            json_match = re.search(r"\{.*\}", analysis_json, re.DOTALL)
+            if json_match:
+                data = json.loads(json_match.group(0))
+                
+                # Store Meanings (Patterns)
+                for m in data.get("meanings", []):
+                    topic = m.get("topic", "general")
+                    interpretation = m.get("interpretation", "")
+                    evolution = m.get("evolution", "")
+                    confidence = float(m.get("confidence", 0.5))
+                    if interpretation:
+                        self._persist_assistant_memory(
+                            role="system",
+                            content=f"Pattern: {interpretation} (Evolution: {evolution})",
+                            source="memory",
+                            memory_kind="belief",
+                            extra_metadata={"topic": topic, "confidence": confidence}
+                        )
+                
+                # Store Beliefs
+                updated_belief_ids = []
+                for b in data.get("beliefs", []):
+                    statement = b.get("statement", "")
+                    confidence = float(b.get("confidence", 0.5))
+                    volatility = float(b.get("volatility", 0.3))
+                    if statement:
+                        belief_id = self._upsert_belief(statement, confidence, volatility, recent_ids)
+                        if belief_id:
+                            updated_belief_ids.append(belief_id)
+
+                # Confidence Decay for unused/un-updated beliefs
+                self._decay_beliefs(exclude_ids=updated_belief_ids)
+
+                # Store Temporal Patterns
+                for tp in data.get("temporal_patterns", []):
+                    name = tp.get("pattern_name", "")
+                    if name:
+                        self._increment_temporal_pattern(name)
+
+                self._append_activity("Cognitive layers (Meaning, Beliefs, Temporal) updated with new insights.", level="success")
+        except Exception as exc:
+            self._append_activity(f"Cognitive layer refresh failed: {exc}", level="warning")
+
+    def _upsert_belief(self, statement: str, confidence: float, volatility: float, evidence_ids: List[int]) -> Optional[int]:
+        session = get_sync_session()
+        try:
+            # Check if a similar belief exists (very basic semantic check - starts with same words)
+            existing = session.query(AssistantBelief).filter(
+                AssistantBelief.user_key == self._assistant_memory_user,
+                AssistantBelief.statement.ilike(f"{statement[:20]}%")
+            ).first()
+
+            belief_id = None
+            if existing:
+                # Update logic: strengthen if same, or adjust based on volatility
+                # For now, let's just average confidence for simplicity in this version
+                existing.confidence = (existing.confidence + confidence) / 2.0
+                existing.evidence_ids = list(set((existing.evidence_ids or []) + evidence_ids))
+                belief_id = existing.id
+            else:
+                belief = AssistantBelief(
+                    user_key=self._assistant_memory_user,
+                    statement=statement,
+                    confidence=confidence,
+                    volatility=volatility,
+                    evidence_ids=evidence_ids
+                )
+                session.add(belief)
+                session.flush()
+                belief_id = belief.id
+            session.commit()
+            return belief_id
+        except Exception:
+            session.rollback()
+            return None
+        finally:
+            session.close()
+
+    def _decay_beliefs(self, exclude_ids: List[int]) -> None:
+        """
+        Confidence decay for unused beliefs. confidence *= 0.98.
+        """
+        session = get_sync_session()
+        try:
+            # Decay beliefs not updated in the current cycle
+            query = session.query(AssistantBelief).filter(
+                AssistantBelief.user_key == self._assistant_memory_user
+            )
+            if exclude_ids:
+                query = query.filter(AssistantBelief.id.notin_(exclude_ids))
+            
+            for belief in query.all():
+                # Apply decay
+                belief.confidence = float(belief.confidence) * 0.98
+                # If confidence drops too low, it will eventually be ignored or removed
+                if belief.confidence < 0.1:
+                    session.delete(belief)
+            
+            session.commit()
+        except Exception:
+            session.rollback()
+        finally:
+            session.close()
+
+    def _increment_temporal_pattern(self, name: str) -> None:
+        session = get_sync_session()
+        try:
+            existing = session.query(TemporalPattern).filter(
+                TemporalPattern.user_key == self._assistant_memory_user,
+                TemporalPattern.pattern_name == name
+            ).first()
+
+            if existing:
+                existing.frequency += 1
+                existing.last_seen = datetime.now()
+            else:
+                pattern = TemporalPattern(
+                    user_key=self._assistant_memory_user,
+                    pattern_name=name,
+                    frequency=1,
+                    last_seen=datetime.now()
+                )
+                session.add(pattern)
+            session.commit()
+        except Exception:
+            session.rollback()
+        finally:
+            session.close()
+
+    def _get_active_beliefs(self, prompt: str = "", limit: int = 2) -> List[Dict[str, Any]]:
+        if not self._assistant_memory_enabled:
+            return []
+        session = get_sync_session()
+        try:
+            # Fetch all potentially relevant beliefs
+            rows = session.query(AssistantBelief).filter(
+                AssistantBelief.user_key == self._assistant_memory_user,
+                AssistantBelief.confidence >= 0.35
+            ).all()
+            
+            scored_beliefs = []
+            now = datetime.now().astimezone()
+            
+            for r in rows:
+                # 1. Confidence (0-1)
+                conf = float(r.confidence or 0.5)
+                
+                # 2. Recency (Decay score based on days since last update)
+                last_upd = r.updated_at.astimezone() if r.updated_at else now
+                days_old = (now - last_upd).days
+                recency_score = max(0.5, 1.0 - (days_old / 30.0)) # decays over 30 days
+                
+                # 3. Relevance (Dynamic keyword/category match)
+                relevance_score = 0.5
+                if prompt:
+                    prompt_lower = prompt.lower()
+                    statement_lower = r.statement.lower()
+                    # Simple keyword overlap
+                    words = set(prompt_lower.split())
+                    belief_words = set(statement_lower.split())
+                    overlap = len(words.intersection(belief_words))
+                    if overlap > 0:
+                        relevance_score = min(1.0, 0.5 + (overlap * 0.1))
+                
+                # Final Score = conf * recency * relevance
+                final_score = conf * recency_score * relevance_score
+                
+                scored_beliefs.append({
+                    "statement": r.statement,
+                    "confidence": conf,
+                    "score": final_score,
+                    "volatility": r.volatility,
+                    "last_updated": r.updated_at.isoformat() if r.updated_at else ""
+                })
+            
+            # Sort by final score and limit to top N (usually 1-2)
+            scored_beliefs.sort(key=lambda x: x["score"], reverse=True)
+            return scored_beliefs[:limit]
+        except Exception:
+            return []
+        finally:
+            session.close()
+
+    def _get_temporal_patterns(self, limit: int = 3, min_frequency: int = 3) -> List[Dict[str, Any]]:
+        if not self._assistant_memory_enabled:
+            return []
+        session = get_sync_session()
+        try:
+            rows = session.query(TemporalPattern).filter(
+                TemporalPattern.user_key == self._assistant_memory_user,
+                TemporalPattern.frequency >= min_frequency
+            ).order_by(TemporalPattern.frequency.desc()).limit(limit).all()
+            return [
+                {
+                    "pattern_name": r.pattern_name,
+                    "frequency": r.frequency,
+                    "last_seen": r.last_seen.isoformat() if r.last_seen else ""
+                }
+                for r in rows
+            ]
+        except Exception:
+            return []
+        finally:
+            session.close()
 
     def _ingest_structured_user_memory(
         self,
@@ -2771,7 +3445,7 @@ class SecretaryService:
         snapshot = self._get_memory_cache_snapshot()
         existing_fact_keys: set[str] = set()
         for row in snapshot:
-            if self._normalize_memory_kind(row.get("memory_kind", "chat")) != "fact":
+            if self._normalize_memory_kind(row.get("memory_kind", "moment")) != "trait":
                 continue
             normalized = re.sub(r"\s+", " ", str(row.get("content", "")).strip().lower())
             if normalized:
@@ -2799,7 +3473,7 @@ class SecretaryService:
                 role="system",
                 content=fact_text,
                 source="memory",
-                memory_kind="fact",
+                memory_kind="trait",
                 categories=merged_categories,
                 importance=importance,
                 extra_metadata={"mentioned_dates": mentioned_dates} if mentioned_dates else None,
@@ -2809,16 +3483,25 @@ class SecretaryService:
 
         self._refresh_memory_summaries(force=inserted > 0)
 
-    def _append_assistant_history(self, prompt: str, response: str, source: str = "gui") -> None:
+    def _append_assistant_history(
+        self,
+        prompt: str,
+        response: str,
+        source: str = "gui",
+        system_note: Optional[str] = None,
+    ) -> None:
         clean_prompt = (prompt or "").strip()
         clean_response = (response or "").strip()
+        clean_system_note = (system_note or "").strip()
         clean_source = self._normalize_memory_source(source)
-        if not clean_prompt and not clean_response:
+        if not clean_prompt and not clean_response and not clean_system_note:
             return
 
         prompt_categories: List[str] = self._categorize_text(clean_prompt) if clean_prompt else []
 
         with self._assistant_history_lock:
+            if clean_system_note:
+                self._assistant_history.append({"role": "system", "content": clean_system_note, "source": clean_source})
             if clean_prompt:
                 self._assistant_history.append({"role": "user", "content": clean_prompt, "source": clean_source})
             if clean_response:
@@ -2832,7 +3515,7 @@ class SecretaryService:
                 role="user",
                 content=clean_prompt,
                 source=clean_source,
-                memory_kind="chat",
+                memory_kind="moment",
                 categories=prompt_categories,
                 extra_metadata={"mentioned_dates": mentioned_dates} if mentioned_dates else None,
             )
@@ -2842,11 +3525,11 @@ class SecretaryService:
                 mentioned_dates=mentioned_dates,
             )
         if clean_response:
-            self._persist_assistant_memory(
-                role="assistant",
-                content=clean_response,
-                source=clean_source,
-                memory_kind="chat",
+                self._persist_assistant_memory(
+                    role="assistant",
+                    content=clean_response,
+                    source=clean_source,
+                    memory_kind="moment",
             )
 
     # ------------------------------------------------------------------
@@ -2871,9 +3554,9 @@ class SecretaryService:
             all_ok = all_ok and ok
 
         if all_ok:
-            self._append_activity("Bedrock health check completed.", level="success")
+            self._append_activity("System health check completed.", level="success")
         else:
-            self._append_activity("Bedrock health check found failures.", level="error")
+            self._append_activity("System health check found failures.", level="error")
             for service_name, result in results.items():
                 if result["error"]:
                     self._append_activity(
@@ -3033,6 +3716,16 @@ class SecretaryService:
             "broken",
             "failed",
             "worse",
+            "anxious",
+            "anxiety",
+            "depressed",
+            "depression",
+            "overwhelmed",
+            "burned out",
+            "burnt out",
+            "panic",
+            "therapy",
+            "therapist",
         )
         positive_terms = (
             "great",
@@ -3051,6 +3744,53 @@ class SecretaryService:
         if any(term in lowered for term in positive_terms):
             return "positive"
         return "neutral"
+
+    @staticmethod
+    def _is_mental_health_support_request(text: str) -> bool:
+        lowered = str(text or "").strip().lower()
+        if not lowered:
+            return False
+        terms = (
+            "therapist",
+            "therapy",
+            "counselor",
+            "counsellor",
+            "counseling",
+            "counselling",
+            "mental health",
+            "anxiety",
+            "depression",
+            "panic",
+            "burned out",
+            "burnt out",
+            "overwhelmed",
+            "can't cope",
+            "cant cope",
+            "can't handle",
+            "cant handle",
+            "i need help emotionally",
+            "i need mental help",
+        )
+        if any(term in lowered for term in terms):
+            return True
+        return bool(re.search(r"\bneed\b.{0,30}\b(therap(?:y|ist)|counsel(?:or|ling))\b", lowered))
+
+    @staticmethod
+    def _is_self_harm_risk(text: str) -> bool:
+        lowered = str(text or "").strip().lower()
+        if not lowered:
+            return False
+        patterns = (
+            r"\bsuicid(?:e|al)\b",
+            r"\bkill myself\b",
+            r"\bend my life\b",
+            r"\bself[- ]?harm\b",
+            r"\bhurt myself\b",
+            r"\bi (?:want|wanna) to die\b",
+            r"\bdon'?t want to live\b",
+            r"\bi wish i was dead\b",
+        )
+        return any(re.search(pattern, lowered) for pattern in patterns)
 
     def _handle_user_spoke_event(self, data: Dict[str, Any]) -> None:
         self._apply_persona_signal("verbosity", 0.01, confidence=0.7)
@@ -3137,6 +3877,124 @@ class SecretaryService:
     def _take_speech_chunk(self, buffer: str) -> Tuple[str, str]:
         return self._voice_service._take_speech_chunk(buffer)
 
+    def _generate_decision_frame(self, prompt: str, memory_context: str, emotion: str = "neutral") -> str:
+        """
+        Determines the 'Thinking Layer' before generation.
+        Decides on depth, challenge vs support, and pattern awareness with confidence gating.
+        """
+        if not memory_context:
+            return ""
+
+        # 1. State-Based Overrides (Immediate Safety)
+        if emotion in ("distress", "sad", "angry", "overwhelmed"):
+            return (
+                "[Decision Frame]\n"
+                "- Depth: low\n"
+                "- Approach: support\n"
+                "- Shape: short_acknowledgment\n"
+                "- Reasoning: User is in a sensitive emotional state. Disable all analysis/challenge modes.\n"
+            )
+
+        # 1.1 Micro-Response Bypass for Low-Effort / High-Emotion
+        is_short = len(prompt.split()) < 10 or len(prompt) < 60
+        if is_short and emotion != "neutral":
+            return (
+                "[Decision Frame]\n"
+                "- Depth: low\n"
+                "- Approach: support\n"
+                "- Shape: short_acknowledgment\n"
+                "- Reasoning: Low-effort/high-emotion input detected (< 10 words or < 60 chars). Forcing micro-response bypass.\n"
+            )
+
+        # 2. Cooldown Logic
+        with self._assistant_history_lock:
+            current_index = len(self._assistant_history)
+        cooldown_period = 10 # messages
+        can_challenge = (current_index - self._last_challenge_index) >= cooldown_period
+
+        # 3. Imperfect Timing: Occasionally delay a high-confidence insight by 1-2 messages
+        # We can simulate this by randomly forcing 'support' even if can_challenge is true
+        force_delay = random.random() < 0.15 # 15% chance to delay insight
+
+        system_prompt = (
+            "You are the internal 'Decision Framing' layer of an advanced AI thinking partner. "
+            "Analyze the prompt and the provided context (Beliefs, Patterns, Memories).\n\n"
+            "## RULES FOR RESTRAINT & VARIABILITY\n"
+            "1. RESPONSE SHAPE: Select one shape to break the 'AI rhythm': \n"
+            "   - 'direct_answer': Simple and factual.\n"
+            "   - 'observation_only': Just state what you see, no advice.\n"
+            "   - 'question_only': Respond with a single deep question.\n"
+            "   - 'short_acknowledgment': e.g. 'Yeah, that makes sense'.\n"
+            "   - 'reframe_then_stop': Reframe the user's situation and stop there.\n"
+            "2. PARTIAL INSIGHT: If insight_depth is 'high', only surface 60-70% of the pattern. Invite the user to bridge the gap. Do not over-explain.\n"
+            "3. EFFORT ILLUSION: Occasionally use 'effort' phrases like 'I'm trying to piece this together...' or 'Let me think about that for a second'.\n"
+            "4. CONFIDENCE GATING: \n"
+            "   - < 0.5 confidence: DO NOT challenge or interrupt. Only observe.\n"
+            "   - 0.5-0.7 confidence: Suggest gently using 'hedging' language.\n"
+            "   - > 0.85 confidence: You may challenge or interrupt.\n"
+            "5. ARBITRATION: Select TOP 1-2 beliefs/patterns only. \n"
+            "6. SILENCE INTELLIGENCE: If user is short or emotional, keep depth 'medium' and verbosity 'low'.\n\n"
+            f"COOLDOWN STATUS: {'Ready' if (can_challenge and not force_delay) else 'Delayed/Cooldown'}.\n\n"
+            "Return a JSON object with: \n"
+            "1. applicable_beliefs: [string] (max 2) \n"
+            "2. depth_level: 'low' | 'medium' | 'high' \n"
+            "3. approach: 'support' | 'suggest' | 'guide' | 'challenge' | 'pattern_interrupt' \n"
+            "4. response_shape: string (from list above) \n"
+            "5. effort_illusion: boolean \n"
+            "6. reasoning: string \n"
+        )
+
+        try:
+            frame_json = ""
+            for chunk in self.local_llm.generate_response(
+                prompt=f"Context:\n{memory_context}\n\nUser Prompt: {prompt}",
+                system_context=system_prompt,
+            ):
+                frame_json += chunk
+            
+            json_match = re.search(r"\{.*\}", frame_json, re.DOTALL)
+            if json_match:
+                frame = json.loads(json_match.group(0))
+                
+                approach = frame.get("approach", "support")
+                depth = frame.get("depth_level", "medium")
+                beliefs = frame.get("applicable_beliefs", [])
+                shape = frame.get("response_shape", "direct_answer")
+                effort = frame.get("effort_illusion", False)
+                
+                # Enforce cooldown or random delay
+                if approach in ("challenge", "pattern_interrupt") and (not can_challenge or force_delay):
+                    approach = "guide" if can_challenge else "support"
+                
+                # Track last challenge
+                if approach in ("challenge", "pattern_interrupt"):
+                    self._last_challenge_index = current_index
+
+                frame_text = (
+                    f"[Decision Frame]\n"
+                    f"- Depth: {depth}\n"
+                    f"- Approach: {approach}\n"
+                    f"- Shape: {shape}\n"
+                )
+                if effort:
+                    frame_text += "- Effort Illusion: Enabled\n"
+                if beliefs:
+                    frame_text += f"- Active Beliefs: {', '.join(beliefs)}\n"
+                
+                # Pre-generation instructions
+                frame_text += f"- Note: Use the {shape} response shape.\n"
+                if effort:
+                    frame_text += "- Note: Use an 'effort' phrase like 'I'm trying to piece this together...'.\n"
+                if depth == "high":
+                    frame_text += "- Note: Deliver only 60-70% of the insight. Let the user bridge the gap.\n"
+                frame_text += "- Note: Use hedging language (It seems like...) for suggests/guides.\n"
+                frame_text += "- Note: Reinforce user autonomy (e.g. 'Tell me if I'm off here').\n"
+                
+                return frame_text
+        except Exception:
+            pass
+        return ""
+
     def _run_assistant_request(
         self,
         prompt: str,
@@ -3170,9 +4028,209 @@ class SecretaryService:
         if onboarding_context:
             context_parts.append(onboarding_context)
 
-        memory_context = self._build_long_term_memory_context(prompt_for_llm)
+        history = self._get_assistant_history_snapshot()
+        has_attachment_history = self._history_has_attachment_context(history)
+        file_context = self._build_file_context(file_refs)
+        attachment_history_note = self._build_attachment_history_note(file_refs, file_context)
+        has_attachment_context = bool(file_context) or has_attachment_history
+        attachment_instruction = self._build_attachment_instruction(file_refs, file_context)
+        if attachment_instruction:
+            context_parts.append(attachment_instruction)
+        elif has_attachment_history:
+            context_parts.append(
+                "[Attached File Follow-up]\n"
+                "The conversation already includes attached file context from an earlier turn. "
+                "When the user refers to the file or 'the situation they gave you', use that attached-file context in the conversation history as the primary reference. "
+                "Do not drift to unrelated memory."
+            )
+        if file_context:
+            context_parts.append(file_context)
+
+        # Detect intent and emotion for weighted memory retrieval
+        intent = "task" if (is_complex_task and is_complex_task(prompt_for_llm)) else "general"
+        emotion = self._infer_sentiment_from_text(prompt_for_llm)
+        mental_support_request = self._is_mental_health_support_request(prompt_for_llm)
+        high_risk_mental = self._is_self_harm_risk(prompt_for_llm)
+
+        if high_risk_mental:
+            emotion = "distress"
+            intent = "emotional"
+        elif mental_support_request and emotion == "neutral":
+            emotion = "distress"
+            intent = "emotional"
+
+        if emotion == "negative":
+            # Heuristic: if negative sentiment and personal words, it's emotional distress
+            if any(w in prompt_for_llm.lower() for w in ("feel", "i am", "i'm", "help", "stressed", "sad", "angry")):
+                emotion = "distress"
+                intent = "emotional"
+
+        # Fetch beliefs and temporal patterns early for silence intelligence and decision framing
+        is_short = len(prompt_for_llm.split()) < 10 or len(prompt_for_llm) < 60
+
+        if high_risk_mental and not has_attachment_context:
+            response_text = (
+                "I'm really glad you said this. If you might act on these thoughts, call emergency services now. "
+                "If you can, reach out to someone you trust and stay with them while we keep talking."
+            )
+            elapsed_ms = int((datetime.now() - started).total_seconds() * 1000)
+            result = {
+                "request_id": request_id,
+                "response": response_text,
+                "elapsed_ms": elapsed_ms,
+                "chars": len(response_text),
+                "source": "mental_health_safety",
+                "use_persona": use_persona,
+                "persona_mode": resolved_persona_mode,
+                "interrupted": False,
+                "prompt_used": prompt_for_llm,
+                "execution": self._assistant_execution_info(kind="local", detail="safety_heuristic"),
+            }
+            self._emit("assistant_complete", result)
+            return result
+
+        if is_short and mental_support_request and not has_attachment_context:
+            supportive_responses = [
+                "Thanks for saying that. Wanting therapist support is a strong step. If you want, tell me what feels heaviest right now.",
+                "I hear you. Reaching out for therapy help is a solid move. We can keep this simple, what feels most urgent today?",
+                "That makes sense, and you don't have to carry it alone. If you want, share what's been hardest lately and we'll take it one step at a time.",
+            ]
+            response_text = random.choice(supportive_responses)
+            elapsed_ms = int((datetime.now() - started).total_seconds() * 1000)
+            result = {
+                "request_id": request_id,
+                "response": response_text,
+                "elapsed_ms": elapsed_ms,
+                "chars": len(response_text),
+                "source": "mental_health_support",
+                "use_persona": use_persona,
+                "persona_mode": resolved_persona_mode,
+                "interrupted": False,
+                "prompt_used": prompt_for_llm,
+                "execution": self._assistant_execution_info(kind="local", detail="support_heuristic"),
+            }
+            self._emit("assistant_complete", result)
+            return result
+
+        belief_limit = 1 if is_short else 2
+        beliefs = self._get_active_beliefs(prompt=prompt_for_llm, limit=belief_limit)
+        
+        # Temporal patterns: skip if short input to avoid early/creepy claims
+        temporal_patterns = []
+        if not is_short:
+            temporal_patterns = self._get_temporal_patterns(limit=2)
+
+        # Silence Intelligence: Detect short, high-emotion or low-intent messages
+        has_belief_match = len(beliefs) > 0 and beliefs[0]["score"] > 0.6
+        
+        # Substantive request detection for short messages
+        substantive_terms = (
+            "make", "write", "essay", "summarize", "explain", "tell", "create", "generate",
+            "show", "find", "search", "who", "what", "how", "when", "where", "why",
+            "calculate", "open", "launch", "start", "stop", "close", "read", "check",
+            "list", "describe", "define", "analyze", "compare", "draft", "report",
+            "about", "meaning", "info", "fact"
+        )
+        is_substantive = is_short and any(term in prompt_for_llm.lower() for term in substantive_terms)
+
+        # 1. IMMEDIATE MICRO-RESPONSE BYPASS
+        if is_short and emotion != "neutral" and not has_attachment_context:
+            # Check for progressive expansion request (e.g. "help me focus", "what next")
+            help_request_terms = ("help", "focus", "do next", "advice", "what should i")
+            is_progressive_request = any(term in prompt_for_llm.lower() for term in help_request_terms)
+            
+            # Check for social queries about the assistant (e.g. "u good?", "how are you")
+            social_terms = ("u good", "how are you", "how r u", "how you doing", "u ok", "you good", "are you")
+            is_social_query = any(term in prompt_for_llm.lower() for term in social_terms)
+
+            if not is_progressive_request and not is_social_query and not is_substantive:
+                self._append_activity("[Silence Intelligence] Low-effort/High-emotion input. Bypassing deep analysis.")
+                if emotion == "positive":
+                    micro_responses = [
+                        "I'm glad to hear that.",
+                        "That's great!",
+                        "Happy to hear things are going well.",
+                        "That's the spirit!"
+                    ]
+                else: # negative / distress
+                    micro_responses = [
+                        "I hear you. That sounds exhausting.",
+                        "I get it. Sounds like a long day.",
+                        "That sounds tiring. Maybe a short break would help?",
+                        "I hear you. Do you want to rest a bit or chat?",
+                        "I'm here. Sounds like a lot to carry right now."
+                    ]
+                response_text = random.choice(micro_responses)
+                elapsed_ms = int((datetime.now() - started).total_seconds() * 1000)
+                result = {
+                    "request_id": request_id,
+                    "response": response_text,
+                    "elapsed_ms": elapsed_ms,
+                    "chars": len(response_text),
+                    "source": "micro_response",
+                    "use_persona": use_persona,
+                    "persona_mode": resolved_persona_mode,
+                    "interrupted": False,
+                    "prompt_used": prompt_for_llm,
+                    "execution": self._assistant_execution_info(kind="local", detail="heuristic"),
+                }
+                self._emit("assistant_complete", result)
+                return result
+            else:
+                self._append_activity(f"[Silence Intelligence] {'Social' if is_social_query else 'Progressive'} query detected. Using full flow.")
+                # Continue to normal flow for detailed or social response
+        
+        if is_short:
+            if has_attachment_context:
+                context_parts.append(
+                    "[Constraint] The user's short message comes with attached-file context. "
+                    "Read that attachment context and respond specifically to what it says."
+                )
+            elif mental_support_request:
+                context_parts.append(
+                    "[Constraint] The user is asking for emotional/therapy support. "
+                    "Write like a real human: warm, concise, and grounded. "
+                    "Ask at most ONE gentle question. Avoid stacked questions and scripted therapy phrasing."
+                )
+            elif emotion != "neutral" and emotion != "distress" and not is_substantive:
+                # Mild emotion, short message -> simple acknowledgment
+                context_parts.append("[Constraint] Mild signal. Provide a simple, human-like acknowledgment (e.g. 'Yeah, that makes sense' or 'Fair point'). No redirection needed.")
+            elif emotion == "distress":
+                context_parts.append(
+                    "[Constraint] User is in distress. Keep response concise, supportive, and avoid over-analysis. "
+                    "Use natural language and ask at most ONE question."
+                )
+            elif not is_complex_task(prompt_for_llm) and not has_belief_match and not is_substantive:
+                # No help asked, no belief relevance, short message -> "Do Nothing" style
+                context_parts.append("[Constraint] No specific request or belief match. Provide a minimal, grounded presence (e.g. 'Got it' or 'I see').")
+        elif mental_support_request:
+            context_parts.append(
+                "[Constraint] Emotional support tone: keep to 2-5 sentences, one gentle question max, no bullet list, no repetitive check-ins."
+            )
+
+        # Cognitive Pacing Hint
+        if is_complex_task(prompt_for_llm) or emotion in ("distress", "overwhelmed"):
+            context_parts.append("[Pacing] Slower, more considered response. Acknowledge depth before proceeding.")
+        else:
+            context_parts.append("[Pacing] Direct and efficient.")
+
+        memory_context = None
+        if not has_attachment_context or self._prompt_requests_memory_blend(prompt_for_llm):
+            memory_context = self._build_long_term_memory_context(
+                prompt_for_llm,
+                intent=intent,
+                emotion=emotion,
+                beliefs=beliefs,
+                temporal_patterns=temporal_patterns,
+                is_short=is_short,
+            )
         if memory_context:
             context_parts.append(memory_context)
+
+        # Decision Framing Layer
+        decision_frame = self._generate_decision_frame(prompt_for_llm, memory_context, emotion=emotion)
+        if decision_frame:
+            context_parts.append(decision_frame)
 
         if publish_user_event and self.event_bus is not None:
             self.event_bus.publish("USER_SPOKE", {"text": prompt, "source": source})
@@ -3229,11 +4287,143 @@ class SecretaryService:
                 "persona_mode": resolved_persona_mode,
                 "interrupted": False,
                 "prompt_used": prompt_for_llm,
+                "execution": self._assistant_execution_info(
+                    kind="tool",
+                    detail=source_override or source,
+                ),
             }
+            if attachment_history_note:
+                result["attachment_history_note"] = attachment_history_note
             if self._assistant_routing_debug and routing_info:
                 result["routing"] = routing_info
             self._emit("assistant_complete", result)
             return result
+
+        # ------------------------------------------------------------------
+        # Native Tool Calling path
+        # ------------------------------------------------------------------
+        _native_tools_enabled = (
+            NATIVE_TOOL_CALLING_AVAILABLE
+            and self._env_bool("NATIVE_TOOL_CALLING_ENABLED", False)
+            and tool_registry is not None
+        )
+
+        if _native_tools_enabled:
+            self._append_activity(
+                "[routing] native tool calling enabled — attempting tool-aware LLM call",
+                level="info",
+            )
+            try:
+                system_context_for_tools = "\n\n".join(part for part in context_parts if part) or None
+                tools_list = tool_registry.get_tools_for_provider(
+                    provider=self._assistant_llm_mode,
+                    privacy_mode=self._assistant_privacy_mode,
+                )
+                # Use local LLM for tool calling (routing decisions stay local)
+                tool_response = self.local_llm.client.generate_with_tools(
+                    prompt=prompt_for_llm,
+                    tools=tools_list,
+                    system_context=system_context_for_tools,
+                    history=[{"role": h.get("role", ""), "content": h.get("content", "")} for h in history] if history else None,
+                    cancel_event=self._assistant_cancel_event,
+                )
+
+                if isinstance(tool_response, ToolCallResponse) and tool_response.has_tool_calls:
+                    tool_names_str = ", ".join(tool_response.tool_names())
+                    self._append_activity(
+                        f"[routing] model requested tools: {tool_names_str}",
+                        level="info",
+                    )
+                    executor = ToolExecutor(self)
+                    call_results = executor.execute_tool_calls(tool_response.tool_calls)
+
+                    # Build a combined response from all tool results
+                    response_parts: List[str] = []
+                    all_success = True
+                    for cr in call_results:
+                        if not cr.success:
+                            all_success = False
+                        response_parts.append(cr.result)
+
+                    response_text = "\n".join(response_parts)
+
+                    # Optionally ask the cloud LLM to summarize the tool results naturally
+                    if self.cloud_llm.is_configured() and self._assistant_privacy_mode != "strict":
+                        try:
+                            summary_prompt = (
+                                f"The user asked: {prompt_for_llm}\n\n"
+                                f"Tool results:\n{response_text}\n\n"
+                                "Provide a brief, natural-language summary of the result for the user."
+                            )
+                            summary = self.cloud_llm.generate_text(
+                                prompt=summary_prompt,
+                                system_context=system_context_for_tools,
+                            )
+                            if summary:
+                                response_text = summary
+                        except Exception:
+                            pass  # Keep raw tool results if summarization fails
+
+                    elapsed_ms = int((datetime.now() - started).total_seconds() * 1000)
+                    result = {
+                        "request_id": request_id,
+                        "response": response_text,
+                        "elapsed_ms": elapsed_ms,
+                        "chars": len(response_text),
+                        "source": "native_tool_call",
+                        "use_persona": use_persona,
+                        "persona_mode": resolved_persona_mode,
+                        "interrupted": False,
+                        "prompt_used": prompt_for_llm,
+                        "execution": self._assistant_execution_info(kind="tool", detail="native_tool_call"),
+                    }
+                    if attachment_history_note:
+                        result["attachment_history_note"] = attachment_history_note
+                    self._emit("assistant_complete", result)
+                    return result
+                else:
+                    # Model chose not to call any tools — it returned plain text.
+                    # If it returned content, use it directly as the response.
+                    plain_text = ""
+                    if isinstance(tool_response, ToolCallResponse):
+                        plain_text = tool_response.content
+                    elif isinstance(tool_response, str):
+                        plain_text = tool_response
+
+                    if plain_text.strip():
+                        self._append_activity(
+                            "[routing] model responded with text (no tools) via native tool path",
+                            level="info",
+                        )
+                        elapsed_ms = int((datetime.now() - started).total_seconds() * 1000)
+                        result = {
+                            "request_id": request_id,
+                            "response": plain_text.strip(),
+                            "elapsed_ms": elapsed_ms,
+                            "chars": len(plain_text.strip()),
+                            "source": source,
+                            "use_persona": use_persona,
+                            "persona_mode": resolved_persona_mode,
+                            "interrupted": False,
+                            "prompt_used": prompt_for_llm,
+                            "execution": self._assistant_execution_info(kind="local", detail="native_tool_text"),
+                        }
+                        if attachment_history_note:
+                            result["attachment_history_note"] = attachment_history_note
+                        self._emit("assistant_complete", result)
+                        return result
+                    # Empty text — fall through to existing pipeline
+                    self._append_activity(
+                        "[routing] native tool path returned empty — falling back to classic pipeline",
+                        level="info",
+                    )
+            except GenerationInterrupted:
+                raise
+            except Exception as exc:
+                self._append_activity(
+                    f"[routing] native tool calling failed ({exc}) — falling back to classic pipeline",
+                    level="warning",
+                )
 
         intent_hint = classify_high_level_intent_lightweight(prompt_for_llm, file_refs)
         intent_min_conf = self._env_float("SECRETARY_INTENT_ROUTE_MIN_CONF", 0.7)
@@ -3265,13 +4455,7 @@ class SecretaryService:
                 tool_payload = self.run_automation_from_prompt(prompt_for_llm)
                 return _respond_with_tool_payload(tool_payload, source_override="automation", routing_info=routing_debug)
 
-        file_context = self._build_file_context(file_refs)
-        if file_context:
-            context_parts.append(file_context)
-
         system_context = "\n\n".join(part for part in context_parts if part) or None
-
-        history = self._get_assistant_history_snapshot()
         chunks: List[str] = []
         chunk_count = 0
         interrupted = False
@@ -3336,6 +4520,7 @@ class SecretaryService:
                         "persona_mode": resolved_persona_mode,
                         "interrupted": False,
                         "prompt_used": prompt_for_llm,
+                        "execution": self._assistant_execution_info(kind="tool", detail="agent_fallback"),
                     }
                     self._emit("assistant_complete", result)
                     return result
@@ -3352,6 +4537,7 @@ class SecretaryService:
                         "persona_mode": resolved_persona_mode,
                         "interrupted": False,
                         "prompt_used": prompt_for_llm,
+                        "execution": self._assistant_execution_info(kind="tool", detail="quick_automation"),
                     }
                     self._emit("assistant_complete", result)
                     return result
@@ -3380,6 +4566,7 @@ class SecretaryService:
                     "persona_mode": resolved_persona_mode,
                     "interrupted": False,
                     "prompt_used": prompt_for_llm,
+                    "execution": self._assistant_execution_info(kind="tool", detail="quick_automation"),
                 }
                 self._emit("assistant_complete", result)
                 return result
@@ -3419,6 +4606,12 @@ class SecretaryService:
                 decision["route"] = "local"
             elif privacy_mode == "cloud":
                 decision["route"] = "cloud" if self.cloud_llm.is_configured() else "local"
+            elif self._should_prefer_cloud_response(prompt_for_llm, history=history):
+                self._append_activity(
+                    "[routing] overriding route to 'cloud' for cloud-preferred generation request",
+                    level="info",
+                )
+                decision["route"] = "cloud"
 
         prepared_prompt = prompt_for_llm
         selected_llm = self.local_llm
@@ -3446,54 +4639,188 @@ class SecretaryService:
         cloud_system_context = system_context
         cloud_history = history
         if decision.get("route") == "cloud" and self.cloud_llm.is_configured() and privacy_mode != "strict":
-            cloud_payload = self._prepare_cloud_payload(prompt_for_llm, system_context, history)
+            cloud_payload = None
+            try:
+                cloud_payload = self._prepare_cloud_payload(prompt_for_llm, system_context, history)
+            except Exception as exc:
+                self._append_activity(
+                    f"[routing] cloud payload preparation failed; evaluating direct cloud fallback ({exc})",
+                    level="warning",
+                )
             if cloud_payload:
                 prepared_prompt = str(cloud_payload.get("prompt") or "").strip() or prompt_for_llm
                 cloud_system_context = cloud_payload.get("system_context")
                 cloud_history = cloud_payload.get("history")
                 placeholder_map = dict(cloud_payload.get("replacements") or {})
                 selected_llm = self.cloud_llm
+            elif not self._is_sensitive_prompt(prompt_for_llm) and not self._is_privacy_risk(prompt_for_llm):
+                self._append_activity(
+                    "[routing] cloud payload unavailable; using direct cloud prompt for non-sensitive request",
+                    level="warning",
+                )
+                selected_llm = self.cloud_llm
+                prepared_prompt = prompt_for_llm
             else:
                 selected_llm = self.local_llm
                 prepared_prompt = prompt_for_llm
         else:
             selected_llm = self.local_llm
             prepared_prompt = prompt_for_llm
-        try:
-            for chunk in selected_llm.generate_response(
-                prepared_prompt,
-                system_context=cloud_system_context if selected_llm is self.cloud_llm else system_context,
-                history=cloud_history if selected_llm is self.cloud_llm else history,
-                cancel_event=self._assistant_cancel_event,
-            ):
-                chunk_count += 1
-                if selected_llm is self.cloud_llm and placeholder_map:
-                    chunk = self._restore_placeholders(chunk, placeholder_map)
-                chunks.append(chunk)
-                self._emit(
-                    "assistant_chunk",
-                    {
-                        "request_id": request_id,
-                        "chunk_index": chunk_count,
-                        "chunk": chunk,
-                        "source": source,
-                    },
-                )
-                if stream_speech and chunk:
-                    speech_buffer = f"{speech_buffer}{chunk}"
-                    now = time.monotonic()
-                    if now - last_speech_at >= self.TTS_STREAM_MIN_SECONDS:
-                        to_speak, speech_buffer = self._take_speech_chunk(speech_buffer)
-                        if to_speak:
-                            spoke_any = True
-                            last_speech_at = now
-                            self._speak_text_async(to_speak, request_id=tts_request_id)
-        except GenerationInterrupted:
-            interrupted = True
+        # Generate standard execution info
+        execution_info = self._assistant_execution_info(selected_llm=selected_llm)
+        
+        # [PHASE 4] Override execution info for Collaborative routing badge
+        if privacy_mode == "balanced" and selected_llm is self.cloud_llm and bool(placeholder_map):
+            execution_info["kind"] = "collaborative"
+            execution_info["label"] = "Local + Cloud (Privacy Filter)"
+            execution_info["detail"] = "Abstracted PII before cloud processing"
+        
+        goto_post_generation = False
+        # Check for large generation task that needs orchestration
+        if selected_llm is self.cloud_llm and self._orchestrator.is_large_task(prompt_for_llm):
+            try:
+                for chunk in self._orchestrator.orchestrate(
+                    prompt_for_llm,
+                    system_context=cloud_system_context,
+                    history=cloud_history,
+                    cancel_event=self._assistant_cancel_event,
+                ):
+                    chunk_count += 1
+                    chunks.append(chunk)
+                    self._emit(
+                        "assistant_chunk",
+                        {
+                            "request_id": request_id,
+                            "chunk_index": chunk_count,
+                            "chunk": chunk,
+                            "source": "orchestrator",
+                            "execution": execution_info,
+                        },
+                    )
+                    if stream_speech and chunk:
+                        speech_buffer = f"{speech_buffer}{chunk}"
+                        now = time.monotonic()
+                        if now - last_speech_at >= self.TTS_STREAM_MIN_SECONDS:
+                            to_speak, speech_buffer = self._take_speech_chunk(speech_buffer)
+                            if to_speak:
+                                spoke_any = True
+                                last_speech_at = now
+                                self._speak_text_async(to_speak, request_id=tts_request_id)
+                # Orchestration finished successfully
+                response_text = "".join(chunks).strip()
+                goto_post_generation = True
+            except GenerationInterrupted:
+                interrupted = True
+                goto_post_generation = True
+            except Exception as e:
+                self._append_activity(f"Orchestration failed: {e}", level="error")
+                # Fallback to normal generation if orchestration fails
+                pass
+        
+        if not goto_post_generation:
+            try:
+                # [PHASE 3] If we have redacted placeholders, we need to defer streaming.
+                defer_streaming = (selected_llm is self.cloud_llm and bool(placeholder_map))
+                
+                for chunk in selected_llm.generate_response(
+                    prepared_prompt,
+                    system_context=cloud_system_context if selected_llm is self.cloud_llm else system_context,
+                    history=cloud_history if selected_llm is self.cloud_llm else history,
+                    cancel_event=self._assistant_cancel_event,
+                ):
+                    chunk_count += 1
+                    
+                    if defer_streaming:
+                        chunks.append(chunk)
+                        # [PHASE 4] Emit speculative draft to frontend
+                        self._emit(
+                            "cloud_reasoning_chunk",
+                            {
+                                "request_id": request_id,
+                                "chunk": chunk,
+                            },
+                        )
+                        continue
+                        
+                    chunks.append(chunk)
+                    self._emit(
+                        "assistant_chunk",
+                        {
+                            "request_id": request_id,
+                            "chunk_index": chunk_count,
+                            "chunk": chunk,
+                            "source": source,
+                            "execution": execution_info,
+                        },
+                    )
+                    if stream_speech and chunk:
+                        speech_buffer = f"{speech_buffer}{chunk}"
+                        now = time.monotonic()
+                        if now - last_speech_at >= self.TTS_STREAM_MIN_SECONDS:
+                            to_speak, speech_buffer = self._take_speech_chunk(speech_buffer)
+                            if to_speak:
+                                spoke_any = True
+                                last_speech_at = now
+                                self._speak_text_async(to_speak, request_id=tts_request_id)
+            except GenerationInterrupted:
+                interrupted = True
 
-        response_text = "".join(chunks).strip()
-        if selected_llm is self.cloud_llm and placeholder_map:
-            response_text = self._restore_placeholders(response_text, placeholder_map)
+        if not goto_post_generation:
+            response_text = "".join(chunks).strip()
+            
+            # [PHASE 3] Local LLM interpolates sensitive details back into the redacted cloud reasoning
+            defer_streaming = (selected_llm is self.cloud_llm and bool(placeholder_map))
+            if defer_streaming and not interrupted:
+                self._append_activity(
+                    "[routing] cloud reasoning complete — delegating to local model for PII interpolation",
+                    level="info",
+                )
+                
+                interpolation_context = (
+                    "You are the final step in a privacy-preserving pipeline. "
+                    "The following text received from a reasoning engine contains abstract placeholders (e.g. <<NAME_1>>). "
+                    "Replace them with the real data provided in the mapping and return the final text. "
+                    "Do NOT alter the meaning or tone of the original text. ONLY replace the placeholders.\n\n"
+                    f"MAPPING: {json.dumps(placeholder_map)}"
+                )
+                
+                interpolated_chunks = []
+                for i_chunk in self.local_llm.generate_response(
+                    response_text,
+                    system_context=interpolation_context,
+                    history=None,
+                    cancel_event=self._assistant_cancel_event,
+                ):
+                    interpolated_chunks.append(i_chunk)
+                    self._emit(
+                        "assistant_chunk",
+                        {
+                            "request_id": request_id,
+                            "chunk_index": len(interpolated_chunks),
+                            "chunk": i_chunk,
+                            "source": "local_interpolation",
+                            "execution": self._assistant_execution_info(kind="local", detail="interpolation_pass"),
+                        },
+                    )
+                    if stream_speech and i_chunk:
+                        speech_buffer = f"{speech_buffer}{i_chunk}"
+                        now = time.monotonic()
+                        if now - last_speech_at >= self.TTS_STREAM_MIN_SECONDS:
+                            to_speak, speech_buffer = self._take_speech_chunk(speech_buffer)
+                            if to_speak:
+                                spoke_any = True
+                                last_speech_at = now
+                                self._speak_text_async(to_speak, request_id=tts_request_id)
+                                
+                interpolated_text = "".join(interpolated_chunks).strip()
+                # Fallback to absolute regex if model somehow failed to output anything
+                if interpolated_text:
+                    response_text = interpolated_text
+                else:
+                    response_text = self._restore_placeholders(response_text, placeholder_map)
+                    
+                # Update chunks array so it matches the final response text
+                chunks = interpolated_chunks if interpolated_text else chunks
         if not interrupted and not response_text:
             raise RuntimeError(
                 "LLM returned an empty response. "
@@ -3540,6 +4867,12 @@ class SecretaryService:
                                 cloud_response = cloud_response.replace(code, entity)
                         response_text = cloud_response
                         selected_llm = self.cloud_llm
+                        # Provide execution info (and override for collaborative)
+                        execution_info = self._assistant_execution_info(selected_llm=selected_llm)
+                        if privacy_mode == "balanced" and selected_llm is self.cloud_llm and bool(placeholder_map):
+                            execution_info["kind"] = "collaborative"
+                            execution_info["label"] = "Local + Cloud (Privacy Filter)"
+                            execution_info["detail"] = "Abstracted PII before cloud processing"
 
         if self._should_auto_continue_response(response_text, interrupted, selected_llm):
             attempts = 0
@@ -3563,9 +4896,10 @@ class SecretaryService:
                 prev_text = response_text
                 seed = prev_text[-420:] if len(prev_text) > 420 else prev_text
                 continuation_prompt = (
-                    "Continue the assistant response starting immediately after the following exact text.\n"
-                    "Do not repeat any part of it.\n"
-                    f"{seed}"
+                    "Your previous response was truncated. "
+                    "Pick up exactly where you left off, starting with the next word after the text below. "
+                    "Do not repeat the seed text or start over with a new greeting.\n\n"
+                    f"PREVIOUS TEXT ENDED WITH: \"{seed}\""
                 )
                 continuation_chunks: List[str] = []
                 try:
@@ -3586,6 +4920,7 @@ class SecretaryService:
                                 "chunk_index": chunk_count,
                                 "chunk": chunk,
                                 "source": source,
+                                "execution": execution_info,
                             },
                         )
                         if stream_speech and chunk:
@@ -3671,7 +5006,10 @@ class SecretaryService:
             "persona_mode": resolved_persona_mode,
             "interrupted": interrupted,
             "prompt_used": prompt_for_llm,
+            "execution": execution_info,
         }
+        if attachment_history_note:
+            result["attachment_history_note"] = attachment_history_note
         if routing_info:
             result["routing"] = routing_info
         if interrupted:
@@ -3867,9 +5205,30 @@ class SecretaryService:
         lower = str(prompt or "").lower()
         if not lower:
             return False
+        
+        # Actions that imply turning content into a file
+        doc_actions = (
+            "save", "export", "make a", "create a file", "download", 
+            "to pdf", "as pdf", "as doc", "turn into", "convert to", 
+            "render", "make it into", "into pdf", "save as"
+        )
+        # Keywords that imply the target is a document
         doc_keywords = ("report", "essay", "document", "brief", "summary", "paper", "article", "markdown", ".md", "pdf")
-        doc_verbs = ("write", "create", "generate", "draft", "prepare", "make", "compose", "build", "save")
-        return any(word in lower for word in doc_keywords) and any(verb in lower for verb in doc_verbs)
+        
+        has_action = any(action in lower for action in doc_actions)
+        has_keyword = any(word in lower for word in doc_keywords)
+        
+        # Specific check for "pdf" alone which is a strong tool signal
+        if "pdf" in lower and any(verb in lower for verb in ("make", "generate", "create", "turn", "save", "export", "convert", "render")):
+            return True
+            
+        # If it has a keyword but NO save/export/convert action, it's likely just a generation request
+        if has_keyword and not has_action:
+            # "Write an essay" or "Generate a report" are generation tasks
+            if any(verb in lower for verb in ("write", "generate", "draft", "compose")):
+                return False
+                
+        return has_action and has_keyword
 
     def _extract_search_query(self, prompt: str) -> str:
         text = str(prompt or "").strip()
@@ -3911,6 +5270,13 @@ class SecretaryService:
 
     def _infer_report_title(self, prompt: str, query: str = "") -> str:
         lower = str(prompt or "").lower()
+        
+        # Check if it's a referential prompt like "make it into pdf"
+        _referential_verbs = ("make", "turn", "convert", "export", "save", "create", "generate", "render", "output")
+        _referential_targets = ("pdf", "document", "doc", "report", "file", "it", "this", "that")
+        if len(lower) < 100 and any(v in lower for v in _referential_verbs) and any(t in lower for t in _referential_targets):
+            return "Report" # Let dispatcher derive from content
+            
         suffix = "Report"
         if "essay" in lower:
             suffix = "Essay"
@@ -3931,6 +5297,8 @@ class SecretaryService:
     @staticmethod
     def _infer_report_format(prompt: str) -> str:
         lower = str(prompt or "").lower()
+        if "pdf" in lower:
+            return "pdf"
         if "markdown" in lower or ".md" in lower:
             return "md"
         if "text file" in lower or ".txt" in lower or "plain text" in lower:
@@ -4435,6 +5803,20 @@ class SecretaryService:
                 set_threshold_override(risk_override)
             except Exception:
                 pass
+        # ── Early intercept: document/PDF requests go directly to local ──
+        # When the user asks for a PDF, report, or document, we skip the
+        # TaskAgent LLM planning entirely.  The LLM planner sometimes
+        # generates desktop/browser actions (e.g. "open Google Chrome") which
+        # is wrong — document generation must happen locally via Python.
+        if self._prompt_requests_document(prompt):
+            synthesized = self._synthesize_skill_plan_actions(prompt, agent_like=agent)
+            if synthesized:
+                self._append_activity(
+                    f"Document request detected — using local skill (skipping TaskAgent): {prompt[:80]}",
+                    level="info",
+                )
+                return synthesized
+
         plan_actions: List[Dict[str, Any]] = []
         if task_agent_ready:
             try:
@@ -4459,9 +5841,12 @@ class SecretaryService:
                 try:
                     cm = getattr(self, "_context_manager", None)
                     if cm is not None:
-                        ctx = cm.get_context_text(goal=prompt, max_items=12)
+                        # Pass history cache to get immediate conversation context
+                        history_snapshot = self._get_memory_cache_snapshot()
+                        ctx = cm.get_context_text(goal=prompt, max_items=12, history=history_snapshot)
                 except Exception:
                     ctx = ""
+
                 world_txt = self._world_to_prompt_text(ws)
                 combo_parts: List[str] = [prompt]
                 if ctx:
@@ -4914,7 +6299,10 @@ class SecretaryService:
                 ctx = ""
                 cm = getattr(self, "_context_manager", None)
                 if cm is not None:
-                    ctx = cm.get_context_text(goal=prompt, max_items=12)
+                    # Pass history cache to get immediate conversation context
+                    history_snapshot = self._get_memory_cache_snapshot()
+                    ctx = cm.get_context_text(goal=prompt, max_items=12, history=history_snapshot)
+
                 if ctx:
                     combined_goal = f"{prompt}\n\nContext:\n{ctx}"
                     self._emit("context_injected", {"goal": prompt, "context": ctx, "source": "context_manager"})
@@ -4993,37 +6381,47 @@ class SecretaryService:
         if any(k in lowered for k in ("careful", "confirm", "ask before")):
             self._apply_persona_signal("risk_tolerance", -0.05, confidence=0.95)
 
-    def _is_sensitive_prompt(self, prompt: str) -> bool:
-        if not prompt:
+    @staticmethod
+    def _has_personal_sensitive_context(prompt: str) -> bool:
+        text = (prompt or "").lower()
+        if not text:
             return False
-        for group in self.MEMORY_CATEGORY_KEYWORDS.values():
-            if any(key in prompt for key in group):
-                return True
-        sensitive_terms = (
+        patterns = (
+            r"\bmy\s+(?:health|mental health|medical history|medical record|diagnosis|diagnoses|symptom|symptoms|medication|medications|prescription|prescriptions|therapy|treatment|condition|doctor|resume|contract|invoice|salary)\b",
+            r"\bi\s+(?:have|had|am|was|feel|felt|suffer(?:ing)?\s+from|need|take|am taking|was diagnosed with|got diagnosed with)\s+(?:anxiety|depression|panic|symptoms?|medication|therapy|treatment|health|medical|mental health|condition)\b",
+            r"\b(?:my diagnosis|my symptoms|my medication|my prescription|my salary|my resume|my contract|my invoice)\b",
+        )
+        return any(re.search(pattern, text) for pattern in patterns)
+
+    def _is_sensitive_prompt(self, prompt: str) -> bool:
+        text = (prompt or "").lower()
+        if not text:
+            return False
+
+        if (
+            "@file(" in text
+            or "file context:" in text
+            or self.ASSISTANT_FILE_HISTORY_MARKER.lower() in text
+        ):
+            return True
+
+        always_sensitive_terms = (
             "password",
             "passcode",
             "2fa",
             "otp",
             "ssn",
             "social security",
-            "bank",
             "iban",
-            "routing",
+            "routing number",
             "credit card",
             "debit card",
             "cvv",
             "account number",
-            "address",
-            "email",
-            "phone",
-            "medical",
-            "health",
-            "resume",
-            "contract",
-            "invoice",
-            "salary",
         )
-        return any(term in prompt for term in sensitive_terms)
+        if any(term in text for term in always_sensitive_terms):
+            return True
+        return self._has_personal_sensitive_context(text)
 
     def _is_privacy_risk(self, prompt: str) -> bool:
         score = 0
@@ -5041,6 +6439,36 @@ class SecretaryService:
         threshold = self._env_int("PRIVACY_RISK_THRESHOLD", 2, min_value=1, max_value=10)
         return score >= threshold
 
+    def _should_prefer_cloud_response(
+        self,
+        prompt: str,
+        history: Optional[List[Dict[str, str]]] = None,
+    ) -> bool:
+        if not self.cloud_llm.is_configured():
+            return False
+        if self._assistant_privacy_mode == "strict":
+            return False
+
+        prompt_text = str(prompt or "").strip()
+        if prompt_text and self._is_cloud_preferred_prompt(prompt_text):
+            return True
+
+        recent_user_turns: List[str] = []
+        for item in list(history or [])[-6:]:
+            if str(item.get("role", "")).strip().lower() != "user":
+                continue
+            content = str(item.get("content", "")).strip()
+            if content:
+                recent_user_turns.append(content)
+
+        if not recent_user_turns:
+            return False
+
+        combined_prompt = "\n".join(recent_user_turns + ([prompt_text] if prompt_text else []))
+        if not combined_prompt:
+            return False
+        return self._is_cloud_preferred_prompt(combined_prompt)
+
     def _redact_text_for_cloud(
         self,
         text: str,
@@ -5049,9 +6477,31 @@ class SecretaryService:
     ) -> str:
         if not text:
             return text
-        redacted, repl = map_placeholders(text, store)
+        try:
+            redacted, repl = map_placeholders(text, store)
+        except Exception:
+            redacted, repl = text, {}
         if repl:
             replacements.update(repl)
+        counters: Dict[str, int] = {}
+        patterns = (
+            ("EMAIL", r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
+            ("PHONE", r"\b\+?\d[\d\s().-]{7,}\b"),
+            ("SSN", r"\b\d{3}-\d{2}-\d{4}\b"),
+            ("ID", r"\b\d{13,19}\b"),
+        )
+        for label, pattern in patterns:
+            def _replace(match: re.Match[str], kind: str = label) -> str:
+                entity = match.group(0)
+                existing = replacements.get(entity)
+                if existing:
+                    return existing
+                counters[kind] = counters.get(kind, 0) + 1
+                placeholder = f"<<{kind}_{counters[kind]}>>"
+                replacements[entity] = placeholder
+                return placeholder
+
+            redacted = re.sub(pattern, _replace, redacted)
         return redacted
 
     def _redact_history_for_cloud(
@@ -5100,20 +6550,25 @@ class SecretaryService:
         store: Optional[IdentityStore] = None,
     ) -> Tuple[str, bool, List[str], Dict[str, str]]:
         store = store or IdentityStore(username=self._assistant_memory_user)
-        base_redacted, replacements = map_placeholders(prompt, store)
+        try:
+            base_redacted, replacements = map_placeholders(prompt, store)
+        except Exception:
+            base_redacted, replacements = str(prompt or ""), {}
         privacy = compute_privacy(prompt)
         risk_labels = sorted({m.get("label") for m in privacy.get("matched", []) if m.get("label")})
-        allow_cloud = not self._is_privacy_risk(prompt)
+        allow_cloud = self._assistant_privacy_mode != "strict"
         if re.search(
             r"\b(do not|don't|never)\s+(share|send|upload)\b.*\b(cloud|external|remote)\b",
             (prompt or "").lower(),
         ):
             allow_cloud = False
         system_context = (
-            "You are a privacy translation layer. Rewrite the request to remove personal or sensitive data. "
-            "Preserve intent and necessary technical details. Keep any existing placeholders (e.g., <<EMAIL_1>>). "
-            "Return ONLY JSON with keys: redacted_prompt (string), allow_cloud (boolean), risk_labels (array). "
-            "If unsure about safety, set allow_cloud=false."
+            "You are a privacy translation layer. Rewrite the request into a cloud-safe form. "
+            "Aggressively anonymize names, contact details, locations, identifiers, medical specifics, and personal history into abstract placeholders. "
+            "Preserve the user's intent and the useful technical or clinical meaning. Keep any existing placeholders (e.g., <<EMAIL_1>>). "
+            "Set allow_cloud=true whenever the request can be safely anonymized for remote processing. "
+            "Set allow_cloud=false only when the user explicitly forbids cloud use or the meaning depends on raw identifiers that cannot be removed. "
+            "Return ONLY JSON with keys: redacted_prompt (string), allow_cloud (boolean), risk_labels (array)."
         )
         try:
             chunks: List[str] = []
@@ -5150,7 +6605,8 @@ class SecretaryService:
                 base_redacted = redacted_prompt
         except Exception:
             pass
-        if self._is_privacy_risk(prompt):
+        base_redacted = self._redact_text_for_cloud(base_redacted, store, replacements).strip()
+        if not base_redacted:
             allow_cloud = False
         return base_redacted, allow_cloud, risk_labels, replacements
 
@@ -5277,22 +6733,13 @@ class SecretaryService:
         return self._automation_service.preview_agent_plan(agent_id=agent_id, prompt=prompt)
 
     def _quick_automation_sequence(self, prompt: str) -> Optional[List[Dict[str, Any]]]:
-        raw = (prompt or "").strip()
-        if not raw:
-            return None
-        return None
+        return AgentManager._quick_automation_sequence(self, prompt)
 
     def _quick_automation_command(self, prompt: str) -> Optional[Dict[str, Any]]:
-        raw = (prompt or "").strip()
-        if not raw:
-            return None
-        return None
+        return AgentManager._quick_automation_command(self, prompt)
 
     def _generate_automation_workaround_sequence(self, prompt: str) -> Dict[str, Any]:
-        clean_prompt = (prompt or "").strip()
-        if not clean_prompt:
-            return {"success": False, "commands": [], "source": "workaround", "clarifications": ["Prompt required"], "error": "Prompt is required."}
-        return {"success": False, "commands": [], "source": "workaround", "clarifications": ["Specify action and parameters"], "error": "No workaround available"}
+        return AgentManager._generate_automation_workaround_sequence(self, prompt)
 
     # ------------------------------------------------------------------
     # Persona
@@ -5382,6 +6829,51 @@ class SecretaryService:
         self._append_activity("Log refresh complete.")
         return {"rows": rendered, "count": len(rendered)}
 
+    def _assistant_execution_info(
+        self,
+        *,
+        selected_llm: Optional[Any] = None,
+        kind: Optional[str] = None,
+        detail: Optional[str] = None,
+    ) -> Dict[str, str]:
+        resolved_kind = str(kind or "").strip().lower()
+        if not resolved_kind:
+            if selected_llm is self.cloud_llm:
+                resolved_kind = "cloud"
+            elif selected_llm is self.local_llm:
+                resolved_kind = "local"
+            else:
+                resolved_kind = "local"
+
+        label_map = {
+            "local": "LOCAL",
+            "cloud": "CLOUD",
+            "tool": "TOOL",
+            "automation": "TOOL",
+            "heuristic": "LOCAL",
+        }
+        resolved_label = label_map.get(resolved_kind, resolved_kind.upper() or "LOCAL")
+        provider = ""
+        model = ""
+        if selected_llm is not None:
+            provider = str(getattr(selected_llm, "provider", "") or "").strip()
+            model = str(getattr(selected_llm, "model", "") or "").strip()
+        detail_text = str(detail or "").strip()
+        if not detail_text:
+            if model and provider:
+                detail_text = f"{provider}:{model}"
+            elif model:
+                detail_text = model
+            elif provider:
+                detail_text = provider
+        return {
+            "kind": resolved_kind,
+            "label": resolved_label,
+            "provider": provider,
+            "model": model,
+            "detail": detail_text,
+        }
+
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
@@ -5409,6 +6901,7 @@ class SecretaryService:
         self._append_activity("Electron bridge service shutdown complete.")
         return {"closed": True}
 
+
 @dataclass
 class RuntimeAgent:
     id: str
@@ -5416,6 +6909,10 @@ class RuntimeAgent:
     goal: str = ""
     strategy: str = ""
     state: str = "idle"
+    role: str = "Generalist"
+    success_rate: float = 1.0
+    avg_quality_score: float = 1.0
+    total_runs: int = 0
     tools: List[str] = field(default_factory=list)
     permissions: List[str] = field(default_factory=list)
     policies: Dict[str, Any] = field(default_factory=dict)
@@ -5436,6 +6933,10 @@ class RuntimeAgent:
             "goal": self.goal,
             "strategy": self.strategy,
             "state": self.state,
+            "role": self.role,
+            "success_rate": self.success_rate,
+            "avg_quality_score": self.avg_quality_score,
+            "total_runs": self.total_runs,
             "tools": list(self.tools or []),
             "permissions": list(self.permissions or []),
             "policies": dict(self.policies or {}),
@@ -5458,6 +6959,10 @@ class RuntimeAgent:
             goal=str(data.get("goal", "") or ""),
             strategy=str(data.get("strategy", "") or ""),
             state=str(data.get("state", "") or "idle"),
+            role=str(data.get("role", "") or "Generalist"),
+            success_rate=float(data.get("success_rate", 1.0)),
+            avg_quality_score=float(data.get("avg_quality_score", 1.0)),
+            total_runs=int(data.get("total_runs", 0)),
             tools=list(data.get("tools", []) or []),
             permissions=list(data.get("permissions", []) or []),
             policies=dict(data.get("policies", {}) or {}),
@@ -5482,7 +6987,8 @@ class AgentManager:
         self._task_queue: List[Dict[str, Any]] = []
         self._task_thread: Optional[threading.Thread] = None
         self._task_paused: bool = False
-        self._active_runs: Dict[str, Dict[str, Any]] = {}
+        self._active_runs: Dict[str, bool] = {}
+        self._action_cache: Dict[str, Any] = {}
         self._run_threads: Dict[str, threading.Thread] = {}
         home = os.path.expanduser("~")
         self._store_path = os.path.join(home, ".secretary_agents.json")
@@ -5558,43 +7064,73 @@ class AgentManager:
         agent = self.get(agent_id)
         if agent is None:
             return {"success": False, "error": "Agent not found"}
-        use_goal = str(agent.goal or "").strip()
+            
+        # 1. Thread-safe Memory: Create a local copy/snapshot for this execution
+        with self._lock:
+            agent_payload = agent.to_dict()
+            agent.state = "running"
+            if run_id:
+                agent.activeRunId = str(run_id)
+
+        use_goal = str(agent_payload.get("goal") or "").strip()
         manual_prompt = str(prompt or "").strip()
         effective_prompt = manual_prompt or use_goal
-        if not effective_prompt:
-            return {"success": False, "error": "Prompt or saved goal is required.", "agent": agent.to_dict()}
+        
+        # 2. Pre-execution Guardrails
+        guardrails = self._get_pre_exec_guardrails(effective_prompt)
+        
+        # 3. Memory and Role Injection (with filtering/compression)
+        enhanced_prompt = self._inject_memory_into_prompt(agent, effective_prompt)
+        
+        # Final prompt construction with guardrails
+        full_prompt = enhanced_prompt
+        if agent_payload.get("role") and agent_payload["role"] != "Generalist":
+            full_prompt = f"Role: {agent_payload['role']}\n\n{full_prompt}"
+        
+        full_prompt = f"{full_prompt}\n\n### HARD CONSTRAINTS (GUARDRAILS):\n{guardrails}"
+            
+        if not full_prompt:
+            return {"success": False, "error": "Prompt or saved goal is required.", "agent": agent_payload}
+        
         if cancel_event is not None and cancel_event.is_set():
-            return {"success": False, "error": "Canceled", "result": "Canceled", "agent": agent.to_dict()}
-        try:
-            with self._lock:
-                agent.state = "running"
-        except Exception:
-            pass
-        agent_payload = agent.to_dict()
+            return {"success": False, "error": "Canceled", "result": "Canceled", "agent": agent_payload}
+            
         if isinstance(allowed_tools, list) and allowed_tools:
-            cleaned = []
-            for t in allowed_tools:
-                s = str(t or "").strip()
-                if s:
-                    cleaned.append(s)
+            cleaned = [str(t).strip() for t in allowed_tools if str(t).strip()]
             if cleaned:
                 agent_payload["tools"] = cleaned
                 agent_payload["tool_restriction_active"] = True
         else:
             agent_payload["tools"] = self._service._effective_agent_tools(agent_payload)
+            
         if run_id:
             agent_payload["run_id"] = str(run_id)
         if cancel_event is not None:
             agent_payload["__cancel_event"] = cancel_event
+            
+        # Execute automation
         result = self._service.run_automation_from_prompt(
-            prompt=effective_prompt,
+            prompt=full_prompt,
             agent=agent_payload,
             approved_plan_actions=approved_plan_actions,
         )
-        agent_snapshot = agent.to_dict()
+        
+        # 4. Advanced Evaluation Metrics + Confidence
+        # Pass manual_prompt or prompt to help evaluation compare against intended goal
+        prev_run = agent.short_term_memory[-1] if agent.short_term_memory else None
+        prev_result_text = prev_run.get("summary") if prev_run else None
+        
+        metrics = self._evaluate_result_quality(full_prompt, str(result.get("result") or ""), prev_result=prev_result_text)
+        result.update(metrics)
+
         try:
             with self._lock:
-                agent.console.append({
+                # RE-FETCH actual agent to merge results safely
+                actual_agent = self.get(agent_id)
+                if not actual_agent: return result
+                
+                # Merge logic: Append to console and memories safely
+                actual_agent.console.append({
                     "timestamp": datetime.now().strftime("%H:%M:%S"),
                     "level": "SUCCESS" if result.get("success") else "ERROR",
                     "event_type": "AGENT_RUN_RESULT",
@@ -5605,39 +7141,52 @@ class AgentManager:
                         "goal": effective_prompt or None,
                         "origin": origin,
                         "run_id": str(run_id) if run_id else None,
+                        "metrics": metrics
                     },
                 })
-                entry = {
+                
+                actual_agent.console.append({
                     "timestamp": datetime.now().strftime("%H:%M:%S"),
                     "level": "INFO",
                     "event_type": "PLAN_CREATED",
                     "message": f"steps={len(result.get('steps') or [])}",
                     "metadata": {"steps": result.get("steps") or []},
-                }
-                agent.console.append(entry)
+                })
+                
                 mem_entry = {
                     "goal": effective_prompt,
                     "summary": result.get("result"),
                     "success": bool(result.get("success")),
+                    "metrics": metrics,
                     "time": datetime.now().isoformat(timespec="seconds"),
                 }
-                agent.short_term_memory.append(mem_entry)
+                actual_agent.short_term_memory.append(mem_entry)
                 if mem_entry["success"]:
-                    agent.long_term_memory.append(mem_entry)
+                    actual_agent.long_term_memory.append(mem_entry)
                 if result.get("learned_procedure"):
-                    agent.procedures.append(result["learned_procedure"])
-                agent.console = agent.console[-500:]
-                agent.short_term_memory = agent.short_term_memory[-200:]
-                agent.long_term_memory = agent.long_term_memory[-200:]
-                agent.procedures = agent.procedures[-50:]
+                    actual_agent.procedures.append(result["learned_procedure"])
+                
+                actual_agent.console = actual_agent.console[-500:]
+                actual_agent.short_term_memory = actual_agent.short_term_memory[-200:]
+                actual_agent.long_term_memory = actual_agent.long_term_memory[-200:]
+                actual_agent.procedures = actual_agent.procedures[-50:]
+                
+                # Update Performance Metrics (Weighted Agents)
+                actual_agent.total_runs += 1
+                q_score = metrics.get("quality_score", 0.7)
+                success_val = 1.0 if bool(result.get("success")) else 0.0
+                # Incremental average: new_avg = old_avg + (new_val - old_avg) / n
+                actual_agent.avg_quality_score += (q_score - actual_agent.avg_quality_score) / actual_agent.total_runs
+                actual_agent.success_rate += (success_val - actual_agent.success_rate) / actual_agent.total_runs
+
                 next_state = "idle" if result.get("success") else "error"
                 if str(result.get("error") or "").strip().lower() == "canceled":
                     next_state = "idle"
-                agent.state = next_state
-                agent_snapshot = agent.to_dict()
+                actual_agent.state = next_state
+                result["agent"] = actual_agent.to_dict()
         except Exception:
             pass
-        result["agent"] = agent_snapshot
+            
         try:
             self._reflect_and_enqueue(agent, result)
         except Exception:
@@ -5647,6 +7196,270 @@ class AgentManager:
         except Exception:
             pass
         return result
+
+    def _get_pre_exec_guardrails(self, prompt: str) -> str:
+        """Determines context-aware hard constraints before execution."""
+        constraints = [
+            "- DO NOT use placeholders like [Insert info here] or {URL}.",
+            "- Ensure the output is complete and doesn't end mid-sentence."
+        ]
+        
+        lp = prompt.lower()
+        
+        # 1. Detect Task Type (Adaptive Guardrails)
+        is_creative = any(w in lp for w in ["creative", "story", "poem", "fiction", "brainstorm"])
+        is_technical = any(w in lp for w in ["code", "script", "technical", "documentation", "fact-check"])
+        
+        if is_technical:
+            constraints.append("- Use precise technical terminology.")
+            constraints.append("- Verify logic for edge cases and provide citations.")
+            constraints.append("- Format code in blocks with comments.")
+        elif is_creative:
+            constraints.append("- Focus on vivid descriptions and emotional resonance.")
+            constraints.append("- Avoid rigid formatting; prioritize narrative flow.")
+        else:
+            # Standard task guardrails
+            if "report" in lp or "essay" in lp or "article" in lp:
+                constraints.append("- Use professional markdown with clear headings.")
+                constraints.append("- Include an Introduction, Body, and Conclusion.")
+            if "research" in lp:
+                constraints.append("- Cite at least 2 sources if possible.")
+            
+        return "\n".join(constraints)
+
+    def _inject_memory_into_prompt(self, agent: RuntimeAgent, prompt: str) -> str:
+        """Injects relevant, successful, and compressed past experiences into the prompt."""
+        memory_context = []
+        
+        if agent.short_term_memory:
+            # 1. Filter: Success threshold + Similarity
+            keywords = [w.lower() for w in prompt.split() if len(w) > 3]
+            
+            # 2. Compress: Extract "Past Insights" rather than full outputs
+            relevant_insights = []
+            for run in agent.short_term_memory[-20:]:
+                run_goal = str(run.get("goal", "")).lower()
+                metrics = run.get("metrics", {})
+                
+                # Only keep highly successful runs (Quality > 0.75)
+                if metrics.get("quality_score", 0.0) > 0.75:
+                    # Check for semantic relevance (keyword overlap)
+                    relevance_count = sum(1 for k in keywords if k in run_goal)
+                    if relevance_count >= 2:
+                        # Compress output into a brief insight
+                        summary = str(run.get("summary", ""))
+                        insight = summary[:150] + "..." if len(summary) > 150 else summary
+                        relevant_insights.append(f"- Past Insight ({run['goal']}): {insight}")
+            
+            if relevant_insights:
+                memory_context.append("### Relevant Past Experience (High Success):\n" + "\n".join(relevant_insights[:2]))
+
+        # Inject learned procedures (already compressed)
+        if agent.procedures:
+            relevant_procs = []
+            for proc in agent.procedures:
+                if any(k in str(proc.get("name", "")).lower() for k in prompt.split()):
+                    relevant_procs.append(f"- Procedure '{proc['name']}': {proc.get('description', '')}")
+            
+            if relevant_procs:
+                memory_context.append("### Learned Procedures:\n" + "\n".join(relevant_procs[:2]))
+
+        if memory_context:
+            return "\n\n".join(memory_context) + "\n\n### Current Task Instructions:\n" + prompt
+        return prompt
+
+    def _evaluate_result_quality(self, prompt: str, result_text: str, prev_result: Optional[str] = None) -> Dict[str, float]:
+        """Uses a hybrid approach (LLM + Rule-based) to evaluate result + multi-signal confidence."""
+        if not result_text.strip():
+            return {"quality_score": 0.0, "coherence": 0.0, "completeness": 0.0, "confidence_score": 0.0}
+            
+        # 1. Rule-based scoring
+        rule_score = 1.0
+        placeholders = ["[insert", "{placeholder", "TODO", "FIXME"]
+        if any(p.lower() in result_text.lower() for p in placeholders):
+            rule_score -= 0.3
+        
+        word_count = len(result_text.split())
+        if word_count < 20 and len(prompt) > 50:
+            rule_score -= 0.2
+            
+        if len(result_text) < len(prompt) * 1.1 and prompt.lower() in result_text.lower():
+            rule_score -= 0.2
+            
+        rule_score = max(0.0, rule_score)
+
+        # 2. Stability check (if this is a refinement)
+        stability_score = 1.0
+        if prev_result:
+            # Check how much it changed from the previous attempt
+            from app.memory.semantic_index import _tokenise, _jaccard_similarity
+            sim = _jaccard_similarity(_tokenise(result_text), _tokenise(prev_result))
+            stability_score = sim # High similarity = high stability
+            
+        # 3. LLM-based scoring
+        eval_prompt = (
+            f"Task Prompt: {prompt}\n\n"
+            f"Generated Result: {result_text}\n\n"
+            "Evaluate the result (0.0 to 1.0) for:\n"
+            "1. quality_score\n"
+            "2. coherence\n"
+            "3. completeness\n"
+            "4. confidence_score (How certain are you this is correct?)\n\n"
+            "Return ONLY JSON: "
+            '{"quality_score": 0.8, "coherence": 0.9, "completeness": 0.8, "confidence_score": 0.85}'
+        )
+        
+        llm_metrics = {"quality_score": 0.7, "coherence": 0.7, "completeness": 0.7, "confidence_score": 0.7}
+        try:
+            eval_response = ""
+            for chunk in self._service.ollama.generate_response(eval_prompt):
+                eval_response += chunk
+            
+            match = re.search(r"\{.*\}", eval_response, re.DOTALL)
+            if match:
+                llm_metrics = json.loads(match.group(0))
+        except:
+            pass
+            
+        # 4. Multi-signal Confidence Calculation
+        # confidence = 0.4 * evaluation_score + 0.3 * stability_score + 0.3 * rule_score
+        eval_score = llm_metrics.get("quality_score", 0.7)
+        final_confidence = round(0.4 * eval_score + 0.3 * stability_score + 0.3 * rule_score, 2)
+
+        # 5. Hybrid Final Metrics
+        final_metrics = {
+            "quality_score": round(0.6 * eval_score + 0.4 * rule_score, 2),
+            "coherence": llm_metrics.get("coherence", 0.7),
+            "completeness": llm_metrics.get("completeness", 0.7),
+            "confidence_score": final_confidence,
+            "stability_score": stability_score
+        }
+        
+        return final_metrics
+
+    def _synthesize_parallel_results(self, goal: str, results: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """Intelligently merges multiple parallel results using source weighting."""
+        if not results:
+            return {"success": False, "error": "No results to merge"}
+            
+        valid_results = [r for r in results if r.get("success")]
+        if not valid_results:
+            return results[0]
+            
+        # 1. Compute Source Weighting
+        # Trust agents with higher success rates and quality scores
+        weighted_results = []
+        for r in valid_results:
+            agent_data = r.get("agent", {})
+            success_rate = float(agent_data.get("success_rate", 1.0))
+            avg_quality = float(agent_data.get("avg_quality_score", 1.0))
+            weight = (0.5 * success_rate + 0.5 * avg_quality)
+            weighted_results.append((r, weight))
+
+        # 2. Extract agreement and conflicts using LLM
+        results_text = "\n\n".join([f"Agent {i+1} (Weight: {w:.2f}):\n{r.get('result')}" for i, (r, w) in enumerate(weighted_results)])
+        
+        synth_prompt = (
+            f"Goal: {goal}\n\n"
+            f"The following agents provided results with their respective expertise weights:\n{results_text}\n\n"
+            "Synthesize these into a single final output. "
+            "IMPORTANT: Give more weight to agents with higher expertise weights. "
+            "Detect overlaps, resolve contradictions, and provide the most comprehensive version.\n"
+            "Return a JSON object with:\n"
+            "- insights: [list of key shared points]\n"
+            "- conflicts: [list of contradictions and resolution rationale]\n"
+            "- final_output: (the synthesized final text)\n"
+            "- confidence_score: (0.4 * agreement + 0.6 * weighted_evaluation)\n\n"
+            "Return ONLY the JSON."
+        )
+        
+        try:
+            synth_response = ""
+            for chunk in self._service.ollama.generate_response(synth_prompt):
+                synth_response += chunk
+                
+            match = re.search(r"\{.*\}", synth_response, re.DOTALL)
+            if match:
+                data = json.loads(match.group(0))
+                return {
+                    "success": True,
+                    "result": data.get("final_output", ""),
+                    "metrics": {
+                        "insights": data.get("insights", []),
+                        "conflicts": data.get("conflicts", []),
+                        "confidence_score": data.get("confidence_score", 0.8)
+                    }
+                }
+        except:
+            pass
+            
+        return {
+            "success": True,
+            "result": "\n\n---\n\n".join([str(r.get("result", "")) for r in valid_results]),
+            "metrics": {"confidence_score": 0.5, "note": "Fallback merge used"}
+        }
+
+    def _get_semantic_cache_hit(self, agent_id: str, goal: str, context: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Checks cache using real embeddings for semantic similarity."""
+        try:
+            from app.memory.embeddings import embed_text
+            import numpy as np
+            
+            # 1. Exact match check (fast)
+            current_key_base = f"{agent_id}_{goal}"
+            exact_key = f"{current_key_base}_{json.dumps(context)}"
+            if exact_key in self._action_cache:
+                return self._action_cache[exact_key]
+                
+            # 2. Embedding-based Similarity
+            # We only do this if Ollama is likely available (performance precaution)
+            query_emb = np.array(embed_text(goal))
+            
+            for cached_key, result in self._action_cache.items():
+                if not cached_key.startswith(f"{agent_id}_"):
+                    continue
+                    
+                parts = cached_key.split("_", 2)
+                if len(parts) < 2: continue
+                cached_goal = parts[1]
+                
+                cached_emb = np.array(embed_text(cached_goal))
+                
+                # Cosine Similarity
+                norm_a = np.linalg.norm(query_emb)
+                norm_b = np.linalg.norm(cached_emb)
+                if norm_a == 0 or norm_b == 0: continue
+                
+                similarity = np.dot(query_emb, cached_emb) / (norm_a * norm_b)
+                
+                if similarity > 0.95:
+                    print(f"Semantic Cache Hit (Similarity: {similarity:.4f})")
+                    return result
+        except:
+            # Fallback to keyword heuristic if embeddings fail
+            return self._get_fuzzy_cache_fallback(agent_id, goal, context)
+                
+        return None
+
+    def _get_fuzzy_cache_fallback(self, agent_id: str, goal: str, context: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Keyword-based fallback for semantic cache."""
+        for cached_key, result in self._action_cache.items():
+            if not cached_key.startswith(f"{agent_id}_"):
+                continue
+            try:
+                parts = cached_key.split("_", 2)
+                if len(parts) < 2: continue
+                cached_goal = parts[1]
+                
+                words1 = set(goal.lower().split())
+                words2 = set(cached_goal.lower().split())
+                if not words1 or not words2: continue
+                sim = len(words1 & words2) / max(len(words1), len(words2))
+                if sim > 0.95:
+                    return result
+            except:
+                continue
+        return None
 
     def next_event_seq(self, run_id: str) -> Optional[int]:
         rid = str(run_id or "").strip()
@@ -6227,27 +8040,291 @@ class AgentManager:
         except Exception:
             pass
 
-    def run_pipeline(self, coordinator_id: str, agent_ids: List[str], goal: str) -> Dict[str, Any]:
-        summary = ""
+    def generate_workflow_from_goal(self, goal: str) -> Dict[str, Any]:
+        if not goal:
+            return {"success": False, "error": "Goal is required."}
+
+        system_context = self._smart_builder_system_context()
+        try:
+            # 1. Self-Improvement Analysis: Check if we have a similar goal in history
+            optimization_data = self._analyze_past_performance(goal)
+            if optimization_data:
+                system_context += f"\n\nOptimization Insight from Past Runs: {optimization_data}"
+                
+            # Use the best available LLM for planning
+            llm = self._pick_assistant_llm(goal, system_context=system_context)
+            prompt_text = goal
+            llm_system_context = system_context
+            if llm is self.cloud_llm:
+                cloud_payload = self._prepare_cloud_payload(goal, system_context, None)
+                if cloud_payload:
+                    prompt_text = str(cloud_payload.get("prompt") or "").strip() or goal
+                    llm_system_context = cloud_payload.get("system_context")
+                else:
+                    llm = self.local_llm
+            response_text = llm.generate_text(prompt=prompt_text, system_context=llm_system_context)
+            
+            # Use existing parser to find JSON in response
+            commands, _ = self._parse_automation_sequence_json(response_text)
+            
+            # ... (rest of the implementation)
+            if not commands:
+                try:
+                    parsed = json.loads(response_text)
+                    if isinstance(parsed, dict) and "sequence" in parsed:
+                        commands = parsed["sequence"]
+                except:
+                    pass
+
+            if not commands:
+                return {"success": False, "error": "Could not generate a valid workflow sequence."}
+
+            return {"success": True, "sequence": commands, "optimization": optimization_data}
+        except Exception as exc:
+            return {"success": False, "error": str(exc)}
+
+    def _analyze_past_performance(self, goal: str) -> Optional[str]:
+        """Analyzes past runs to find patterns of failure or success for similar goals."""
+        insights = []
+        agents = self._agent_manager.list()
+        for a in agents:
+            # Check short-term memory for low-quality scores on similar goals
+            failures = [m for m in a.short_term_memory if m.get("metrics", {}).get("quality_score", 1.0) < 0.5]
+            if failures:
+                insights.append(f"Agent '{a.name}' struggled with similar goals. Consider adding a 'Critic' step after it.")
+        
+        return " | ".join(insights) if insights else None
+
+    def _smart_builder_system_context(self) -> str:
+        agents = [a.to_dict() for a in self._agent_manager.list()]
+        agent_info = "\n".join([f"- ID: {a['id']}, Name: {a['name']}, Goal: {a['goal']}" for a in agents])
+        return (
+            "You are a workflow architect for an AI agent system.\n"
+            "Your task is to decompose a high-level goal into a sequence of specialized agents.\n"
+            "Available agents:\n"
+            f"{agent_info}\n\n"
+            "CRITICAL: Design workflows as robust 'collaboration loops' where appropriate.\n"
+            "For writing or complex research tasks, use a loop: [Writer/Researcher] -> [Critic] -> [Refiner].\n"
+            "The system can automatically skip 'Critic' or 'Refiner' steps if the initial quality is high enough.\n\n"
+            "Return a JSON object with a 'sequence' key containing an array of steps.\n"
+            "Each step must be an object with:\n"
+            "- agent_id: The ID of the agent to use.\n"
+            "- goal: A specific, clear goal for this agent in this step.\n"
+            "- role: The role (Researcher, Writer, Critic, Refiner, Executor).\n"
+            "- is_conditional: (Boolean) If true, this step only runs if previous step quality < 0.8.\n"
+            "- parallel_group: (Optional String) Steps with the same group name will run in parallel.\n\n"
+            "Example output:\n"
+            "{\n"
+            "  \"sequence\": [\n"
+            "    {\"agent_id\": \"WritingAgent\", \"goal\": \"Research Topic A\", \"role\": \"Researcher\", \"parallel_group\": \"research\"},\n"
+            "    {\"agent_id\": \"WritingAgent\", \"goal\": \"Research Topic B\", \"role\": \"Researcher\", \"parallel_group\": \"research\"},\n"
+            "    {\"agent_id\": \"WritingAgent\", \"goal\": \"Merge findings\", \"role\": \"Writer\"}\n"
+            "  ]\n"
+            "}\n"
+            "Return ONLY the JSON object."
+        )
+
+    def run_graph_workflow_intelligent(self, coordinator_id: str, graph_data: Dict[str, Any], goal: str) -> Dict[str, Any]:
+        """
+        Executes a workflow graph with smart conditions (regex, confidence, LLM evaluation).
+        """
+        nodes = graph_data.get("nodes", [])
+        edges = graph_data.get("edges", [])
+        
+        # Find start nodes (triggers)
+        current_node = next((n for n in nodes if n.get("kind") == "trigger"), None)
+        if not current_node:
+            return {"success": False, "error": "No trigger node found in graph."}
+            
+        last_result = ""
+        execution_count = 0
+        visited = set()
+        
+        while current_node and execution_count < 50:
+            node_id = current_node.get("id")
+            if node_id in visited and current_node.get("kind") != "condition":
+                # Basic loop prevention, though conditions can loop intentionally
+                break
+            visited.add(node_id)
+            
+            kind = current_node.get("kind")
+            if kind == "agent":
+                agent_id = current_node.get("data", {}).get("agent_id")
+                agent_goal = current_node.get("data", {}).get("goal") or goal
+                
+                # Use structured context if available
+                step_prompt = f"Graph Step. Goal: {agent_goal}. Previous Output: {last_result}"
+                res = self.run_agent(agent_id, step_prompt)
+                last_result = str(res.get("result") or res.get("error") or "")
+                execution_count += 1
+                
+            elif kind == "action":
+                # Final action node
+                return {"success": True, "result": last_result, "executed_count": execution_count}
+                
+            # Find next node based on edges and smart conditions
+            out_edges = [e for e in edges if e.get("from") == node_id]
+            next_node_id = None
+            
+            for edge in out_edges:
+                cond = edge.get("condition", "always").lower()
+                val = str(edge.get("value", "")).lower()
+                
+                if cond == "always":
+                    next_node_id = edge.get("to")
+                    break
+                elif cond == "contains" and val in last_result.lower():
+                    next_node_id = edge.get("to")
+                    break
+                elif cond == "not_contains" and val not in last_result.lower():
+                    next_node_id = edge.get("to")
+                    break
+                elif cond == "regex":
+                    try:
+                        if re.search(edge.get("value", ""), last_result, re.IGNORECASE):
+                            next_node_id = edge.get("to")
+                            break
+                    except:
+                        pass
+                elif cond == "llm_eval":
+                    # Smart LLM-based evaluation of the result
+                    eval_prompt = f"Evaluate if the following text satisfies this condition: '{val}'\nText: {last_result}\nRespond with ONLY 'YES' or 'NO'."
+                    eval_res = self.ollama.generate_response(eval_prompt)
+                    if "YES" in eval_res.upper():
+                        next_node_id = edge.get("to")
+                        break
+            
+            if next_node_id:
+                current_node = next((n for n in nodes if n.get("id") == next_node_id), None)
+            else:
+                break
+                
+        return {"success": True, "result": last_result, "executed_count": execution_count}
+
+    def run_pipeline(self, coordinator_id: str, agent_ids: List[str], goal: str, steps_config: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+        pipeline_context = {
+            "overall_goal": goal,
+            "steps": [],
+            "accumulated_results": []
+        }
         pipeline_success = True
-        for idx, aid in enumerate(agent_ids):
-            step_prompt = f"{goal}. Context: {summary}" if summary else goal
-            with self._lock:
-                a = self.get(coordinator_id)
-                if a:
-                    a.console.append({
-                        "timestamp": datetime.now().strftime("%H:%M:%S"),
-                        "level": "INFO",
-                        "event_type": "COORDINATOR_STEP",
-                        "message": f"Dispatching to agent {aid}",
-                        "metadata": {"index": idx},
-                    })
-                    a.console = a.console[-500:]
-            result = self.run_agent(aid, step_prompt)
-            pipeline_success = pipeline_success and bool(result.get("success"))
-            summary = f"{summary} {result.get('result') or ''}".strip()
-        payload = {"success": pipeline_success, "result": summary}
-        return payload
+        
+        if not steps_config:
+            steps_config = [{"agent_id": aid, "goal": goal} for aid in agent_ids]
+
+        import concurrent.futures
+        idx = 0
+        while idx < len(steps_config):
+            # 1. Group parallel steps
+            current_group = []
+            group_name = steps_config[idx].get("parallel_group")
+            
+            if group_name:
+                while idx < len(steps_config) and steps_config[idx].get("parallel_group") == group_name:
+                    current_group.append(steps_config[idx])
+                    idx += 1
+            else:
+                current_group.append(steps_config[idx])
+                idx += 1
+
+            # 2. Execute the group (Parallel or Single)
+            def execute_step(step_data):
+                aid = step_data.get("agent_id")
+                step_goal = step_data.get("goal") or goal
+                
+                # Planned Conditional Skipping
+                if step_data.get("is_conditional") and pipeline_context["steps"]:
+                    prev_metrics = pipeline_context["steps"][-1].get("metrics", {})
+                    # Skip if quality is high OR confidence is high
+                    if prev_metrics.get("quality_score", 1.0) >= 0.8 or prev_metrics.get("confidence_score", 1.0) >= 0.9:
+                        return {"skipped": True, "agent_id": aid}
+
+                # Dynamic Role Injection
+                current_agent = self.get(aid)
+                if current_agent and step_data.get("role"):
+                    current_agent.role = step_data["role"]
+
+                # Build context
+                step_context = {
+                    "step_index": steps_config.index(step_data) + 1,
+                    "pipeline_goal": goal,
+                    "previous_steps": pipeline_context["steps"][-1:] 
+                }
+                
+                # 3. Semantic Cache check
+                cached_result = self._get_semantic_cache_hit(aid, step_goal, step_context)
+                if cached_result:
+                    return cached_result
+                
+                context_json = json.dumps(step_context, indent=2)
+                step_prompt = f"System Instruction: Pipeline step execution.\nGoal: {step_goal}\nStep Context: {context_json}\n\nPlease proceed."
+                result = self.run_agent(aid, step_prompt)
+                
+                # Update cache
+                cache_key = f"{aid}_{step_goal}_{json.dumps(step_context)}"
+                self._action_cache[cache_key] = result
+                return result
+
+            if len(current_group) > 1:
+                # Parallel execution
+                with concurrent.futures.ThreadPoolExecutor(max_workers=len(current_group)) as executor:
+                    futures = [executor.submit(execute_step, s) for s in current_group]
+                    group_results = [f.result() for f in concurrent.futures.as_completed(futures)]
+                
+                # 4. Structured Merge for parallel group
+                merged_result = self._synthesize_parallel_results(goal, group_results)
+                results_to_process = [merged_result]
+            else:
+                # Single execution
+                results_to_process = [execute_step(current_group[0])]
+
+            # 5. Process results + Uncertainty Awareness
+            for result in results_to_process:
+                if result.get("skipped"):
+                    continue
+                    
+                metrics = result.get("metrics", {})
+                
+                # Uncertainty Awareness: Trigger deeper refinement if confidence is low
+                # Convergence Logic: Max attempts and improvement delta
+                refinement_count = 0
+                max_refinements = 2
+                last_score = metrics.get("quality_score", 0.0)
+                
+                while metrics.get("confidence_score", 1.0) < 0.6 and refinement_count < max_refinements:
+                    print(f"Low confidence ({metrics.get('confidence_score')}) detected. Refinement attempt {refinement_count+1}...")
+                    refine_prompt = f"The following result has low confidence. Please refine, verify, and improve: {result.get('result')}"
+                    
+                    prev_result_text = result.get("result")
+                    result = self.run_agent(aid, refine_prompt)
+                    result["is_refinement"] = True
+                    metrics = result.get("metrics", {})
+                    
+                    new_score = metrics.get("quality_score", 0.0)
+                    if (new_score - last_score) < 0.05:
+                        print(f"Refinement converged (delta < 0.05). Stopping.")
+                        break
+                    
+                    last_score = new_score
+                    refinement_count += 1
+
+                success = bool(result.get("success"))
+                pipeline_success = pipeline_success and success
+                
+                res_text = str(result.get("result") or result.get("error") or "").strip()
+                pipeline_context["accumulated_results"].append(res_text)
+                pipeline_context["steps"].append({
+                    "agent_id": result.get("agent", {}).get("id") or "unknown",
+                    "status": "success" if success else "failed",
+                    "result": res_text,
+                    "metrics": metrics
+                })
+
+        return {
+            "success": pipeline_success, 
+            "result": "\n\n".join(pipeline_context["accumulated_results"]),
+            "context": pipeline_context
+        }
 
     # ------------------------------------------------------------------
     # Phase 1: Screen State Context helpers
@@ -6314,10 +8391,10 @@ class AgentManager:
             base_error = str(exc)
 
         try:
-            gemini = GeminiClient()
-            if gemini.api_key:
-                source = "gemini_workaround"
-                response_text = self._generate_workaround_sequence_from_gemini(gemini, clean_prompt)
+            cloud_llm = self.cloud_llm
+            if cloud_llm.is_configured():
+                source = "cloud_workaround"
+                response_text = self._generate_workaround_sequence_from_cloud(cloud_llm, clean_prompt)
                 commands, notes = self._parse_automation_sequence_json(response_text)
                 valid_commands, errors = self._filter_valid_automation_commands(commands)
                 if valid_commands:
@@ -6388,7 +8465,7 @@ class AgentManager:
                 break
         return "".join(chunks).strip()
 
-    def _generate_workaround_sequence_from_gemini(self, client: GeminiClient, prompt: str) -> str:
+    def _generate_workaround_sequence_from_cloud(self, client: AssistantLLM, prompt: str) -> str:
         system_context = self._automation_workaround_system_context()
         if self._assistant_privacy_mode == "strict":
             return ""
@@ -6512,6 +8589,51 @@ class AgentManager:
             return self.cloud_llm.model
         return self.local_llm.model
 
+    def _assistant_execution_info(
+        self,
+        *,
+        selected_llm: Optional[Any] = None,
+        kind: Optional[str] = None,
+        detail: Optional[str] = None,
+    ) -> Dict[str, str]:
+        resolved_kind = str(kind or "").strip().lower()
+        if not resolved_kind:
+            if selected_llm is self.cloud_llm:
+                resolved_kind = "cloud"
+            elif selected_llm is self.local_llm:
+                resolved_kind = "local"
+            else:
+                resolved_kind = "local"
+
+        label_map = {
+            "local": "LOCAL",
+            "cloud": "CLOUD",
+            "tool": "TOOL",
+            "automation": "TOOL",
+            "heuristic": "LOCAL",
+        }
+        resolved_label = label_map.get(resolved_kind, resolved_kind.upper() or "LOCAL")
+        provider = ""
+        model = ""
+        if selected_llm is not None:
+            provider = str(getattr(selected_llm, "provider", "") or "").strip()
+            model = str(getattr(selected_llm, "model", "") or "").strip()
+        detail_text = str(detail or "").strip()
+        if not detail_text:
+            if model and provider:
+                detail_text = f"{provider}:{model}"
+            elif model:
+                detail_text = model
+            elif provider:
+                detail_text = provider
+        return {
+            "kind": resolved_kind,
+            "label": resolved_label,
+            "provider": provider,
+            "model": model,
+            "detail": detail_text,
+        }
+
     def _pick_assistant_llm(
         self,
         prompt: str,
@@ -6523,9 +8645,9 @@ class AgentManager:
             return self.cloud_llm if self.cloud_llm.is_configured() else self.local_llm
         if mode == "local":
             return self.local_llm
-        prompt_text = (prompt or "").lower()
-        if self._is_sensitive_prompt(prompt_text):
+        if self._assistant_privacy_mode == "strict":
             return self.local_llm
+        prompt_text = (prompt or "").lower()
         if not self.cloud_llm.is_configured():
             return self.local_llm
         if self._is_cloud_preferred_prompt(prompt_text):
@@ -6571,6 +8693,15 @@ class AgentManager:
     def _is_cloud_preferred_prompt(self, prompt: str) -> bool:
         if not prompt:
             return False
+        lowered = (prompt or "").lower()
+        if (
+            re.search(r"\b\d+\s*[- ]?(?:page|pages|word|words)\b", lowered)
+            and any(term in lowered for term in ("essay", "paper", "report", "article", "thesis", "dissertation", "literature review"))
+        ):
+            return True
+        if any(term in lowered for term in ("essay", "paper", "report", "article", "thesis", "dissertation", "literature review")):
+            if any(term in lowered for term in ("write", "draft", "compose", "generate", "prepare", "create", "all aspects", "comprehensive", "in-depth", "detailed", "full", "complete")):
+                return True
         cloud_terms = (
             "latest",
             "current",
@@ -6606,8 +8737,19 @@ class AgentManager:
             "multi step",
             "logical thinking",
             "refactor",
+            "essay",
+            "research paper",
+            "thesis",
+            "dissertation",
+            "literature review",
         )
-        return any(term in prompt for term in terms)
+        if any(term in prompt for term in terms):
+            return True
+        lowered = (prompt or "").lower()
+        return bool(
+            re.search(r"\b\d+\s*[- ]?(?:page|pages|word|words)\b", lowered)
+            and any(term in lowered for term in ("essay", "paper", "report", "article"))
+        )
 
     def _should_route_to_cloud(
         self,
@@ -6667,6 +8809,13 @@ class AgentManager:
         score = 0.0
         if any(term in text for term in ("analyze", "compare", "design architecture")):
             score += 2.0
+        if (
+            re.search(r"\b\d+\s*[- ]?(?:page|pages|word|words)\b", text)
+            and any(term in text for term in ("essay", "paper", "report", "article", "thesis", "dissertation"))
+        ):
+            score += 2.0
+        elif any(term in text for term in ("essay", "paper", "report", "article", "thesis", "dissertation", "literature review")):
+            score += 1.5
         if any(term in text for term in ("code generation", "generate code", "write code", "refactor")):
             score += 2.0
         if any(term in text for term in ("multi-step", "multi step", "plan", "planning")):
@@ -6702,9 +8851,31 @@ class AgentManager:
     ) -> str:
         if not text:
             return text
-        redacted, repl = map_placeholders(text, store)
+        try:
+            redacted, repl = map_placeholders(text, store)
+        except Exception:
+            redacted, repl = text, {}
         if repl:
             replacements.update(repl)
+        counters: Dict[str, int] = {}
+        patterns = (
+            ("EMAIL", r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
+            ("PHONE", r"\b\+?\d[\d\s().-]{7,}\b"),
+            ("SSN", r"\b\d{3}-\d{2}-\d{4}\b"),
+            ("ID", r"\b\d{13,19}\b"),
+        )
+        for label, pattern in patterns:
+            def _replace(match: re.Match[str], kind: str = label) -> str:
+                entity = match.group(0)
+                existing = replacements.get(entity)
+                if existing:
+                    return existing
+                counters[kind] = counters.get(kind, 0) + 1
+                placeholder = f"<<{kind}_{counters[kind]}>>"
+                replacements[entity] = placeholder
+                return placeholder
+
+            redacted = re.sub(pattern, _replace, redacted)
         return redacted
 
     def _redact_history_for_cloud(
@@ -6753,17 +8924,22 @@ class AgentManager:
         store: Optional[IdentityStore] = None,
     ) -> Tuple[str, bool, List[str], Dict[str, str]]:
         store = store or IdentityStore(username=self._assistant_memory_user)
-        base_redacted, replacements = map_placeholders(prompt, store)
+        try:
+            base_redacted, replacements = map_placeholders(prompt, store)
+        except Exception:
+            base_redacted, replacements = str(prompt or ""), {}
         privacy = compute_privacy(prompt)
         risk_labels = sorted({m.get("label") for m in privacy.get("matched", []) if m.get("label")})
-        allow_cloud = not self._is_privacy_risk(prompt)
+        allow_cloud = self._assistant_privacy_mode != "strict"
         if re.search(r"\b(do not|don't|never)\s+(share|send|upload)\b.*\b(cloud|external|remote)\b", (prompt or "").lower()):
             allow_cloud = False
         system_context = (
-            "You are a privacy translation layer. Rewrite the request to remove personal or sensitive data. "
-            "Preserve intent and necessary technical details. Keep any existing placeholders (e.g., <<EMAIL_1>>). "
-            "Return ONLY JSON with keys: redacted_prompt (string), allow_cloud (boolean), risk_labels (array). "
-            "If unsure about safety, set allow_cloud=false."
+            "You are a privacy translation layer. Rewrite the request into a cloud-safe form. "
+            "Aggressively anonymize names, contact details, locations, identifiers, medical specifics, and personal history into abstract placeholders. "
+            "Preserve the user's intent and the useful technical or clinical meaning. Keep any existing placeholders (e.g., <<EMAIL_1>>). "
+            "Set allow_cloud=true whenever the request can be safely anonymized for remote processing. "
+            "Set allow_cloud=false only when the user explicitly forbids cloud use or the meaning depends on raw identifiers that cannot be removed. "
+            "Return ONLY JSON with keys: redacted_prompt (string), allow_cloud (boolean), risk_labels (array)."
         )
         try:
             chunks: List[str] = []
@@ -6800,7 +8976,8 @@ class AgentManager:
                 base_redacted = redacted_prompt
         except Exception:
             pass
-        if self._is_privacy_risk(prompt):
+        base_redacted = self._redact_text_for_cloud(base_redacted, store, replacements).strip()
+        if not base_redacted:
             allow_cloud = False
         return base_redacted, allow_cloud, risk_labels, replacements
 
@@ -6924,7 +9101,7 @@ class AgentManager:
             return "", False, {}
         return redacted, bool(allow_cloud), replacements
 
-    def _generate_automation_from_gemini(self, client: GeminiClient, prompt: str) -> str:
+    def _generate_automation_from_cloud(self, client: AssistantLLM, prompt: str) -> str:
         system_context = self._automation_llm_system_context()
         if self._assistant_privacy_mode == "strict":
             return ""
@@ -8507,3 +10684,42 @@ Return ONLY the JSON, no explanation.'''
 
         self._append_activity("Electron bridge service shutdown complete.")
         return {"closed": True}
+        
+
+_SECRETARY_AGENTMANAGER_COMPAT_METHODS = (
+    "_adapt_persona_from_automation_payload",
+    "_assistant_llm_label",
+    "_assistant_model_label",
+    "_augment_automation_command_from_prompt",
+    "_automation_clarifications",
+    "_automation_llm_system_context",
+    "_automation_workaround_system_context",
+    "_complexity_score",
+    "_context_pressure",
+    "_filter_valid_automation_commands",
+    "_generate_automation_from_gemini",
+    "_generate_automation_from_ollama",
+    "_generate_workaround_sequence_from_gemini",
+    "_generate_workaround_sequence_from_ollama",
+    "_is_cloud_preferred_prompt",
+    "_is_complex_task",
+    "_is_known_app",
+    "_llm_parse_music_command",
+    "_maybe_learn_template",
+    "_normalize_app_name",
+    "_normalize_prompt_for_automation",
+    "_parse_env_float",
+    "_parse_env_int",
+    "_parse_automation_json",
+    "_parse_automation_sequence_json",
+    "_pick_assistant_llm",
+    "_run_document_analysis",
+    "_run_system_control",
+    "_run_web_search",
+    "_should_route_to_cloud",
+    "_validate_automation_command",
+)
+
+for _method_name in _SECRETARY_AGENTMANAGER_COMPAT_METHODS:
+    if _method_name not in SecretaryService.__dict__ and _method_name in AgentManager.__dict__:
+        setattr(SecretaryService, _method_name, AgentManager.__dict__[_method_name])

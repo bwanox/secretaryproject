@@ -1,6 +1,7 @@
 import os
 import threading
-from typing import Any, Dict, Generator, List, Optional
+from dataclasses import dataclass, field
+from typing import Any, Dict, Generator, List, Optional, Union
 
 try:
     import requests  # type: ignore
@@ -142,6 +143,28 @@ class GenerationInterrupted(Exception):
     """Raised when generation is cancelled by the caller."""
 
 
+@dataclass
+class ToolCallResponse:
+    """Returned when the model responds with tool_calls instead of text."""
+    tool_calls: List[Dict[str, Any]] = field(default_factory=list)
+    content: str = ""
+    model: str = ""
+    done: bool = True
+
+    @property
+    def has_tool_calls(self) -> bool:
+        return bool(self.tool_calls)
+
+    def tool_names(self) -> List[str]:
+        names = []
+        for call in self.tool_calls:
+            func = call.get("function", {})
+            name = func.get("name", "")
+            if name:
+                names.append(name)
+        return names
+
+
 class OllamaClient:
     def __init__(
         self,
@@ -248,6 +271,84 @@ class OllamaClient:
             except Exception:
                 pass
 
+    def generate_with_tools(
+        self,
+        prompt: str,
+        tools: List[Dict[str, Any]],
+        system_context: Optional[str] = None,
+        history: Optional[List[Dict[str, Any]]] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Union[ToolCallResponse, str]:
+        """
+        Send a prompt with tool definitions. Returns ToolCallResponse if the
+        model wants to call tools, or a plain text string otherwise.
+
+        Tool calling with Ollama works best non-streaming (stream=false),
+        so this method does a synchronous request.
+        """
+        url = f"{self.base_url.rstrip('/')}/api/chat"
+        messages: List[Dict[str, Any]] = []
+        if system_context:
+            messages.append({"role": "system", "content": system_context})
+        if history:
+            for item in history:
+                role = str(item.get("role", "")).strip()
+                content = str(item.get("content", "")).strip()
+                if role in ("user", "assistant", "system", "tool") and content:
+                    msg: Dict[str, Any] = {"role": role, "content": content}
+                    # Preserve tool_calls and tool_name for multi-turn tool use
+                    if "tool_calls" in item:
+                        msg["tool_calls"] = item["tool_calls"]
+                    if "tool_name" in item:
+                        msg["tool_name"] = item["tool_name"]
+                    messages.append(msg)
+        messages.append({"role": "user", "content": prompt})
+
+        payload: Dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "stream": False,
+            "tools": tools,
+            "keep_alive": self.keep_alive,
+        }
+        if self.generation_options:
+            payload["options"] = self.generation_options
+
+        if cancel_event is not None and cancel_event.is_set():
+            raise GenerationInterrupted("Generation was interrupted.")
+
+        try:
+            response = requests.post(
+                url, json=payload, timeout=self.timeout,
+            )
+            response.raise_for_status()
+        except requests.HTTPError as exc:
+            detail = ""
+            try:
+                body = response.json() if response.content else {}
+                if isinstance(body, dict):
+                    detail = str(body.get("error", "")).strip()
+            except Exception:
+                detail = ""
+            if detail:
+                raise requests.HTTPError(
+                    f"{exc}. Ollama detail: {detail[:400]}",
+                ) from exc
+            raise
+
+        body = response.json()
+        message = body.get("message") or {}
+        tool_calls = message.get("tool_calls") or []
+        content = str(message.get("content", "")).strip()
+
+        if tool_calls:
+            return ToolCallResponse(
+                tool_calls=tool_calls,
+                content=content,
+                model=self.model,
+            )
+        return content
+
     def generate_response(
         self,
         prompt: str,
@@ -255,6 +356,7 @@ class OllamaClient:
         history: Optional[List[Dict[str, str]]] = None,
         cancel_event: Optional[threading.Event] = None,
         format: Optional[str] = None,
+        tools: Optional[List[Dict[str, Any]]] = None,
     ) -> Generator[str, None, None]:
         url = f"{self.base_url.rstrip('/')}/api/chat"
         messages: List[Dict[str, str]] = []
@@ -276,6 +378,8 @@ class OllamaClient:
         }
         if format:
             payload["format"] = format
+        if tools:
+            payload["tools"] = tools
         if self.generation_options:
             payload["options"] = self.generation_options
 
@@ -321,6 +425,13 @@ class OllamaClient:
                         continue
                     data = requests.models.complexjson.loads(line)
                     message = data.get("message") or {}
+                    # Check for tool_calls in streaming mode
+                    tool_calls = message.get("tool_calls")
+                    if tool_calls:
+                        # Yield a special JSON sentinel so callers can detect tool calls
+                        import json as _json_mod
+                        yield "\n__TOOL_CALLS__" + _json_mod.dumps(tool_calls)
+                        break
                     content = message.get("content")
                     if content:
                         yield content
@@ -377,6 +488,62 @@ class GeminiClient:
         return "".join(text_parts).strip()
 
 
+class OpenAIClient:
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        model: Optional[str] = None,
+        timeout: int = 60,
+    ) -> None:
+        self.api_key = api_key or os.getenv("OPENAI_API_KEY", "").strip()
+        self.model = model or os.getenv("OPENAI_MODEL", "gpt-4o").strip() or "gpt-4o"
+        self.timeout = timeout
+
+    def generate_text(self, prompt: str, system_context: Optional[str] = None, history: Optional[List[Dict[str, str]]] = None) -> str:
+        if not self.api_key:
+            raise RuntimeError("OPENAI_API_KEY is not configured.")
+        url = "https://api.openai.com/v1/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+        messages = []
+        if system_context:
+            messages.append({"role": "system", "content": system_context})
+        if history:
+            for item in history:
+                role = str(item.get("role", "")).strip().lower()
+                content = str(item.get("content", "")).strip()
+                if role in ("user", "assistant", "system") and content:
+                    messages.append({"role": role, "content": content})
+        messages.append({"role": "user", "content": prompt})
+        payload = {
+            "model": self.model,
+            "messages": messages,
+        }
+        try:
+            response = requests.post(url, json=payload, headers=headers, timeout=self.timeout)
+            response.raise_for_status()
+        except Exception as exc:
+            # Handle specific OpenAI errors
+            if hasattr(exc, "response") and exc.response is not None:
+                status_code = getattr(exc.response, "status_code", 0)
+                if status_code == 429:
+                    raise RuntimeError(
+                        "OpenAI Rate Limit Exceeded (429). This often happens with very large requests (like a 20-page essay) "
+                        "or if your account tier has low limits. Try a shorter prompt or check your OpenAI account usage/tier."
+                    ) from exc
+                if status_code == 401:
+                    raise RuntimeError("OpenAI API Key is invalid or expired (401). Please check your key.") from exc
+            raise
+
+        body = response.json()
+        choices = body.get("choices") or []
+        if not choices:
+            return ""
+        return choices[0].get("message", {}).get("content", "").strip()
+
+
 class AssistantLLM:
     def __init__(self, provider: Optional[str] = None) -> None:
         resolved = (provider or os.getenv("ASSISTANT_LLM_PROVIDER", "ollama")).strip().lower()
@@ -385,8 +552,12 @@ class AssistantLLM:
             self.client = GeminiClient()
             self.base_url = "gemini"
             self.model = self.client.model
+        elif self.provider == "openai":
+            self.client = OpenAIClient()
+            self.base_url = "openai"
+            self.model = self.client.model
         else:
-            self.client = OllamaClient(timeout=120)
+            self.client = OllamaClient(timeout=300)
             self.base_url = self.client.base_url
             self.model = self.client.model
 
@@ -400,20 +571,69 @@ class AssistantLLM:
         system_context: Optional[str] = None,
         history: Optional[List[Dict[str, str]]] = None,
         cancel_event: Optional[threading.Event] = None,
+        fallback_to_local: bool = True,
     ) -> Generator[str, None, None]:
-        if self.provider == "gemini":
-            response_text = self.client.generate_text(prompt=prompt, system_context=system_context)
-            if response_text:
-                yield response_text
-            return
-        yield from self.client.generate_response(
-            prompt=prompt,
-            system_context=system_context,
-            history=history,
-            cancel_event=cancel_event,
-        )
+        try:
+            if self.provider == "gemini":
+                response_text = self.client.generate_text(prompt=prompt, system_context=system_context)
+                if response_text:
+                    yield response_text
+                return
+            if self.provider == "openai":
+                response_text = self.client.generate_text(prompt=prompt, system_context=system_context, history=history)
+                if response_text:
+                    yield response_text
+                return
+            yield from self.client.generate_response(
+                prompt=prompt,
+                system_context=system_context,
+                history=history,
+                cancel_event=cancel_event,
+            )
+        except Exception as exc:
+            # If cloud provider fails and fallback is enabled, try local Ollama
+            if fallback_to_local and self.provider in ("openai", "gemini"):
+                print(f"[AssistantLLM] Cloud provider {self.provider} failed: {exc}. Falling back to local Ollama.")
+                local_client = OllamaClient(timeout=120)
+                yield from local_client.generate_response(
+                    prompt=prompt,
+                    system_context=system_context,
+                    history=history,
+                    cancel_event=cancel_event,
+                )
+            else:
+                raise
+
+    def generate_text(self, prompt: str, system_context: Optional[str] = None, history: Optional[List[Dict[str, str]]] = None, fallback_to_local: bool = True) -> str:
+        """Helper to get full response text as a single string."""
+        try:
+            if hasattr(self.client, "generate_text"):
+                if self.provider == "openai":
+                    return self.client.generate_text(prompt=prompt, system_context=system_context, history=history)
+                return self.client.generate_text(prompt=prompt, system_context=system_context)
+            
+            # Fallback for clients that only support streaming
+            chunks = []
+            for chunk in self.generate_response(prompt=prompt, system_context=system_context, history=history, fallback_to_local=False):
+                chunks.append(chunk)
+            return "".join(chunks).strip()
+        except Exception as exc:
+            if fallback_to_local and self.provider in ("openai", "gemini"):
+                print(f"[AssistantLLM] Cloud provider {self.provider} failed: {exc}. Falling back to local Ollama.")
+                local_client = OllamaClient(timeout=120)
+                chunks = []
+                for chunk in local_client.generate_response(
+                    prompt=prompt,
+                    system_context=system_context,
+                    history=history,
+                ):
+                    chunks.append(chunk)
+                return "".join(chunks).strip()
+            raise
 
     def is_configured(self) -> bool:
-        if self.provider != "gemini":
-            return True
-        return bool(getattr(self.client, "api_key", "").strip())
+        if self.provider == "gemini":
+            return bool(getattr(self.client, "api_key", "").strip())
+        if self.provider == "openai":
+            return bool(getattr(self.client, "api_key", "").strip())
+        return True

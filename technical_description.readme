@@ -193,13 +193,13 @@ This layer implements the core **“router”**: when a user says something, it 
 ### 5.1 LLM Client Abstraction
 
 - **File**: `app/llm_client.py`
-- Abstracts away direct HTTP calls to Ollama (and optional Gemini).
+- Abstracts away direct HTTP calls to Ollama (and optional OpenAI/Gemini).
 
 Capabilities:
 - Sends prompts to the **local Ollama API**, including:
   - `format="json"` for JSON-mode.
   - Model selection (e.g. Llama 3, Mistral, CodeLlama).
-- Fallback to **Gemini** when configured (cloud LLM).
+- Fallback to **OpenAI/Gemini** when configured (cloud LLM).
 - Exposes a uniform API to the rest of the system (chat, classification, planning, embeddings, vision).
 
 ### 5.2 3-Lane Memory Architecture

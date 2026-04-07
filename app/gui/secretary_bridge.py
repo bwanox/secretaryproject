@@ -42,6 +42,15 @@ class SecretaryBridge:
             "assistant_memory_session_start": self._handle_assistant_memory_session_start,
             "assistant_memory_session_continue": self._handle_assistant_memory_session_continue,
             "assistant_memory_session_end": self._handle_assistant_memory_session_end,
+            "assistant_memory_reinforce": self._handle_assistant_memory_reinforce,
+            "assistant_memory_weaken": self._handle_assistant_memory_weaken,
+            "assistant_memory_mark_outdated": self._handle_assistant_memory_mark_outdated,
+            "assistant_memory_reflect": self._handle_assistant_memory_reflect,
+            "assistant_memory_active_insights": self._handle_assistant_memory_active_insights,
+            "assistant_memory_prediction": self._handle_assistant_memory_prediction,
+            "assistant_memory_update_state": self._handle_assistant_memory_update_state,
+            "assistant_memory_inner_dialogue": self._handle_assistant_memory_inner_dialogue,
+            "assistant_memory_decay": self._handle_assistant_memory_decay,
             "assistant_list_project_entries": self._handle_assistant_list_project_entries,
             "onboarding_get_profile": self._handle_onboarding_get_profile,
             "onboarding_save_profile": self._handle_onboarding_save_profile,
@@ -69,6 +78,8 @@ class SecretaryBridge:
             "agent_run_cancel": self._handle_agent_run_cancel,
             "agent_plan": self._handle_agent_plan,
             "agent_enqueue": self._handle_agent_enqueue,
+            "agent_generate_workflow": self._handle_agent_generate_workflow,
+            "agent_run_graph": self._handle_agent_run_graph,
             "agent_run_pipeline": self._handle_agent_run_pipeline,
             "set_voice_options": self._handle_set_voice_options,
             "persona_load": self._handle_persona_load,
@@ -260,6 +271,46 @@ class SecretaryBridge:
         if not session_id:
             raise ValueError("session_id is required")
         return self.service.end_memory_session(session_id=session_id)
+
+    def _handle_assistant_memory_reinforce(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        memory_id = str(params.get("memory_id", "")).strip()
+        if not memory_id:
+            raise ValueError("memory_id is required")
+        return self.service._memory_service.reinforce_memory(memory_id=memory_id)
+
+    def _handle_assistant_memory_weaken(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        memory_id = str(params.get("memory_id", "")).strip()
+        if not memory_id:
+            raise ValueError("memory_id is required")
+        return self.service._memory_service.weaken_memory(memory_id=memory_id)
+
+    def _handle_assistant_memory_mark_outdated(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        memory_id = str(params.get("memory_id", "")).strip()
+        if not memory_id:
+            raise ValueError("memory_id is required")
+        return self.service._memory_service.mark_outdated(memory_id=memory_id)
+
+    def _handle_assistant_memory_reflect(self, _params: Dict[str, Any]) -> Dict[str, Any]:
+        return self.service._memory_service.reflect_on_memory()
+
+    def _handle_assistant_memory_active_insights(self, _params: Dict[str, Any]) -> Dict[str, Any]:
+        return self.service._memory_service.get_active_insights()
+
+    def _handle_assistant_memory_prediction(self, _params: Dict[str, Any]) -> Dict[str, Any]:
+        return self.service._memory_service.generate_predictions()
+
+    def _handle_assistant_memory_update_state(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        return self.service._memory_service.update_user_state(
+            mentally=params.get("mentally", "balanced"),
+            emotionally=params.get("emotionally", "neutral"),
+            physically=params.get("physically", "neutral")
+        )
+
+    def _handle_assistant_memory_inner_dialogue(self, _params: Dict[str, Any]) -> Dict[str, Any]:
+        return self.service._memory_service.get_inner_dialogue()
+
+    def _handle_assistant_memory_decay(self, _params: Dict[str, Any]) -> Dict[str, Any]:
+        return self.service._memory_service.apply_decay()
 
     def _handle_assistant_list_project_entries(self, params: Dict[str, Any]) -> Dict[str, Any]:
         return self.service.list_project_entries(
@@ -487,6 +538,22 @@ class SecretaryBridge:
                 rep = None
         self.service._agent_manager.enqueue_task(agent_id, prompt, priority=priority, max_retries=max_retries, run_at=ra, repeat_interval_sec=rep)
         return {"enqueued": True}
+
+    def _handle_agent_generate_workflow(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        goal = str(params.get("goal", "")).strip()
+        if not goal:
+            raise ValueError("goal is required")
+        return self.service.generate_workflow_from_goal(goal)
+
+    def _handle_agent_run_graph(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        coordinator_id = str(params.get("coordinator_id", "")).strip()
+        graph_data = params.get("graph_data", {})
+        goal = str(params.get("goal", "")).strip()
+        if not coordinator_id:
+            raise ValueError("coordinator_id is required")
+        if not graph_data:
+            raise ValueError("graph_data is required")
+        return self.service.run_graph_workflow_intelligent(coordinator_id, graph_data, goal)
 
     def _handle_agent_run_pipeline(self, params: Dict[str, Any]) -> Dict[str, Any]:
         coordinator_id = str(params.get("coordinator_id", "")).strip()

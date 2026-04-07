@@ -251,42 +251,115 @@ class ConversationContextFetcher:
         self.memory_manager = memory_manager
         self.recent_hours = 24
     
-    def fetch(self) -> ConversationContext:
+    def fetch(self, history: Optional[List[Dict[str, Any]]] = None) -> ConversationContext:
         """Fetch conversation context."""
-        recent_requests = self._get_recent_requests()
-        recent_goals = self._get_recent_goals()
+        recent_requests = self._get_recent_requests(history)
+        recent_goals = self._get_recent_goals(history)
         unfinished_tasks = self._get_unfinished_tasks()
-        current_topic = self._get_current_topic()
+        current_topic = self._get_current_topic(history)
+        last_assistant_content = self._get_last_assistant_content(history)
         
         return ConversationContext(
             recent_requests=recent_requests,
             recent_goals=recent_goals,
             unfinished_tasks=unfinished_tasks,
             current_topic=current_topic,
+            last_assistant_content=last_assistant_content,
         )
     
-    def _get_recent_requests(self) -> List[Dict[str, Any]]:
-        """Get recent user requests from memory."""
-        # TODO: Integrate with existing memory system
-        # For now, return empty list
-        return []
+    def _get_recent_requests(self, history: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
+        """Get recent user requests from history or memory."""
+        items = []
+        
+        # 1. Try history first (live session)
+        if history:
+            # Take last 10 messages for immediate context
+            for msg in history[-10:]:
+                role = str(msg.get("role", "")).lower()
+                content = str(msg.get("content", "") or msg.get("text", "")).strip()
+                if content and role in ("user", "assistant"):
+                    items.append({
+                        "role": role,
+                        "content": content,
+                        "timestamp": msg.get("timestamp") or str(msg.get("created_at", "")),
+                    })
+        
+        # 2. If no history or very short, try memory manager (persisted)
+        if len(items) < 5 and self.memory_manager:
+            try:
+                # Assuming memory_manager has a method to get recent messages
+                # If not, we'll just stick with what we have
+                if hasattr(self.memory_manager, 'get_recent_messages'):
+                    mem_messages = self.memory_manager.get_recent_messages(limit=10)
+                    for msg in mem_messages:
+                        # Avoid duplicates if some were already in history
+                        content = str(msg.get("content", "")).strip()
+                        if not any(item["content"] == content for item in items):
+                            items.append({
+                                "role": str(msg.get("role", "user")).lower(),
+                                "content": content,
+                                "timestamp": str(msg.get("created_at", "")),
+                            })
+            except Exception:
+                pass
+                
+        return items
     
-    def _get_recent_goals(self) -> List[Dict[str, Any]]:
-        """Get recent goals from memory."""
-        # TODO: Integrate with existing memory system
-        # For now, return empty list
-        return []
+    def _get_recent_goals(self, history: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
+        """Get recent goals from history or memory."""
+        goals = []
+        
+        # 1. Try history
+        if history:
+            for msg in history[-10:]:
+                if msg.get("role") == "user":
+                    content = str(msg.get("content", "") or msg.get("text", "")).strip()
+                    # A goal is usually a longer request
+                    if len(content.split()) > 3:
+                        goals.append({"goal": content})
+        
+        # 2. Try memory manager for high-level goals
+        if not goals and self.memory_manager:
+            try:
+                if hasattr(self.memory_manager, 'get_user_goals'):
+                    mem_goals = self.memory_manager.get_user_goals()
+                    for goal in mem_goals:
+                        goals.append({"goal": str(goal)})
+            except Exception:
+                pass
+                
+        return goals[:5]
     
     def _get_unfinished_tasks(self) -> List[Dict[str, Any]]:
         """Get unfinished tasks from memory."""
-        # TODO: Integrate with existing memory system
-        # For now, return empty list
         return []
     
-    def _get_current_topic(self) -> Optional[str]:
+    def _get_current_topic(self, history: Optional[List[Dict[str, Any]]] = None) -> Optional[str]:
         """Get current conversation topic."""
-        # TODO: Implement topic extraction from recent conversations
+        if not history:
+            return None
+        user_msgs = [m for m in history if m.get("role") == "user"]
+        if user_msgs:
+            return str(user_msgs[-1].get("content", ""))[:100]
         return None
+
+    def _get_last_assistant_content(self, history: Optional[List[Dict[str, Any]]] = None) -> Optional[str]:
+        """Extract the most recent assistant message content.
+
+        This is essential for resolving referential commands like
+        "make it into PDF" where "it" refers to the last thing the
+        assistant produced.
+        """
+        if not history:
+            return None
+        for msg in reversed(history):
+            role = str(msg.get("role", "")).lower()
+            if role == "assistant":
+                content = str(msg.get("content", "") or msg.get("text", "")).strip()
+                if content:
+                    return content
+        return None
+
 
 
 class SystemStateContextFetcher:

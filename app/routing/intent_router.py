@@ -148,6 +148,13 @@ class IntentRouter:
                 (r".*type.*text.*", "ui_type", "desktop"),
                 (r".*press.*key.*", "ui_keyboard", "desktop"),
                 (r".*wait.*for.*text.*", "ui_wait", "desktop"),
+                
+                # Document generation (bypass agent planning, use local skills)
+                (r".*make.*pdf.*", "generate_pdf", "skill"),
+                (r".*create.*pdf.*", "generate_pdf", "skill"),
+                (r".*export.*pdf.*", "generate_pdf", "skill"),
+                (r".*write.*report.*", "write_report", "skill"),
+                (r".*create.*document.*", "write_report", "skill"),
             ],
             
             IntentType.BROWSER: [
@@ -228,7 +235,8 @@ class IntentRouter:
             IntentType.AUTOMATION: [
                 ("organize", 3), ("move", 2), ("click", 2), ("type", 2), 
                 ("open", 1), ("close", 1), ("app", 2), ("file", 2),
-                ("desktop", 2), ("window", 1), ("button", 2)
+                ("desktop", 2), ("window", 1), ("button", 2),
+                ("pdf", 4), ("report", 3), ("document", 2), ("export", 2)
             ],
             IntentType.BROWSER: [
                 ("website", 3), ("url", 2), ("browser", 2), ("google", 2),
@@ -389,6 +397,21 @@ class IntentRouter:
                 "action": "click_text",
                 "params": {"text": target_text}
             })
+            
+        elif any(kw in user_input.lower() for kw in ("pdf", "report", "document", "export")):
+            # Document generation task - Route directly to Python skill to bypass browser/agent
+            title = self._generate_sub_intent(intent, user_input).replace("_", " ").title()
+            # If the user specifically said chat to pdf:
+            if "chat" in user_input.lower() and "pdf" in user_input.lower():
+                actions.append({
+                    "action": "export_chat_to_pdf",
+                    "params": {"title": title}
+                })
+            else:
+                actions.append({
+                    "action": "write_report",
+                    "params": {"title": "Generated Document", "text": user_input, "format": "pdf" if "pdf" in user_input.lower() else "md"}
+                })
         
         else:
             # Generic automation - use TaskAgent

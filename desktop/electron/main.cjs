@@ -2,7 +2,7 @@ const fs = require("fs");
 const path = require("path");
 const readline = require("readline");
 const { spawn } = require("child_process");
-const { app, BrowserWindow, ipcMain, shell, screen } = require("electron");
+const { app, BrowserWindow, dialog, ipcMain, shell, screen } = require("electron");
 
 app.disableHardwareAcceleration();
 app.commandLine.appendSwitch("disable-gpu");
@@ -189,10 +189,16 @@ function sendBridgeRequest(method, params = {}) {
   };
 
   return new Promise((resolve, reject) => {
+    // Large generation tasks can take a long time (e.g. 20-page essay).
+    // We set a very generous timeout for bridge requests.
+    const timeoutMs = method === "ask_secretary" || method.includes("agent_run") 
+      ? 60 * 60 * 1000 // 1 hour
+      : 15 * 60 * 1000; // 15 minutes for everything else
+
     const timeout = setTimeout(() => {
       pendingRequests.delete(id);
       reject(new Error(`Bridge request timed out: ${method}`));
-    }, 10 * 60 * 1000);
+    }, timeoutMs);
 
     pendingRequests.set(id, { resolve, reject, timeout });
 
@@ -384,6 +390,28 @@ ipcMain.handle("secretary:openExternal", async (_event, payload) => {
   }
   await shell.openExternal(url);
   return { opened: true };
+});
+
+ipcMain.handle("secretary:pickLocalPath", async (event, payload) => {
+  const kind = String(payload?.kind || "file").trim().toLowerCase();
+  const properties = [];
+  if (kind === "directory" || kind === "dir" || kind === "folder") {
+    properties.push("openDirectory");
+  } else {
+    properties.push("openFile");
+  }
+
+  const browserWindow = BrowserWindow.fromWebContents(event.sender) || mainWindow || undefined;
+  const result = await dialog.showOpenDialog(browserWindow, {
+    title: kind === "directory" || kind === "dir" || kind === "folder" ? "Select folder" : "Select file",
+    properties,
+  });
+
+  return {
+    canceled: Boolean(result.canceled),
+    path: Array.isArray(result.filePaths) && result.filePaths.length > 0 ? result.filePaths[0] : "",
+    paths: Array.isArray(result.filePaths) ? result.filePaths : [],
+  };
 });
 
 ipcMain.handle("secretary:isAppFocused", async () => {

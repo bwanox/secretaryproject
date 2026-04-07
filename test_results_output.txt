@@ -1,13 +1,12 @@
-PASS syntax app/automation/screen_state.py
-PASS syntax app/automation/task_agent.py
-PASS syntax app/gui/secretary_service.py
-PASS import screen_state
-PASS import task_agent
-PASS ScreenState
-PASS is_complex_task
-PASS dedup
-PASS phrase_grouping
-PASS dispatcher_translation
-PASS procedure_extraction
-PASS live_capture app='TRAE'
-TOTAL: 12 passed, 0 failed, 0 skipped
+PASS: syntax app/automation/screen_state.py
+PASS: syntax app/automation/task_agent.py
+PASS: syntax secretary_service.py
+PASS: import screen_state
+PASS: import task_agent
+PASS: ScreenState (ctx len=105)
+PASS: is_complex_task
+PASS: dispatcher_translation => {'tool': 'desktop', 'action': 'move_to_text_target', 'params': {'text': '', 'click': True, 'corner': '', 'color': ''}}
+PASS: procedure_extraction => 3 steps
+PASS: secretary_service integration markers
+
+ALL 10 TESTS PASSED
