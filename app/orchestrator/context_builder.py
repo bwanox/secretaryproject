@@ -15,6 +15,13 @@ class AssistantRequestContext:
     history: List[Dict[str, str]] = field(default_factory=list)
     has_attachment_context: bool = False
     attachment_history_note: Optional[str] = None
+    base_system_context: Optional[str] = None
+    time_context: Optional[str] = None
+    mode_overlay: Optional[str] = None
+    onboarding_context: Optional[str] = None
+    attachment_instruction: Optional[str] = None
+    attachment_followup_instruction: Optional[str] = None
+    file_context: Optional[str] = None
 
 
 class AssistantContextBuilder:
@@ -44,9 +51,12 @@ class AssistantContextBuilder:
             )
 
         context_parts: List[str] = []
+        time_context = h._current_time_context()
+        attachment_followup_instruction: Optional[str] = None
         if base_system_context:
             context_parts.append(base_system_context)
-        context_parts.append(h._current_time_context())
+        if time_context:
+            context_parts.append(time_context)
 
         mode_overlay = h._compose_persona_mode_overlay(resolved_persona_mode)
         if mode_overlay:
@@ -65,13 +75,14 @@ class AssistantContextBuilder:
         if attachment_instruction:
             context_parts.append(attachment_instruction)
         elif has_attachment_history:
-            context_parts.append(
+            attachment_followup_instruction = (
                 "[Attached File Follow-up]\n"
                 "The conversation already includes attached file context from an earlier turn. "
                 "When the user refers to the file or 'the situation they gave you', use that attached-file context "
                 "in the conversation history as the primary reference. "
                 "Do not drift to unrelated memory."
             )
+            context_parts.append(attachment_followup_instruction)
         if file_context:
             context_parts.append(file_context)
 
@@ -83,5 +94,11 @@ class AssistantContextBuilder:
             history=history,
             has_attachment_context=has_attachment_context,
             attachment_history_note=attachment_history_note,
+            base_system_context=base_system_context,
+            time_context=time_context,
+            mode_overlay=mode_overlay or None,
+            onboarding_context=onboarding_context or None,
+            attachment_instruction=attachment_instruction,
+            attachment_followup_instruction=attachment_followup_instruction,
+            file_context=file_context,
         )
-

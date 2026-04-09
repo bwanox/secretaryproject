@@ -55,6 +55,9 @@ from app.orchestrator.routing import AssistantRoutingEngine
 from app.orchestrator.tool_flow import AssistantToolFlow
 from app.orchestrator.generation import AssistantGenerationFlow
 from app.orchestrator.post_generation import AssistantPostGenerationFlow
+from app.orchestrator.prompt_composer import AssistantPromptComposer
+from app.orchestrator.planning import AssistantExecutionPlanner
+from app.orchestrator.reflection import AssistantReflectionEngine, ReflectionResult
 
 try:
     from app.tools.definitions import *  # noqa: F401,F403 — registers tools at import
@@ -330,6 +333,9 @@ class SecretaryService:
         )
         self._assistant_generation_flow = AssistantGenerationFlow(self)
         self._assistant_post_generation_flow = AssistantPostGenerationFlow(self)
+        self._assistant_prompt_composer = AssistantPromptComposer(self)
+        self._assistant_execution_planner = AssistantExecutionPlanner(self)
+        self._assistant_reflection_engine = AssistantReflectionEngine(self)
 
         self._assistant_running = False
         self._assistant_use_persona = True
@@ -339,6 +345,8 @@ class SecretaryService:
         self._last_assistant_response = ""
         self._assistant_cancel_event = threading.Event()
         self._assistant_history: List[Dict[str, Any]] = []
+        self._assistant_plan_telemetry_lock = threading.Lock()
+        self._assistant_plan_telemetry: List[Dict[str, Any]] = []
         self._assistant_session_cutoff_at: Optional[datetime] = None
         self._project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
         self._assistant_memory_enabled = False
@@ -555,6 +563,17 @@ class SecretaryService:
         try:
             if not hasattr(self, "_plan_cache"):
                 self._plan_cache: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
+        except Exception:
+            pass
+
+    def _record_assistant_plan_telemetry(self, payload: Dict[str, Any]) -> None:
+        data = dict(payload or {})
+        with self._assistant_plan_telemetry_lock:
+            self._assistant_plan_telemetry.append(data)
+            if len(self._assistant_plan_telemetry) > 1000:
+                self._assistant_plan_telemetry = self._assistant_plan_telemetry[-1000:]
+        try:
+            log_event("info", "assistant_plan_telemetry", data)
         except Exception:
             pass
 
@@ -4034,6 +4053,9 @@ class SecretaryService:
         publish_user_event: bool,
     ) -> Dict[str, Any]:
         started = datetime.now()
+        stage_started_at = time.perf_counter()
+        stage_latencies_ms: Dict[str, int] = {}
+
         request_context = self._assistant_context_builder.build(
             prompt=prompt,
             use_persona=use_persona,
@@ -4042,69 +4064,70 @@ class SecretaryService:
         file_refs = request_context.file_refs
         prompt_for_llm = request_context.prompt_for_llm
         resolved_persona_mode = request_context.resolved_persona_mode
-        context_parts: List[str] = list(request_context.context_parts)
         history = request_context.history
         has_attachment_context = request_context.has_attachment_context
         attachment_history_note = request_context.attachment_history_note
+        stage_latencies_ms["context_ms"] = int((time.perf_counter() - stage_started_at) * 1000)
 
+        stage_started_at = time.perf_counter()
         prompt_analysis = self._assistant_prompt_analyzer.analyze(prompt_for_llm)
         intent = prompt_analysis.intent
         emotion = prompt_analysis.emotion
         is_short = prompt_analysis.is_short
         mental_support_request = prompt_analysis.mental_support_request
         high_risk_mental = prompt_analysis.high_risk_mental
+        stage_latencies_ms["analysis_ms"] = int((time.perf_counter() - stage_started_at) * 1000)
+
+        execution_profile = self._assistant_execution_planner.select_profile(
+            prompt_for_llm=prompt_for_llm,
+            analysis=prompt_analysis,
+            has_attachment_context=has_attachment_context,
+        )
+
+        prompt_profile = self._assistant_prompt_composer.select_profile(
+            prompt_for_llm=prompt_for_llm,
+            analysis=prompt_analysis,
+            has_attachment_context=has_attachment_context,
+        )
+        memory_blend_requested = (
+            self._prompt_requests_memory_blend(prompt_for_llm)
+            or self._is_identity_memory_query(prompt_for_llm)
+        )
+        safety_guidance: List[str] = []
+        task_guidance: List[str] = []
+        style_guidance: List[str] = []
+        forced_direct_response: Optional[str] = None
+        forced_direct_source = source
+        forced_direct_detail = ""
+        forced_direct_reason: Optional[str] = None
 
         if high_risk_mental and not has_attachment_context:
-            response_text = (
+            forced_direct_response = (
                 "I'm really glad you said this. If you might act on these thoughts, call emergency services now. "
                 "If you can, reach out to someone you trust and stay with them while we keep talking."
             )
-            elapsed_ms = int((datetime.now() - started).total_seconds() * 1000)
-            result = {
-                "request_id": request_id,
-                "response": response_text,
-                "elapsed_ms": elapsed_ms,
-                "chars": len(response_text),
-                "source": "mental_health_safety",
-                "use_persona": use_persona,
-                "persona_mode": resolved_persona_mode,
-                "interrupted": False,
-                "prompt_used": prompt_for_llm,
-                "execution": self._assistant_execution_info(kind="local", detail="safety_heuristic"),
-            }
-            self._emit("assistant_complete", result)
-            return result
+            forced_direct_source = "mental_health_safety"
+            forced_direct_detail = "safety_heuristic"
+            forced_direct_reason = "safety_first_response"
 
-        if is_short and mental_support_request and not has_attachment_context:
+        if forced_direct_response is None and is_short and mental_support_request and not has_attachment_context:
             supportive_responses = [
                 "Thanks for saying that. Wanting therapist support is a strong step. If you want, tell me what feels heaviest right now.",
                 "I hear you. Reaching out for therapy help is a solid move. We can keep this simple, what feels most urgent today?",
                 "That makes sense, and you don't have to carry it alone. If you want, share what's been hardest lately and we'll take it one step at a time.",
             ]
-            response_text = random.choice(supportive_responses)
-            elapsed_ms = int((datetime.now() - started).total_seconds() * 1000)
-            result = {
-                "request_id": request_id,
-                "response": response_text,
-                "elapsed_ms": elapsed_ms,
-                "chars": len(response_text),
-                "source": "mental_health_support",
-                "use_persona": use_persona,
-                "persona_mode": resolved_persona_mode,
-                "interrupted": False,
-                "prompt_used": prompt_for_llm,
-                "execution": self._assistant_execution_info(kind="local", detail="support_heuristic"),
-            }
-            self._emit("assistant_complete", result)
-            return result
+            forced_direct_response = random.choice(supportive_responses)
+            forced_direct_source = "mental_health_support"
+            forced_direct_detail = "support_heuristic"
+            forced_direct_reason = "direct_support"
 
         belief_limit = 1 if is_short else 2
-        beliefs = self._get_active_beliefs(prompt=prompt_for_llm, limit=belief_limit)
-        
-        # Temporal patterns: skip if short input to avoid early/creepy claims
-        temporal_patterns = []
-        if not is_short:
-            temporal_patterns = self._get_temporal_patterns(limit=2)
+        beliefs: List[Dict[str, Any]] = []
+        temporal_patterns: List[Dict[str, Any]] = []
+        if forced_direct_response is None:
+            beliefs = self._get_active_beliefs(prompt=prompt_for_llm, limit=belief_limit)
+            if not is_short:
+                temporal_patterns = self._get_temporal_patterns(limit=2)
 
         # Silence Intelligence: Detect short, high-emotion or low-intent messages
         has_belief_match = len(beliefs) > 0 and beliefs[0]["score"] > 0.6
@@ -4146,62 +4169,61 @@ class SecretaryService:
                         "I hear you. Do you want to rest a bit or chat?",
                         "I'm here. Sounds like a lot to carry right now."
                     ]
-                response_text = random.choice(micro_responses)
-                elapsed_ms = int((datetime.now() - started).total_seconds() * 1000)
-                result = {
-                    "request_id": request_id,
-                    "response": response_text,
-                    "elapsed_ms": elapsed_ms,
-                    "chars": len(response_text),
-                    "source": "micro_response",
-                    "use_persona": use_persona,
-                    "persona_mode": resolved_persona_mode,
-                    "interrupted": False,
-                    "prompt_used": prompt_for_llm,
-                    "execution": self._assistant_execution_info(kind="local", detail="heuristic"),
-                }
-                self._emit("assistant_complete", result)
-                return result
+                if forced_direct_response is None:
+                    forced_direct_response = random.choice(micro_responses)
+                    forced_direct_source = "micro_response"
+                    forced_direct_detail = "heuristic"
+                    forced_direct_reason = "direct_micro_response"
             else:
                 self._append_activity(f"[Silence Intelligence] {'Social' if is_social_query else 'Progressive'} query detected. Using full flow.")
                 # Continue to normal flow for detailed or social response
         
         if is_short:
             if has_attachment_context:
-                context_parts.append(
+                task_guidance.append(
                     "[Constraint] The user's short message comes with attached-file context. "
                     "Read that attachment context and respond specifically to what it says."
                 )
             elif mental_support_request:
-                context_parts.append(
+                style_guidance.append(
                     "[Constraint] The user is asking for emotional/therapy support. "
                     "Write like a real human: warm, concise, and grounded. "
                     "Ask at most ONE gentle question. Avoid stacked questions and scripted therapy phrasing."
                 )
             elif emotion != "neutral" and emotion != "distress" and not is_substantive:
                 # Mild emotion, short message -> simple acknowledgment
-                context_parts.append("[Constraint] Mild signal. Provide a simple, human-like acknowledgment (e.g. 'Yeah, that makes sense' or 'Fair point'). No redirection needed.")
+                style_guidance.append("[Constraint] Mild signal. Provide a simple, human-like acknowledgment (e.g. 'Yeah, that makes sense' or 'Fair point'). No redirection needed.")
             elif emotion == "distress":
-                context_parts.append(
+                safety_guidance.append(
                     "[Constraint] User is in distress. Keep response concise, supportive, and avoid over-analysis. "
                     "Use natural language and ask at most ONE question."
                 )
             elif not self._is_complex_task(prompt_for_llm) and not has_belief_match and not is_substantive:
                 # No help asked, no belief relevance, short message -> "Do Nothing" style
-                context_parts.append("[Constraint] No specific request or belief match. Provide a minimal, grounded presence (e.g. 'Got it' or 'I see').")
+                style_guidance.append("[Constraint] No specific request or belief match. Provide a minimal, grounded presence (e.g. 'Got it' or 'I see').")
         elif mental_support_request:
-            context_parts.append(
+            style_guidance.append(
                 "[Constraint] Emotional support tone: keep to 2-5 sentences, one gentle question max, no bullet list, no repetitive check-ins."
             )
 
         # Cognitive Pacing Hint
         if self._is_complex_task(prompt_for_llm) or emotion in ("distress", "overwhelmed"):
-            context_parts.append("[Pacing] Slower, more considered response. Acknowledge depth before proceeding.")
+            style_guidance.append("[Pacing] Slower, more considered response. Acknowledge depth before proceeding.")
         else:
-            context_parts.append("[Pacing] Direct and efficient.")
+            style_guidance.append("[Pacing] Direct and efficient.")
 
+        stage_started_at = time.perf_counter()
         memory_context = None
-        if not has_attachment_context or self._prompt_requests_memory_blend(prompt_for_llm):
+        if (
+            execution_profile.memory_line_limit > 0
+            and self._assistant_prompt_composer.should_build_memory_context(
+            profile=prompt_profile,
+            prompt_for_llm=prompt_for_llm,
+            analysis=prompt_analysis,
+            has_attachment_context=has_attachment_context,
+            memory_blend_requested=memory_blend_requested,
+            )
+        ):
             memory_context = self._build_long_term_memory_context(
                 prompt_for_llm,
                 intent=intent,
@@ -4210,13 +4232,51 @@ class SecretaryService:
                 temporal_patterns=temporal_patterns,
                 is_short=is_short,
             )
-        if memory_context:
-            context_parts.append(memory_context)
+            if memory_context:
+                memory_context = self._assistant_execution_planner.trim_memory_context(
+                    memory_context,
+                    line_limit=execution_profile.memory_line_limit,
+                )
 
         # Decision Framing Layer
-        decision_frame = self._generate_decision_frame(prompt_for_llm, memory_context, emotion=emotion)
-        if decision_frame:
-            context_parts.append(decision_frame)
+        decision_frame = ""
+        if execution_profile.allow_decision_frame and self._assistant_prompt_composer.should_build_decision_frame(
+            profile=prompt_profile,
+            analysis=prompt_analysis,
+            memory_context=memory_context,
+        ):
+            decision_frame = self._generate_decision_frame(prompt_for_llm, memory_context or "", emotion=emotion)
+
+        composer_result = self._assistant_prompt_composer.compose(
+            prompt_for_llm=prompt_for_llm,
+            request_context=request_context,
+            analysis=prompt_analysis,
+            profile=prompt_profile,
+            safety_lines=safety_guidance,
+            task_lines=task_guidance,
+            style_lines=style_guidance,
+            memory_context=memory_context,
+            decision_frame=decision_frame,
+            memory_blend_requested=memory_blend_requested,
+            attachment_top_k_override=execution_profile.rag_top_k,
+            memory_top_k_override=execution_profile.memory_top_k,
+        )
+        system_context = composer_result.system_context
+        stage_latencies_ms["compose_ms"] = int((time.perf_counter() - stage_started_at) * 1000)
+
+        stage_started_at = time.perf_counter()
+        execution_plan = self._assistant_execution_planner.build_plan(
+            prompt_for_llm=prompt_for_llm,
+            analysis=prompt_analysis,
+            composer_result=composer_result,
+            profile=execution_profile,
+            has_attachment_context=has_attachment_context,
+            file_refs=file_refs,
+            memory_context_available=bool(memory_context),
+            force_direct_reply=bool(forced_direct_response),
+            direct_reason=forced_direct_reason,
+        )
+        stage_latencies_ms["planning_ms"] = int((time.perf_counter() - stage_started_at) * 1000)
 
         if publish_user_event and self.event_bus is not None:
             self.event_bus.publish("USER_SPOKE", {"text": prompt, "source": source})
@@ -4285,8 +4345,184 @@ class SecretaryService:
             self._emit("assistant_complete", result)
             return result
 
+        def _respond_with_direct_text(
+            *,
+            response_text: str,
+            source_override: str,
+            detail: str,
+            plan_route: str,
+            reflection: Optional[ReflectionResult] = None,
+            plan_telemetry: Optional[Dict[str, Any]] = None,
+        ) -> Dict[str, Any]:
+            elapsed_ms = int((datetime.now() - started).total_seconds() * 1000)
+            result = {
+                "request_id": request_id,
+                "response": response_text,
+                "elapsed_ms": elapsed_ms,
+                "chars": len(response_text),
+                "source": source_override,
+                "use_persona": use_persona,
+                "persona_mode": resolved_persona_mode,
+                "interrupted": False,
+                "prompt_used": prompt_for_llm,
+                "execution": self._assistant_execution_info(kind="local", detail=detail),
+                "plan": {
+                    "plan_id": execution_plan.plan_id,
+                    "route": plan_route,
+                    "profile": execution_plan.profile.name,
+                    "objective": execution_plan.primary_objective,
+                },
+            }
+            if reflection is not None:
+                result["reflection"] = {
+                    "answered_user_goal": reflection.answered_user_goal,
+                    "safety_ok": reflection.safety_ok,
+                    "needs_tool": reflection.needs_tool,
+                    "needs_followup": reflection.needs_followup,
+                    "empathy_ok": reflection.empathy_ok,
+                    "tone_consistency_ok": reflection.tone_consistency_ok,
+                    "overquestioning_ok": reflection.overquestioning_ok,
+                    "success": reflection.success,
+                    "reason": reflection.reason,
+                }
+            if plan_telemetry is not None:
+                result["plan_telemetry"] = dict(plan_telemetry)
+            if attachment_history_note:
+                result["attachment_history_note"] = attachment_history_note
+            self._emit("assistant_complete", result)
+            return result
+
+        def _record_plan_telemetry(
+            *,
+            selected_route: str,
+            retries: int,
+            reflection: Optional[ReflectionResult],
+        ) -> Dict[str, Any]:
+            payload: Dict[str, Any] = {
+                "plan_id": execution_plan.plan_id,
+                "selected_route": selected_route,
+                "profile": execution_plan.profile.name,
+                "objective": execution_plan.primary_objective,
+                "stage_latencies_ms": dict(stage_latencies_ms),
+                "retries": int(max(0, retries)),
+            }
+            if reflection is not None:
+                payload["reflection"] = {
+                    "answered_user_goal": reflection.answered_user_goal,
+                    "safety_ok": reflection.safety_ok,
+                    "needs_tool": reflection.needs_tool,
+                    "needs_followup": reflection.needs_followup,
+                    "empathy_ok": reflection.empathy_ok,
+                    "tone_consistency_ok": reflection.tone_consistency_ok,
+                    "overquestioning_ok": reflection.overquestioning_ok,
+                    "success": reflection.success,
+                    "reason": reflection.reason,
+                    "suggested_repair_step": reflection.suggested_repair_step,
+                }
+            self._record_assistant_plan_telemetry(payload)
+            return payload
+
+        selected_route = execution_plan.primary_step
+        router_result: Dict[str, Any] = {}
+        scores: Dict[str, float] = {}
+        decision: Dict[str, Any] = {}
+        privacy_mode = self._assistant_privacy_mode
+        retries_used = 0
+        reflection_result: Optional[ReflectionResult] = None
+
+        if selected_route == "direct_reply" and forced_direct_response:
+            stage_started_at = time.perf_counter()
+            reflection_result = self._assistant_reflection_engine.evaluate(
+                prompt_for_llm=prompt_for_llm,
+                response_text=forced_direct_response,
+                analysis=prompt_analysis,
+                plan=execution_plan,
+            )
+            stage_latencies_ms["reflection_ms"] = int((time.perf_counter() - stage_started_at) * 1000)
+            plan_telemetry = _record_plan_telemetry(
+                selected_route=selected_route,
+                retries=retries_used,
+                reflection=reflection_result,
+            )
+            result = _respond_with_direct_text(
+                response_text=forced_direct_response,
+                source_override=forced_direct_source,
+                detail=forced_direct_detail or "heuristic",
+                plan_route=selected_route,
+                reflection=reflection_result,
+                plan_telemetry=plan_telemetry,
+            )
+            return result
+
+        def _resolve_step_decision(step: str) -> Tuple[Dict[str, Any], Dict[str, float], Dict[str, Any], str]:
+            local_router: Dict[str, Any] = {}
+            local_scores: Dict[str, float] = {}
+            local_decision: Dict[str, Any]
+            local_privacy = self._assistant_privacy_mode
+            normalized = str(step or "").strip().lower()
+            if normalized == "cloud_reply":
+                if local_privacy == "strict" or not self.cloud_llm.is_configured():
+                    local_decision = {"route": "local", "reason": "plan_cloud_fallback"}
+                else:
+                    local_decision = {"route": "cloud", "reason": "execution_plan"}
+            elif normalized == "rag_reply":
+                local_decision = {"route": "local", "reason": "execution_plan_rag"}
+            elif normalized == "hybrid_reply":
+                routing_plan = self._assistant_routing_engine.decide(
+                    prompt_for_llm,
+                    user_fast_mode=False,
+                )
+                local_router = routing_plan.router_result
+                local_scores = routing_plan.scores
+                local_decision = routing_plan.decision
+                local_privacy = self._assistant_routing_engine.apply_runtime_overrides(
+                    prompt_for_llm=prompt_for_llm,
+                    history=history,
+                    decision=local_decision,
+                )
+                if local_decision.get("route") == "tool":
+                    local_decision["route"] = "local"
+            else:
+                local_decision = {"route": "local", "reason": "execution_plan_direct"}
+            return local_router, local_scores, local_decision, local_privacy
+
+        def _build_repair_contract(
+            *,
+            previous_response: str,
+            reflection: ReflectionResult,
+            analysis: Any,
+        ) -> str:
+            word_count = max(1, len(str(previous_response or "").split()))
+            min_words = max(6, int(word_count * 0.7))
+            max_words = max(min_words + 4, int(word_count * 1.3))
+            max_questions = 1 if analysis.support_intensity in ("high", "crisis") or analysis.mental_support_request else 2
+            fixes: List[str] = []
+            if not reflection.empathy_ok:
+                fixes.append("increase warmth and emotional validation")
+            if not reflection.tone_consistency_ok:
+                fixes.append("keep tone consistent with the previous answer")
+            if not reflection.overquestioning_ok:
+                fixes.append(f"reduce questions to at most {max_questions}")
+            if not fixes:
+                fixes.append("improve clarity without changing intent")
+            return (
+                "[REPAIR CONTRACT]\n"
+                "- Keep the same intent and core meaning as the previous response.\n"
+                "- Preserve tone and avoid robotic/formal style shifts.\n"
+                f"- Keep length between {min_words} and {max_words} words.\n"
+                f"- Ask at most {max_questions} question.\n"
+                "- Do not introduce new advice tracks or unrelated details.\n"
+                f"- Fix only: {', '.join(fixes)}."
+            )
+
+        def _merge_system_context_with_repair(repair_contract: str) -> str:
+            base = str(system_context or "").strip()
+            if not base:
+                return repair_contract
+            return f"{base}\n\n{repair_contract}"
+
         # ------------------------------------------------------------------
-        # Native Tool Calling path
+        # Plan-driven routing
         # ------------------------------------------------------------------
         _native_tools_enabled = (
             NATIVE_TOOL_CALLING_AVAILABLE
@@ -4294,113 +4530,119 @@ class SecretaryService:
             and tool_registry is not None
         )
 
-        if _native_tools_enabled:
-            self._append_activity(
-                "[routing] native tool calling enabled — attempting tool-aware LLM call",
-                level="info",
-            )
-            try:
-                system_context_for_tools = "\n\n".join(part for part in context_parts if part) or None
-                tools_list = tool_registry.get_tools_for_provider(
-                    provider=self._assistant_llm_mode,
-                    privacy_mode=self._assistant_privacy_mode,
+        stage_started_at = time.perf_counter()
+        if selected_route == "tool_call":
+            if _native_tools_enabled:
+                self._append_activity(
+                    "[routing] plan=tool_call with native tool support enabled",
+                    level="info",
                 )
-                # Use local LLM for tool calling (routing decisions stay local)
-                tool_response = self.local_llm.client.generate_with_tools(
-                    prompt=prompt_for_llm,
-                    tools=tools_list,
-                    system_context=system_context_for_tools,
-                    history=[{"role": h.get("role", ""), "content": h.get("content", "")} for h in history] if history else None,
-                    cancel_event=self._assistant_cancel_event,
-                )
-
-                if isinstance(tool_response, ToolCallResponse) and tool_response.has_tool_calls:
-                    tool_names_str = ", ".join(tool_response.tool_names())
-                    self._append_activity(
-                        f"[routing] model requested tools: {tool_names_str}",
-                        level="info",
+                try:
+                    system_context_for_tools = system_context
+                    tools_list = tool_registry.get_tools_for_provider(
+                        provider=self._assistant_llm_mode,
+                        privacy_mode=self._assistant_privacy_mode,
                     )
-                    executor = ToolExecutor(self)
-                    call_results = executor.execute_tool_calls(tool_response.tool_calls)
+                    tool_response = self.local_llm.client.generate_with_tools(
+                        prompt=prompt_for_llm,
+                        tools=tools_list,
+                        system_context=system_context_for_tools,
+                        history=[{"role": h.get("role", ""), "content": h.get("content", "")} for h in history]
+                        if history
+                        else None,
+                        cancel_event=self._assistant_cancel_event,
+                    )
 
-                    # Build a combined response from all tool results
-                    response_parts: List[str] = []
-                    all_success = True
-                    for cr in call_results:
-                        if not cr.success:
-                            all_success = False
-                        response_parts.append(cr.result)
-
-                    response_text = "\n".join(response_parts)
-
-                    # Optionally ask the cloud LLM to summarize tool results naturally.
-                    # In balanced mode, redact prompt/result before sending cloud summary.
-                    if self.cloud_llm.is_configured() and self._assistant_privacy_mode != "strict":
-                        try:
-                            summary_payload_text = (
-                                f"The user asked: {prompt_for_llm}\n\n"
-                                f"Tool results:\n{response_text}\n\n"
-                                "Provide a brief, natural-language summary of the result for the user."
-                            )
-                            summary_prompt = summary_payload_text
-                            summary_system = system_context_for_tools
-                            summary_replacements: Dict[str, str] = {}
-                            if self._assistant_privacy_mode == "balanced":
-                                summary_payload = self._prepare_cloud_payload(
-                                    summary_payload_text,
-                                    system_context_for_tools,
-                                    None,
+                    if isinstance(tool_response, ToolCallResponse) and tool_response.has_tool_calls:
+                        executor = ToolExecutor(self)
+                        call_results = executor.execute_tool_calls(tool_response.tool_calls)
+                        response_parts: List[str] = [cr.result for cr in call_results]
+                        response_text = "\n".join(response_parts).strip()
+                        if self.cloud_llm.is_configured() and self._assistant_privacy_mode != "strict":
+                            try:
+                                summary_payload_text = (
+                                    f"The user asked: {prompt_for_llm}\n\n"
+                                    f"Tool results:\n{response_text}\n\n"
+                                    "Provide a brief, natural-language summary of the result for the user."
                                 )
-                                if not summary_payload:
-                                    summary_prompt = ""
-                                else:
-                                    summary_prompt = str(summary_payload.get("prompt") or "").strip()
-                                    summary_system = summary_payload.get("system_context")
-                                    summary_replacements = dict(summary_payload.get("replacements") or {})
-                            if summary_prompt:
-                                summary = self.cloud_llm.generate_text(
-                                    prompt=summary_prompt,
-                                    system_context=summary_system,
+                                summary_prompt = summary_payload_text
+                                summary_system = system_context_for_tools
+                                summary_replacements: Dict[str, str] = {}
+                                if self._assistant_privacy_mode == "balanced":
+                                    summary_payload = self._prepare_cloud_payload(
+                                        summary_payload_text,
+                                        system_context_for_tools,
+                                        None,
+                                    )
+                                    if summary_payload:
+                                        summary_prompt = str(summary_payload.get("prompt") or "").strip()
+                                        summary_system = summary_payload.get("system_context")
+                                        summary_replacements = dict(summary_payload.get("replacements") or {})
+                                summary = (
+                                    self.cloud_llm.generate_text(
+                                        prompt=summary_prompt,
+                                        system_context=summary_system,
+                                    )
+                                    if summary_prompt
+                                    else ""
                                 )
-                            else:
-                                summary = ""
-                            if summary:
-                                if summary_replacements:
-                                    summary = self._restore_placeholders(summary, summary_replacements)
-                                response_text = summary
-                        except Exception:
-                            pass  # Keep raw tool results if summarization fails
+                                if summary:
+                                    if summary_replacements:
+                                        summary = self._restore_placeholders(summary, summary_replacements)
+                                    response_text = summary
+                            except Exception:
+                                pass
 
-                    elapsed_ms = int((datetime.now() - started).total_seconds() * 1000)
-                    result = {
-                        "request_id": request_id,
-                        "response": response_text,
-                        "elapsed_ms": elapsed_ms,
-                        "chars": len(response_text),
-                        "source": "native_tool_call",
-                        "use_persona": use_persona,
-                        "persona_mode": resolved_persona_mode,
-                        "interrupted": False,
-                        "prompt_used": prompt_for_llm,
-                        "execution": self._assistant_execution_info(kind="tool", detail="native_tool_call"),
-                    }
-                    if attachment_history_note:
-                        result["attachment_history_note"] = attachment_history_note
-                    self._emit("assistant_complete", result)
-                    return result
-                else:
-                    # Model chose not to call any tools — it returned plain text.
-                    # If it returned content, use it directly as the response.
+                        stage_latencies_ms["routing_ms"] = int((time.perf_counter() - stage_started_at) * 1000)
+                        plan_telemetry = _record_plan_telemetry(
+                            selected_route=selected_route,
+                            retries=retries_used,
+                            reflection=None,
+                        )
+                        elapsed_ms = int((datetime.now() - started).total_seconds() * 1000)
+                        result = {
+                            "request_id": request_id,
+                            "response": response_text,
+                            "elapsed_ms": elapsed_ms,
+                            "chars": len(response_text),
+                            "source": "native_tool_call",
+                            "use_persona": use_persona,
+                            "persona_mode": resolved_persona_mode,
+                            "interrupted": False,
+                            "prompt_used": prompt_for_llm,
+                            "execution": self._assistant_execution_info(kind="tool", detail="native_tool_call"),
+                            "plan": {
+                                "plan_id": execution_plan.plan_id,
+                                "route": selected_route,
+                                "profile": execution_plan.profile.name,
+                                "objective": execution_plan.primary_objective,
+                            },
+                            "plan_telemetry": plan_telemetry,
+                        }
+                        if attachment_history_note:
+                            result["attachment_history_note"] = attachment_history_note
+                        self._emit("assistant_complete", result)
+                        return result
+
                     plain_text = ""
                     if isinstance(tool_response, ToolCallResponse):
                         plain_text = tool_response.content
                     elif isinstance(tool_response, str):
                         plain_text = tool_response
-
                     if plain_text.strip():
-                        self._append_activity(
-                            "[routing] model responded with text (no tools) via native tool path",
-                            level="info",
+                        stage_latencies_ms["routing_ms"] = int((time.perf_counter() - stage_started_at) * 1000)
+                        stage_started_at = time.perf_counter()
+                        reflection_result = self._assistant_reflection_engine.evaluate(
+                            prompt_for_llm=prompt_for_llm,
+                            response_text=plain_text.strip(),
+                            analysis=prompt_analysis,
+                            plan=execution_plan,
+                        )
+                        stage_latencies_ms["reflection_ms"] = int((time.perf_counter() - stage_started_at) * 1000)
+                        plan_telemetry = _record_plan_telemetry(
+                            selected_route="direct_reply",
+                            retries=retries_used,
+                            reflection=reflection_result,
                         )
                         elapsed_ms = int((datetime.now() - started).total_seconds() * 1000)
                         result = {
@@ -4414,45 +4656,73 @@ class SecretaryService:
                             "interrupted": False,
                             "prompt_used": prompt_for_llm,
                             "execution": self._assistant_execution_info(kind="local", detail="native_tool_text"),
+                            "plan": {
+                                "plan_id": execution_plan.plan_id,
+                                "route": "direct_reply",
+                                "profile": execution_plan.profile.name,
+                                "objective": execution_plan.primary_objective,
+                            },
+                            "plan_telemetry": plan_telemetry,
                         }
                         if attachment_history_note:
                             result["attachment_history_note"] = attachment_history_note
+                        if reflection_result:
+                            result["reflection"] = {
+                                "answered_user_goal": reflection_result.answered_user_goal,
+                                "safety_ok": reflection_result.safety_ok,
+                                "needs_tool": reflection_result.needs_tool,
+                                "needs_followup": reflection_result.needs_followup,
+                                "empathy_ok": reflection_result.empathy_ok,
+                                "tone_consistency_ok": reflection_result.tone_consistency_ok,
+                                "overquestioning_ok": reflection_result.overquestioning_ok,
+                                "success": reflection_result.success,
+                                "reason": reflection_result.reason,
+                            }
                         self._emit("assistant_complete", result)
                         return result
-                    # Empty text — fall through to existing pipeline
+                except GenerationInterrupted:
+                    raise
+                except Exception as exc:
                     self._append_activity(
-                        "[routing] native tool path returned empty — falling back to classic pipeline",
-                        level="info",
+                        f"[routing] native tool call failed ({exc}); using tool flow fallback",
+                        level="warning",
                     )
-            except GenerationInterrupted:
-                raise
-            except Exception as exc:
-                self._append_activity(
-                    f"[routing] native tool calling failed ({exc}) — falling back to classic pipeline",
-                    level="warning",
+
+            tool_outcome = self._assistant_tool_flow.run(
+                prompt_for_llm=prompt_for_llm,
+                file_refs=file_refs,
+                started=started,
+                use_persona=use_persona,
+                resolved_persona_mode=resolved_persona_mode,
+                request_id=request_id,
+                history=history,
+                respond_with_tool_payload=_respond_with_tool_payload,
+            )
+            stage_latencies_ms["routing_ms"] = int((time.perf_counter() - stage_started_at) * 1000)
+            if tool_outcome.handled_result is not None:
+                plan_telemetry = _record_plan_telemetry(
+                    selected_route=selected_route,
+                    retries=retries_used,
+                    reflection=None,
                 )
-
-        system_context = "\n\n".join(part for part in context_parts if part) or None
-        chunks: List[str] = []
-        chunk_count = 0
-        interrupted = False
-
-        tool_outcome = self._assistant_tool_flow.run(
-            prompt_for_llm=prompt_for_llm,
-            file_refs=file_refs,
-            started=started,
-            use_persona=use_persona,
-            resolved_persona_mode=resolved_persona_mode,
-            request_id=request_id,
-            history=history,
-            respond_with_tool_payload=_respond_with_tool_payload,
-        )
-        if tool_outcome.handled_result is not None:
-            return tool_outcome.handled_result
-        router_result = tool_outcome.router_result
-        scores = tool_outcome.scores
-        decision = tool_outcome.decision
-        privacy_mode = tool_outcome.privacy_mode
+                tool_outcome.handled_result.setdefault(
+                    "plan",
+                    {
+                        "plan_id": execution_plan.plan_id,
+                        "route": selected_route,
+                        "profile": execution_plan.profile.name,
+                        "objective": execution_plan.primary_objective,
+                    },
+                )
+                tool_outcome.handled_result["plan_telemetry"] = plan_telemetry
+                return tool_outcome.handled_result
+            router_result = tool_outcome.router_result
+            scores = tool_outcome.scores
+            decision = tool_outcome.decision
+            privacy_mode = tool_outcome.privacy_mode
+        else:
+            router_result, scores, decision, privacy_mode = _resolve_step_decision(selected_route)
+            stage_latencies_ms["routing_ms"] = int((time.perf_counter() - stage_started_at) * 1000)
 
         stream_speech = bool(self._voice_speak_reply)
         speech_buffer = ""
@@ -4465,71 +4735,212 @@ class SecretaryService:
                 tts_request_id = self._tts_request_id
                 self._drain_tts_queue_locked()
 
-        generation_plan = self._assistant_generation_flow.select_plan(
-            prompt_for_llm=prompt_for_llm,
-            system_context=system_context,
-            history=history,
-            decision=decision,
-            privacy_mode=privacy_mode,
+        def _run_generation_pass(
+            *,
+            decision_payload: Dict[str, Any],
+            emit_chunks: bool,
+            allow_second_pass: bool,
+            max_auto_continue: int,
+            pass_stream_speech: bool,
+            pass_speech_buffer: str,
+            pass_last_speech_at: float,
+            pass_spoke_any: bool,
+            system_context_override: Optional[str] = None,
+        ) -> Dict[str, Any]:
+            effective_system_context = system_context_override if system_context_override is not None else system_context
+            stage_gen_started = time.perf_counter()
+            generation_plan = self._assistant_generation_flow.select_plan(
+                prompt_for_llm=prompt_for_llm,
+                system_context=effective_system_context,
+                history=history,
+                decision=decision_payload,
+                privacy_mode=privacy_mode,
+            )
+            generation_state = self._assistant_generation_flow.stream_initial(
+                plan=generation_plan,
+                prompt_for_llm=prompt_for_llm,
+                system_context=effective_system_context,
+                history=history,
+                request_id=request_id,
+                source=source,
+                stream_speech=pass_stream_speech,
+                tts_request_id=tts_request_id,
+                speech_buffer=pass_speech_buffer,
+                last_speech_at=pass_last_speech_at,
+                spoke_any=pass_spoke_any,
+                emit_chunks=emit_chunks,
+            )
+            stage_latencies_ms["generation_ms"] = stage_latencies_ms.get("generation_ms", 0) + int(
+                (time.perf_counter() - stage_gen_started) * 1000
+            )
+
+            stage_post_started = time.perf_counter()
+            post_state = self._assistant_post_generation_flow.run(
+                prompt_for_llm=prompt_for_llm,
+                response_text=generation_state.response_text,
+                interrupted=generation_state.interrupted,
+                selected_llm=generation_state.selected_llm,
+                execution_info=generation_state.execution_info,
+                placeholder_map=generation_state.placeholder_map,
+                chunk_count=generation_state.chunk_count,
+                speech_buffer=generation_state.speech_buffer,
+                last_speech_at=generation_state.last_speech_at,
+                spoke_any=generation_state.spoke_any,
+                memory_context=memory_context,
+                privacy_mode=privacy_mode,
+                system_context=effective_system_context,
+                history=history,
+                cloud_history=generation_state.cloud_history,
+                cloud_system_context=generation_state.cloud_system_context,
+                prepared_prompt=generation_state.prepared_prompt,
+                source=source,
+                request_id=request_id,
+                stream_speech=pass_stream_speech,
+                tts_request_id=tts_request_id,
+                allow_second_pass=allow_second_pass,
+                max_auto_continue=max_auto_continue,
+                emit_chunks=emit_chunks,
+            )
+            stage_latencies_ms["post_generation_ms"] = stage_latencies_ms.get("post_generation_ms", 0) + int(
+                (time.perf_counter() - stage_post_started) * 1000
+            )
+            return {
+                "response_text": post_state.response_text,
+                "interrupted": post_state.interrupted,
+                "selected_llm": post_state.selected_llm,
+                "execution_info": post_state.execution_info,
+                "placeholder_map": post_state.placeholder_map,
+                "chunk_count": post_state.chunk_count,
+                "speech_buffer": post_state.speech_buffer,
+                "last_speech_at": post_state.last_speech_at,
+                "spoke_any": post_state.spoke_any,
+            }
+
+        pass_state = _run_generation_pass(
+            decision_payload=decision,
+            emit_chunks=True,
+            allow_second_pass=execution_plan.profile.allow_second_pass,
+            max_auto_continue=execution_plan.profile.max_auto_continue,
+            pass_stream_speech=stream_speech,
+            pass_speech_buffer=speech_buffer,
+            pass_last_speech_at=last_speech_at,
+            pass_spoke_any=spoke_any,
         )
-        generation_state = self._assistant_generation_flow.stream_initial(
-            plan=generation_plan,
-            prompt_for_llm=prompt_for_llm,
-            system_context=system_context,
-            history=history,
-            request_id=request_id,
-            source=source,
-            stream_speech=stream_speech,
-            tts_request_id=tts_request_id,
-            speech_buffer=speech_buffer,
-            last_speech_at=last_speech_at,
-            spoke_any=spoke_any,
-        )
-        response_text = generation_state.response_text
-        chunks = generation_state.chunks
-        chunk_count = generation_state.chunk_count
-        interrupted = generation_state.interrupted
-        speech_buffer = generation_state.speech_buffer
-        last_speech_at = generation_state.last_speech_at
-        spoke_any = generation_state.spoke_any
-        selected_llm = generation_state.selected_llm
-        execution_info = generation_state.execution_info
-        prepared_prompt = generation_state.prepared_prompt
-        cloud_system_context = generation_state.cloud_system_context
-        cloud_history = generation_state.cloud_history
-        placeholder_map = generation_state.placeholder_map
-        post_state = self._assistant_post_generation_flow.run(
+        response_text = str(pass_state["response_text"] or "")
+        initial_response_text = response_text
+        interrupted = bool(pass_state["interrupted"])
+        selected_llm = pass_state["selected_llm"]
+        execution_info = pass_state["execution_info"]
+        speech_buffer = str(pass_state["speech_buffer"] or "")
+        last_speech_at = float(pass_state["last_speech_at"])
+        spoke_any = bool(pass_state["spoke_any"])
+
+        stage_started_at = time.perf_counter()
+        reflection_result = self._assistant_reflection_engine.evaluate(
             prompt_for_llm=prompt_for_llm,
             response_text=response_text,
-            interrupted=interrupted,
-            selected_llm=selected_llm,
-            execution_info=execution_info,
-            placeholder_map=placeholder_map,
-            chunk_count=chunk_count,
-            speech_buffer=speech_buffer,
-            last_speech_at=last_speech_at,
-            spoke_any=spoke_any,
-            memory_context=memory_context,
-            privacy_mode=privacy_mode,
-            system_context=system_context,
-            history=history,
-            cloud_history=cloud_history,
-            cloud_system_context=cloud_system_context,
-            prepared_prompt=prepared_prompt,
-            source=source,
-            request_id=request_id,
-            stream_speech=stream_speech,
-            tts_request_id=tts_request_id,
+            analysis=prompt_analysis,
+            plan=execution_plan,
         )
-        response_text = post_state.response_text
-        interrupted = post_state.interrupted
-        selected_llm = post_state.selected_llm
-        execution_info = post_state.execution_info
-        placeholder_map = post_state.placeholder_map
-        chunk_count = post_state.chunk_count
-        speech_buffer = post_state.speech_buffer
-        last_speech_at = post_state.last_speech_at
-        spoke_any = post_state.spoke_any
+        stage_latencies_ms["reflection_ms"] = int((time.perf_counter() - stage_started_at) * 1000)
+
+        if (
+            not interrupted
+            and not reflection_result.success
+            and execution_plan.profile.max_retries > 0
+            and reflection_result.suggested_repair_step
+        ):
+            retries_used += 1
+            repair_step = str(reflection_result.suggested_repair_step or "").strip().lower()
+            self._append_activity(
+                f"[reflection] repair step selected: {repair_step}",
+                level="info",
+            )
+            stage_started_at = time.perf_counter()
+            if repair_step == "tool_call":
+                tool_payload = self.run_automation_from_prompt(prompt_for_llm)
+                tool_result = _respond_with_tool_payload(
+                    tool_payload,
+                    source_override="tool_repair",
+                )
+                stage_latencies_ms["repair_ms"] = int((time.perf_counter() - stage_started_at) * 1000)
+                plan_telemetry = _record_plan_telemetry(
+                    selected_route=repair_step,
+                    retries=retries_used,
+                    reflection=reflection_result,
+                )
+                tool_result.setdefault(
+                    "plan",
+                    {
+                        "plan_id": execution_plan.plan_id,
+                        "route": repair_step,
+                        "profile": execution_plan.profile.name,
+                        "objective": execution_plan.primary_objective,
+                    },
+                )
+                tool_result["plan_telemetry"] = plan_telemetry
+                tool_result["reflection"] = {
+                    "answered_user_goal": reflection_result.answered_user_goal,
+                    "safety_ok": reflection_result.safety_ok,
+                    "needs_tool": reflection_result.needs_tool,
+                    "needs_followup": reflection_result.needs_followup,
+                    "empathy_ok": reflection_result.empathy_ok,
+                    "tone_consistency_ok": reflection_result.tone_consistency_ok,
+                    "overquestioning_ok": reflection_result.overquestioning_ok,
+                    "success": reflection_result.success,
+                    "reason": reflection_result.reason,
+                }
+                return tool_result
+
+            if repair_step == "direct_reply" and high_risk_mental:
+                response_text = (
+                    "I'm really glad you said this. If you might act on these thoughts, call emergency services now. "
+                    "If you can, reach out to someone you trust and stay with them while we keep talking."
+                )
+                selected_route = "direct_reply"
+            else:
+                selected_route = repair_step if repair_step in ("direct_reply", "rag_reply", "cloud_reply", "hybrid_reply") else "direct_reply"
+                _r_router, _r_scores, repair_decision, repair_privacy = _resolve_step_decision(selected_route)
+                router_result = _r_router or router_result
+                scores = _r_scores or scores
+                decision = repair_decision
+                privacy_mode = repair_privacy
+                repair_contract = _build_repair_contract(
+                    previous_response=initial_response_text,
+                    reflection=reflection_result,
+                    analysis=prompt_analysis,
+                )
+                repair_state = _run_generation_pass(
+                    decision_payload=decision,
+                    emit_chunks=False,
+                    allow_second_pass=False,
+                    max_auto_continue=0,
+                    pass_stream_speech=False,
+                    pass_speech_buffer="",
+                    pass_last_speech_at=0.0,
+                    pass_spoke_any=False,
+                    system_context_override=_merge_system_context_with_repair(repair_contract),
+                )
+                response_text = str(repair_state["response_text"] or response_text)
+                interrupted = bool(repair_state["interrupted"])
+                selected_llm = repair_state["selected_llm"]
+                execution_info = repair_state["execution_info"]
+                speech_buffer = str(repair_state["speech_buffer"] or speech_buffer)
+                last_speech_at = float(repair_state["last_speech_at"])
+                spoke_any = bool(repair_state["spoke_any"])
+            stage_latencies_ms["repair_ms"] = int((time.perf_counter() - stage_started_at) * 1000)
+
+            stage_started_at = time.perf_counter()
+            reflection_result = self._assistant_reflection_engine.evaluate(
+                prompt_for_llm=prompt_for_llm,
+                response_text=response_text,
+                analysis=prompt_analysis,
+                plan=execution_plan,
+                original_response_text=initial_response_text,
+            )
+            stage_latencies_ms["reflection_ms"] = stage_latencies_ms.get("reflection_ms", 0) + int(
+                (time.perf_counter() - stage_started_at) * 1000
+            )
 
         if self.event_bus is not None and response_text:
             try:
@@ -4586,6 +4997,18 @@ class SecretaryService:
                 level="info",
             )
 
+        if decision.get("route") == "cloud":
+            selected_route = "cloud_reply"
+        elif selected_route == "tool_call":
+            selected_route = "direct_reply"
+
+        stage_latencies_ms["total_ms"] = int((datetime.now() - started).total_seconds() * 1000)
+        plan_telemetry = _record_plan_telemetry(
+            selected_route=selected_route,
+            retries=retries_used,
+            reflection=reflection_result,
+        )
+
         result = {
             "request_id": request_id,
             "response": response_text,
@@ -4597,7 +5020,26 @@ class SecretaryService:
             "interrupted": interrupted,
             "prompt_used": prompt_for_llm,
             "execution": execution_info,
+            "plan": {
+                "plan_id": execution_plan.plan_id,
+                "route": selected_route,
+                "profile": execution_plan.profile.name,
+                "objective": execution_plan.primary_objective,
+            },
+            "plan_telemetry": plan_telemetry,
         }
+        if reflection_result is not None:
+            result["reflection"] = {
+                "answered_user_goal": reflection_result.answered_user_goal,
+                "safety_ok": reflection_result.safety_ok,
+                "needs_tool": reflection_result.needs_tool,
+                "needs_followup": reflection_result.needs_followup,
+                "empathy_ok": reflection_result.empathy_ok,
+                "tone_consistency_ok": reflection_result.tone_consistency_ok,
+                "overquestioning_ok": reflection_result.overquestioning_ok,
+                "success": reflection_result.success,
+                "reason": reflection_result.reason,
+            }
         if attachment_history_note:
             result["attachment_history_note"] = attachment_history_note
         if routing_info:
@@ -4632,6 +5074,19 @@ class SecretaryService:
                         "data": routing_info,
                     }
                 )
+            episode_entries.append(
+                {
+                    "timestamp": datetime.now().isoformat(),
+                    "type": "plan",
+                    "data": {
+                        "plan_id": execution_plan.plan_id,
+                        "route": selected_route,
+                        "profile": execution_plan.profile.name,
+                        "objective": execution_plan.primary_objective,
+                        "telemetry": plan_telemetry,
+                    },
+                }
+            )
             summary_text = summarize_entries(episode_entries)
             create_episode(
                 user_key=self._assistant_memory_user,

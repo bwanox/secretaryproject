@@ -115,6 +115,7 @@ class AssistantGenerationFlow:
         speech_buffer: str,
         last_speech_at: float,
         spoke_any: bool,
+        emit_chunks: bool = True,
     ) -> GenerationState:
         h = self._host
         chunks: List[str] = []
@@ -139,16 +140,17 @@ class AssistantGenerationFlow:
                 ):
                     chunk_count += 1
                     chunks.append(chunk)
-                    h._emit(
-                        "assistant_chunk",
-                        {
-                            "request_id": request_id,
-                            "chunk_index": chunk_count,
-                            "chunk": chunk,
-                            "source": "orchestrator",
-                            "execution": execution_info,
-                        },
-                    )
+                    if emit_chunks:
+                        h._emit(
+                            "assistant_chunk",
+                            {
+                                "request_id": request_id,
+                                "chunk_index": chunk_count,
+                                "chunk": chunk,
+                                "source": "orchestrator",
+                                "execution": execution_info,
+                            },
+                        )
                     if stream_speech and chunk:
                         speech_buffer = f"{speech_buffer}{chunk}"
                         now = time.monotonic()
@@ -178,25 +180,27 @@ class AssistantGenerationFlow:
                     chunk_count += 1
                     if defer_streaming:
                         chunks.append(chunk)
-                        h._emit(
-                            "cloud_reasoning_chunk",
-                            {
-                                "request_id": request_id,
-                                "chunk": chunk,
-                            },
-                        )
+                        if emit_chunks:
+                            h._emit(
+                                "cloud_reasoning_chunk",
+                                {
+                                    "request_id": request_id,
+                                    "chunk": chunk,
+                                },
+                            )
                         continue
                     chunks.append(chunk)
-                    h._emit(
-                        "assistant_chunk",
-                        {
-                            "request_id": request_id,
-                            "chunk_index": chunk_count,
-                            "chunk": chunk,
-                            "source": source,
-                            "execution": execution_info,
-                        },
-                    )
+                    if emit_chunks:
+                        h._emit(
+                            "assistant_chunk",
+                            {
+                                "request_id": request_id,
+                                "chunk_index": chunk_count,
+                                "chunk": chunk,
+                                "source": source,
+                                "execution": execution_info,
+                            },
+                        )
                     if stream_speech and chunk:
                         speech_buffer = f"{speech_buffer}{chunk}"
                         now = time.monotonic()
@@ -232,16 +236,17 @@ class AssistantGenerationFlow:
                     cancel_event=h._assistant_cancel_event,
                 ):
                     interpolated_chunks.append(i_chunk)
-                    h._emit(
-                        "assistant_chunk",
-                        {
-                            "request_id": request_id,
-                            "chunk_index": len(interpolated_chunks),
-                            "chunk": i_chunk,
-                            "source": "local_interpolation",
-                            "execution": h._assistant_execution_info(kind="local", detail="interpolation_pass"),
-                        },
-                    )
+                    if emit_chunks:
+                        h._emit(
+                            "assistant_chunk",
+                            {
+                                "request_id": request_id,
+                                "chunk_index": len(interpolated_chunks),
+                                "chunk": i_chunk,
+                                "source": "local_interpolation",
+                                "execution": h._assistant_execution_info(kind="local", detail="interpolation_pass"),
+                            },
+                        )
                     if stream_speech and i_chunk:
                         speech_buffer = f"{speech_buffer}{i_chunk}"
                         now = time.monotonic()
@@ -273,4 +278,3 @@ class AssistantGenerationFlow:
             cloud_history=cloud_history,
             placeholder_map=placeholder_map,
         )
-

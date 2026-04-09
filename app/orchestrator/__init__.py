@@ -16,6 +16,9 @@ from .routing import AssistantRoutingEngine, RoutingPlan
 from .tool_flow import AssistantToolFlow, ToolFlowOutcome
 from .generation import AssistantGenerationFlow, GenerationPlan, GenerationState
 from .post_generation import AssistantPostGenerationFlow, PostGenerationState
+from .prompt_composer import AssistantPromptComposer, PromptComposerResult
+from .planning import AssistantExecutionPlanner, ExecutionPlan, PlanProfile
+from .reflection import AssistantReflectionEngine, ReflectionResult
 
 __all__ = [
     "AssistantOrchestrator",
@@ -32,6 +35,13 @@ __all__ = [
     "GenerationState",
     "AssistantPostGenerationFlow",
     "PostGenerationState",
+    "AssistantPromptComposer",
+    "PromptComposerResult",
+    "AssistantExecutionPlanner",
+    "ExecutionPlan",
+    "PlanProfile",
+    "AssistantReflectionEngine",
+    "ReflectionResult",
     "IntentDetector",
     "OrchestratorExecutor",
     "ToolCallResult",

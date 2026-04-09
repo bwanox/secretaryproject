@@ -50,6 +50,9 @@ class AssistantPostGenerationFlow:
         request_id: Optional[str],
         stream_speech: bool,
         tts_request_id: Optional[int],
+        allow_second_pass: bool = True,
+        max_auto_continue: Optional[int] = None,
+        emit_chunks: bool = True,
     ) -> PostGenerationState:
         h = self._host
 
@@ -75,6 +78,8 @@ class AssistantPostGenerationFlow:
                 )
 
         if (
+            allow_second_pass
+            and
             h._assistant_llm_mode == "hybrid"
             and h._assistant_privacy_mode == "balanced"
             and selected_llm is h.local_llm
@@ -106,9 +111,13 @@ class AssistantPostGenerationFlow:
                             execution_info["label"] = "Local + Cloud (Privacy Filter)"
                             execution_info["detail"] = "Abstracted PII before cloud processing"
 
-        if h._should_auto_continue_response(response_text, interrupted, selected_llm):
+        auto_continue_max = h._assistant_auto_continue_max
+        if max_auto_continue is not None:
+            auto_continue_max = max(0, int(max_auto_continue))
+
+        if auto_continue_max > 0 and h._should_auto_continue_response(response_text, interrupted, selected_llm):
             attempts = 0
-            while attempts < h._assistant_auto_continue_max:
+            while attempts < auto_continue_max:
                 if not h._should_auto_continue_response(response_text, interrupted, selected_llm):
                     break
                 attempts += 1
@@ -149,16 +158,17 @@ class AssistantPostGenerationFlow:
                         if selected_llm is h.cloud_llm and placeholder_map:
                             chunk = h._restore_placeholders(chunk, placeholder_map)
                         continuation_chunks.append(chunk)
-                        h._emit(
-                            "assistant_chunk",
-                            {
-                                "request_id": request_id,
-                                "chunk_index": chunk_count,
-                                "chunk": chunk,
-                                "source": source,
-                                "execution": execution_info,
-                            },
-                        )
+                        if emit_chunks:
+                            h._emit(
+                                "assistant_chunk",
+                                {
+                                    "request_id": request_id,
+                                    "chunk_index": chunk_count,
+                                    "chunk": chunk,
+                                    "source": source,
+                                    "execution": execution_info,
+                                },
+                            )
                         if stream_speech and chunk:
                             speech_buffer = f"{speech_buffer}{chunk}"
                             now = time.monotonic()
