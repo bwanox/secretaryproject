@@ -206,6 +206,55 @@ class DesktopFileService:
         except Exception as e:
             return f"Error opening file '{clean_path}': {e}"
 
+    def open_url(self, url: str) -> str:
+        clean_url = str(url or "").strip()
+        if not clean_url:
+            return "Error opening URL: missing URL."
+        try:
+            system_name = platform.system()
+            if system_name == "Darwin":
+                subprocess.run(["open", clean_url], check=True)
+            elif system_name == "Windows":
+                os.startfile(clean_url)
+            else:
+                subprocess.run(["xdg-open", clean_url], check=True)
+            return f"Opened URL: {clean_url}"
+        except Exception as e:
+            return f"Error opening URL '{clean_url}': {e}"
+
+    def search(self, query: str, browser: Optional[str] = None) -> str:
+        """Perform a web search using the specified browser or system default."""
+        clean_query = str(query or "").strip()
+        if not clean_query:
+            return "Error: search query is required."
+        
+        from urllib.parse import quote_plus
+        url = f"https://www.google.com/search?q={quote_plus(clean_query)}"
+        
+        try:
+            system_name = platform.system()
+            target_browser = str(browser or "").strip().lower()
+            
+            if system_name == "Darwin":
+                if target_browser == "safari" or "safari" in clean_query.lower():
+                    # Native Safari search
+                    self.open_application("Safari")
+                    time.sleep(0.5)
+                    # Open new window if requested or just use current
+                    subprocess.run(["osascript", "-e", 'tell application "Safari" to make new document'], check=False)
+                    self.open_url(url)
+                    return f"Performed Safari search for: {clean_query}"
+                
+                # Default behavior for macOS: just open the URL
+                self.open_url(url)
+                return f"Performed search for: {clean_query}"
+            
+            # Windows/Linux
+            self.open_url(url)
+            return f"Performed search for: {clean_query}"
+        except Exception as e:
+            return f"Error performing search: {e}"
+
     def take_screenshot(self, open_after: bool = True, path: Optional[str] = None) -> str:
         h = self._host
         unavailable = h._ensure_screenshot_ready()
@@ -2326,8 +2375,16 @@ class DesktopController:
                 label = "video thumbnail"
             else:
                 ratios = [
+                    (0.20, 0.24),
+                    (0.24, 0.24),
+                    (0.28, 0.24),
+                    (0.20, 0.30),
                     (0.24, 0.30),
-                    (0.24, 0.40),
+                    (0.28, 0.30),
+                    (0.20, 0.36),
+                    (0.24, 0.36),
+                    (0.28, 0.36),
+                    (0.34, 0.30),
                     (0.38, 0.30),
                 ]
                 label = "search result"
@@ -2344,6 +2401,8 @@ class DesktopController:
                     return f"Moved to icon '{label}' at ({sx},{sy}) using layout heuristic."
                 before = self._crop_region(shot, ix, iy, radius=64)
                 pyautogui.click()
+                if wants_result:
+                    time.sleep(0.35)
                 changed = self._did_click_change_region(before, sx, sy)
                 watch_ok = False
                 if wants_video:
@@ -2525,11 +2584,14 @@ class DesktopController:
     @staticmethod
     def _should_use_clipboard_typing(text: str) -> bool:
         value = str(text or "")
+        # Use clipboard for URLs
         if re.search(r"https?://|www\.", value, flags=re.IGNORECASE):
             return True
-        if len(value) >= 24 and re.search(r"[@:/=_%#?&,+]", value):
+        # Use clipboard for anything moderately long to avoid layout/speed issues
+        if len(value) >= 10:
             return True
-        if re.search(r"[`~^|<>\\]", value):
+        # Use clipboard for special characters that often fail in pyautogui
+        if re.search(r"[@:/=_%#?&,+`~^|<>\\]", value):
             return True
         return False
 
@@ -2875,6 +2937,12 @@ class DesktopController:
             return base
         return None
 
+    def _as_applescript_date(self, dt: datetime.datetime) -> str:
+        """Helper to create a locale-independent AppleScript date object."""
+        now = datetime.datetime.now()
+        diff_seconds = int((dt - now).total_seconds())
+        return f"((current date) + {diff_seconds})"
+
     def create_reminder(self, text: Optional[str]) -> str:
         try:
             if platform.system() != "Darwin":
@@ -2896,10 +2964,10 @@ class DesktopController:
             dt = self._nlp_datetime_from_text(t)
             esc_name = t.replace('"', '\\"')
             if dt:
-                datestr = dt.strftime("%B %d, %Y %I:%M:%S %p")
+                as_date = self._as_applescript_date(dt)
                 script = (
                     'tell application "Reminders" '
-                    f'to make new reminder with properties {{name:"{esc_name}", due date:date "{datestr}"}}'
+                    f'to make new reminder with properties {{name:"{esc_name}", due date:{as_date}}}'
                 )
             else:
                 script = f'tell application "Reminders" to make new reminder with properties {{name:"{esc_name}"}}'
@@ -2980,14 +3048,14 @@ class DesktopController:
                     if delta <= 0:
                         delta += 7
                     start_dt = base_dt + datetime.timedelta(days=delta)
-                    start = start_dt.strftime("%B %d, %Y %I:%M:%S %p")
+                    start = self._as_applescript_date(start_dt)
                     end_dt = start_dt + datetime.timedelta(hours=1)
-                    ending = end_dt.strftime("%B %d, %Y %I:%M:%S %p")
+                    ending = self._as_applescript_date(end_dt)
                     lines = [
                         'tell application "Calendar"',
                         'set cal to first calendar whose writable is true',
                     ]
-                    prop_parts = [f'summary:"{esc_summary}"', f'start date:date "{start}"', f'end date:date "{ending}"']
+                    prop_parts = [f'summary:"{esc_summary}"', f'start date:{start}', f'end date:{ending}']
                     if location:
                         esc_loc = location.replace('"', '\\"')
                         prop_parts.append(f'location:"{esc_loc}"')
@@ -3010,14 +3078,14 @@ class DesktopController:
                 err = errors[0][1] if errors else "unknown error"
                 return f"Error creating weekday events: {err}"
             if dt:
-                start = dt.strftime("%B %d, %Y %I:%M:%S %p")
+                start = self._as_applescript_date(dt)
                 end_dt = dt + datetime.timedelta(hours=1)
-                ending = end_dt.strftime("%B %d, %Y %I:%M:%S %p")
+                ending = self._as_applescript_date(end_dt)
                 lines = [
                     'tell application "Calendar"',
                     'set cal to first calendar whose writable is true',
                 ]
-                prop_parts = [f'summary:"{esc_summary}"', f'start date:date "{start}"', f'end date:date "{ending}"']
+                prop_parts = [f'summary:"{esc_summary}"', f'start date:{start}', f'end date:{ending}']
                 if location:
                     esc_loc = location.replace('"', '\\"')
                     prop_parts.append(f'location:"{esc_loc}"')

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import DomainRouter from "./components/DomainRouter.jsx";
 import ErrorBanner from "./components/layout/ErrorBanner.jsx";
 import SignalBar from "./components/layout/SignalBar.jsx";
@@ -8,17 +8,25 @@ import ErrorBoundary from "./components/layout/ErrorBoundary.jsx";
 import useSecretaryConsole from "./hooks/useSecretaryConsole.js";
 
 function App() {
-  const { activeDomain, setActiveDomain, startupError, bannerError, domains } = useSecretaryConsole();
+  const { navEntries, activeDomain, setActiveDomain, startupError, bannerError, domains } = useSecretaryConsole();
   const [settingsOpen, setSettingsOpen] = useState(false);
   const widgetMode = new URLSearchParams(window.location.search).get("widget") === "1";
+  const validDomains = useMemo(
+    () =>
+      new Set(
+        (Array.isArray(navEntries) ? navEntries : [])
+          .map((entry) => (Array.isArray(entry) ? String(entry[0] || "").trim() : ""))
+          .filter(Boolean)
+      ),
+    [navEntries]
+  );
 
-  // Force redirect to 'assistant' if on 'overview' or invalid domain
+  // Keep domain state valid after upgrades / stale local state.
   useEffect(() => {
-    const validDomains = ['assistant', 'automation', 'memory', 'logs', 'voice'];
-    if (!validDomains.includes(activeDomain)) {
-      setActiveDomain('assistant');
+    if (!validDomains.has(activeDomain)) {
+      setActiveDomain("assistant");
     }
-  }, [activeDomain, setActiveDomain]);
+  }, [activeDomain, setActiveDomain, validDomains]);
 
   if (widgetMode) {
     return (
@@ -44,7 +52,7 @@ function App() {
         </div>
       )}
       <div className="main-layout">
-        <NavSpine activeDomain={activeDomain} onSelect={setActiveDomain} />
+        <NavSpine activeDomain={activeDomain} onSelect={setActiveDomain} domainEntries={navEntries} />
         <div className="content-area">
           <ErrorBoundary>
             <DomainRouter activeDomain={activeDomain} domains={domains} />

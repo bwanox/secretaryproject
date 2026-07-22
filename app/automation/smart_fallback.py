@@ -496,9 +496,10 @@ class SmartFallbackEngine:
             return None
         
         # Build context for LLM
+        intent_info = f"- User Intent: {context.user_intent}\n" if context.user_intent else ""
         prompt = f"""You are an intelligent automation recovery planner. An automation action failed and you need to plan the best recovery strategy.
 
-FAILED ACTION:
+{intent_info}FAILED ACTION:
 - Tool: {context.tool}
 - Action: {context.action}
 - Parameters: {json.dumps(context.params)}
@@ -509,17 +510,19 @@ FAILED ACTION:
 
 TASK: Generate 2-3 alternative approaches to accomplish this task, ordered from most likely to succeed to least. 
 
+CRITICAL: Your recovery plan MUST target the same application or goal as the failed action. Do NOT suggest unrelated actions (like playing music if the goal was browser navigation).
+
 Return ONLY a JSON array of plan steps. Each step should have:
 - "strategy": one of "applescript", "url_scheme", "keyboard_shortcut", "ai_vision", "spotlight", "terminal"
 - "command": the exact command to run (AppleScript code, URL, shortcut keys, shell command)
 - "vision_prompt": (only for ai_vision) detailed description of UI element to find and click
 - "reason": brief explanation of why this approach might work
 
-Example response for "play music in Spotify":
+Example response for "search for a file":
 [
-  {{"strategy": "applescript", "command": "tell application \\"Spotify\\" to play", "reason": "Direct AppleScript control is most reliable"}},
-  {{"strategy": "url_scheme", "command": "spotify:", "reason": "URL scheme will open/focus Spotify"}},
-  {{"strategy": "ai_vision", "vision_prompt": "Find the large green circular play button in the center of Spotify window", "reason": "Visual detection of play button"}}
+  {{"strategy": "applescript", "command": "tell application \\"Finder\\" to reveal POSIX file \\"/path/to/file\\"", "reason": "Direct AppleScript control is most reliable"}},
+  {{"strategy": "spotlight", "command": "filename", "reason": "Spotlight search is a robust system-wide fallback"}},
+  {{"strategy": "ai_vision", "vision_prompt": "Find the magnifying glass icon in the top right corner", "reason": "Visual detection of search icon"}}
 ]
 
 Return only the JSON array, no other text."""

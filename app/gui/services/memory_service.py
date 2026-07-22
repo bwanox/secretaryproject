@@ -189,6 +189,7 @@ class MemoryService:
                     "categories": row_categories,
                     "importance": importance,
                     "confidence": confidence,
+                    "usage_count": int(metadata.get("usage_count") or 0),
                     "is_outdated": is_outdated,
                     "content": row_content,
                     "explanation": explanation,
@@ -301,6 +302,204 @@ class MemoryService:
 
     def mark_outdated(self, memory_id: str) -> Dict[str, Any]:
         return self._update_memory_state(memory_id, action="outdated")
+
+    def _get_execution_intent(self, action: str, params: Dict[str, Any]) -> str:
+        """Lightweight intent detection for task execution."""
+        lowered_action = action.lower()
+        # Check params for keywords
+        text_content = str(params.get("text") or params.get("title") or params.get("goal") or "").lower()
+        
+        if "remind" in lowered_action or "reminder" in lowered_action or "remind" in text_content:
+            return "planning"
+        if "calendar" in lowered_action or "event" in lowered_action or "meeting" in text_content:
+            return "scheduling"
+        if "search" in lowered_action or "browse" in lowered_action or "find" in text_content:
+            return "research"
+        return "general"
+
+    def analyze_and_store(self, execution_context: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Triggered after task execution to analyze behavior and update the memory layer.
+        """
+        h = self._host
+        if not execution_context or not h._assistant_memory_enabled:
+            return {"success": False, "reason": "Memory or context disabled"}
+
+        # 1. Behavior Extraction Layer
+        action = str(execution_context.get("action", "")).strip()
+        params = execution_context.get("params", {})
+        success = bool(execution_context.get("success", False))
+        
+        if not action:
+            return {"success": False, "reason": "Missing action"}
+
+        intent = self._get_execution_intent(action, params)
+        
+        # Extract traits/patterns from the action itself
+        behavior_facts = []
+        if intent == "planning" and success:
+            behavior_facts.append({
+                "content": "User uses reminders for planning and task management.",
+                "categories": ["habits", "schedule", "work"],
+                "importance": 1
+            })
+            behavior_facts.append({
+                "content": "User exhibits organized behavior through proactive reminder setting.",
+                "categories": ["profile", "habits"],
+                "importance": 1
+            })
+        elif intent == "scheduling" and success:
+            behavior_facts.append({
+                "content": "User relies on calendar for scheduling and time management.",
+                "categories": ["habits", "schedule"],
+                "importance": 1
+            })
+        elif intent == "research" and success:
+            behavior_facts.append({
+                "content": "User frequently uses web search for information gathering.",
+                "categories": ["habits", "research"],
+                "importance": 1
+            })
+
+        # 2. Persist extracted behavior facts
+        saved_count = 0
+        for fact in behavior_facts:
+            self._persist_behavior_fact(fact)
+            saved_count += 1
+
+        # 3. Trigger promotion logic
+        self._promote_patterns()
+
+        if saved_count > 0:
+            h._append_activity(f"Analyzed task execution: {action} (intent={intent}). Captured {saved_count} behavioral insights.", level="success")
+        
+        return {"success": True, "captured": saved_count}
+
+    def _persist_behavior_fact(self, fact: Dict[str, Any]) -> None:
+        h = self._host
+        content = fact["content"]
+        categories = fact["categories"]
+        importance = fact["importance"]
+
+        # Check for similar existing facts to update confidence/importance instead of duplicating
+        snapshot = h._get_memory_cache_snapshot()
+        similar_found = False
+        for row in reversed(snapshot):
+            if h._normalize_memory_kind(row.get("memory_kind")) != "trait":
+                continue
+            
+            existing_content = str(row.get("content", "")).lower()
+            if content.lower() in existing_content or existing_content in content.lower():
+                # Found a similar fact, reinforce it
+                memory_id = row.get("id")
+                if memory_id:
+                    self.reinforce_memory(str(memory_id))
+                    similar_found = True
+                    break
+        
+        if not similar_found:
+            h._persist_assistant_memory(
+                role="system",
+                content=content,
+                source="memory",
+                memory_kind="trait",
+                categories=categories,
+                importance=importance,
+                summary_key="",
+                extra_metadata={"confidence": 0.4, "usage_count": 1}
+            )
+
+    def _promote_patterns(self) -> None:
+        """
+        Promotion logic: if usage_count >= 2 or confidence >= 0.6: promote_to_pattern()
+        Also checks similar MOMENTS for rapid promotion.
+        """
+        h = self._host
+        snapshot = h._get_memory_cache_snapshot()
+        
+        # Count similar moments for faster pattern recognition
+        moment_counts: Dict[str, int] = {}
+        for row in snapshot:
+            if h._normalize_memory_kind(row.get("memory_kind", "chat")) == "chat" and row.get("role") == "user":
+                content = h._collapse_text(str(row.get("content", ""))).lower()
+                if "remind" in content:
+                    key = "planning"
+                    moment_counts[key] = moment_counts.get(key, 0) + 1
+                elif "calendar" in content or "meeting" in content:
+                    key = "scheduling"
+                    moment_counts[key] = moment_counts.get(key, 0) + 1
+        
+        # Count occurrences of traits to see if they should be promoted to patterns
+        trait_counts: Dict[str, List[Any]] = {} # content_hash -> [count, latest_id]
+        
+        for row in snapshot:
+            if h._normalize_memory_kind(row.get("memory_kind")) != "trait":
+                continue
+            
+            content = str(row.get("content", "")).strip()
+            if not content:
+                continue
+            
+            # Simple normalization for counting
+            norm_content = re.sub(r"\s+", " ", content.lower())
+            if norm_content not in trait_counts:
+                trait_counts[norm_content] = [0, row.get("id")]
+            trait_counts[norm_content][0] += 1
+            
+        for norm_content, (count, latest_id) in trait_counts.items():
+            # Promotion logic: promote if seen twice (via usage_count) OR confidence reaches 0.6
+            confidence = 0.0
+            usage_count = 0
+            for row in snapshot:
+                if int(row.get("id") or 0) == int(latest_id or 0):
+                    metadata = row.get("metadata") or row.get("extra_metadata", {})
+                    confidence = float(row.get("confidence") or metadata.get("confidence") or 0.5)
+                    usage_count = int(metadata.get("usage_count") or 1)
+                    break
+            
+            # Rapid promotion check: if we have many similar moments, boost usage_count
+            if "planning" in norm_content and moment_counts.get("planning", 0) >= 3:
+                usage_count = max(usage_count, 3)
+            elif "scheduling" in norm_content and moment_counts.get("scheduling", 0) >= 3:
+                usage_count = max(usage_count, 3)
+            
+            if usage_count >= 2 or confidence >= 0.6:
+                self._promote_trait_to_pattern(norm_content, latest_id)
+
+    def _promote_trait_to_pattern(self, norm_content: str, trait_id: Any) -> None:
+        h = self._host
+        snapshot = h._get_memory_cache_snapshot()
+        original_trait = None
+        for row in snapshot:
+            if int(row.get("id") or 0) == int(trait_id or 0):
+                original_trait = row
+                break
+        
+        if not original_trait:
+            return
+
+        content = original_trait.get("content")
+        categories = original_trait.get("categories", [])
+        
+        # Check if a pattern already exists
+        pattern_exists = False
+        for row in snapshot:
+            if h._normalize_memory_kind(row.get("memory_kind")) == "pattern":
+                if norm_content in str(row.get("content", "")).lower():
+                    pattern_exists = True
+                    break
+        
+        if not pattern_exists:
+            h._persist_assistant_memory(
+                role="system",
+                content=f"Observed pattern: {content}",
+                source="memory",
+                memory_kind="pattern",
+                categories=categories,
+                importance=3,
+                summary_key=f"pattern:{re.sub(r'[^a-z0-9]', '_', norm_content[:30])}"
+            )
+            h._append_activity(f"Promoted behavioral trait to pattern: {content}", level="success")
 
     def reflect_on_memory(self, save_recursive: bool = True) -> Dict[str, Any]:
         h = self._host
@@ -722,14 +921,21 @@ class MemoryService:
                 entry = None
             
             if entry:
+                metadata = entry.extra_metadata or {}
                 if action == "reinforce":
-                    entry.confidence = min(1.0, (entry.confidence or 0.5) + 0.1)
-                    entry.importance = min(10, (entry.importance or 0) + 1)
+                    entry.confidence = min(1.0, (float(entry.confidence) if entry.confidence is not None else 0.5) + 0.1)
+                    entry.importance = min(10, (int(entry.importance) if entry.importance is not None else 0) + 1)
+                    metadata["usage_count"] = int(metadata.get("usage_count") or 0) + 1
+                    metadata["confidence"] = entry.confidence
+                    entry.extra_metadata = metadata
                 elif action == "weaken":
-                    entry.confidence = max(0.0, (entry.confidence or 0.5) - 0.1)
+                    entry.confidence = max(0.0, (float(entry.confidence) if entry.confidence is not None else 0.5) - 0.1)
+                    metadata["confidence"] = entry.confidence
+                    entry.extra_metadata = metadata
                 elif action == "outdated":
                     entry.is_outdated = True
                 
+                session.add(entry)
                 session.commit()
                 # Refresh cache
                 h._load_assistant_history_from_store()

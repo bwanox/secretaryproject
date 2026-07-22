@@ -64,6 +64,10 @@ class BrowserClickSelector(BaseAction):
     action: Literal["browser.click_selector"]
     selector: str = Field(..., description="CSS selector to click in the browser")
 
+class BrowserClickFirstHrefContaining(BaseAction):
+    action: Literal["browser.click_first_href_containing"]
+    substring: str = Field(..., description="Substring that must appear in the link href (Google /url?q= redirects are decoded)")
+
 class BrowserFillField(BaseAction):
     action: Literal["browser.fill_field"]
     field: str = Field(..., description="Label/placeholder/name of the field to fill")
@@ -213,6 +217,7 @@ class DriverAction(BaseModel):
 AutomationAction = Union[
     OpenApp, FocusApp, CloseApp, ClickText, ClickIcon, TypeText,
     PressKey, PressHotkey, Scroll, OpenUrl, BrowserClickText, BrowserClickSelector,
+    BrowserClickFirstHrefContaining,
     BrowserFillField, BrowserPressKey, BrowserSetFileInput, BrowserScrape, PlayMusic, StopMusic,
     N8nRunWorkflow,
     SetVolume, Wait, WaitForText, WaitForApp, WaitForChange,

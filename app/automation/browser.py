@@ -191,6 +191,64 @@ class BrowserManager:
         except Exception as e:
             return f"Error clicking selector: {e}"
 
+    def click_first_href_containing(self, substring: str, timeout_ms: int = 25000) -> str:
+        """
+        Click the first <a href> whose URL (or Google /url?q= redirect target) contains *substring*.
+        Prefer organic results (#rso / #search) so header/footer links are skipped when possible.
+        """
+        if self.page is None:
+            return "Error: browser page is not initialized."
+        needle = (substring or "").strip().lower()
+        if not needle:
+            return "Error: empty substring"
+        try:
+            self.page.wait_for_load_state("domcontentloaded", timeout=min(int(timeout_ms), 30000))
+        except Exception:
+            pass
+        try:
+            clicked = self.page.evaluate(
+                """(needle) => {
+                  const n = needle.toLowerCase();
+                  function matches(href) {
+                    if (!href) return false;
+                    const h = href.toLowerCase();
+                    if (h.includes(n)) return true;
+                    if (h.includes('/url?') || (h.includes('google.') && h.includes('url?'))) {
+                      try {
+                        const abs = h.startsWith('http') ? h : (window.location.origin + (h.startsWith('/') ? h : '/' + h));
+                        const u = new URL(abs);
+                        const q = (u.searchParams.get('q') || u.searchParams.get('url') || '').toLowerCase();
+                        if (q.includes(n)) return true;
+                      } catch (e) {}
+                    }
+                    return false;
+                  }
+                  const roots = [];
+                  const rso = document.querySelector('#rso');
+                  const sr = document.querySelector('#search');
+                  if (rso) roots.push(rso);
+                  if (sr) roots.push(sr);
+                  if (!roots.length) roots.push(document.body);
+                  for (const root of roots) {
+                    const anchors = root.querySelectorAll('a[href]');
+                    for (let i = 0; i < anchors.length; i++) {
+                      const href = anchors[i].getAttribute('href') || '';
+                      if (matches(href)) {
+                        anchors[i].click();
+                        return true;
+                      }
+                    }
+                  }
+                  return false;
+                }""",
+                needle,
+            )
+        except Exception as e:
+            return f"Error resolving link: {e}"
+        if not clicked:
+            return "Error: no anchor found whose href matches substring (including Google redirect URLs)"
+        return "Clicked first matching link."
+
     def click_text(self, text: str):
         if self.page is None:
             return "Error clicking text: browser page is not initialized."

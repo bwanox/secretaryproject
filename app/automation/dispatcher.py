@@ -609,6 +609,7 @@ class ActionDispatcher:
                 a = str(action or "").strip().lower()
                 browser_actions = {
                     "open_page", "extract_content", "scrape", "click_selector", "click_text",
+                    "click_first_href_containing",
                     "fill_field", "press_key", "set_file_input", "search"
                 }
                 desktop_actions = {
@@ -631,7 +632,12 @@ class ActionDispatcher:
             "ocr_image",
         }
                 if a in browser_actions:
-                    tool = "browser"
+                    # Prefer desktop native browser control if Safari is mentioned
+                    query_hint = str(params.get("query") or params.get("url") or "").lower()
+                    if "safari" in query_hint or "safari" in str(action).lower():
+                        tool = "desktop"
+                    else:
+                        tool = "browser"
                 elif a in desktop_actions:
                     tool = "desktop"
                 elif a in skill_actions:
@@ -680,10 +686,11 @@ class ActionDispatcher:
             return "Denied by user."
         try:
             started = time.monotonic()
+            intent = command.get("intent")
             if tool == "browser":
                 result = self._handle_browser(action, params)
             elif tool in ("desktop", "open_app"):
-                result = self._handle_desktop(action, params)
+                result = self._handle_desktop(action, params, intent)
             elif tool == "n8n":
                 result = self._handle_n8n(action, params)
             elif tool == "skill":
@@ -772,6 +779,11 @@ class ActionDispatcher:
             )
         elif action == "click_selector":
             return self.browser.click_selector(params.get("selector"))
+        elif action == "click_first_href_containing":
+            return self.browser.click_first_href_containing(
+                params.get("substring") or params.get("needle") or "",
+                timeout_ms=int(params.get("timeout_ms", 25000) or 25000),
+            )
         elif action == "click_text":
             return self.browser.click_text(params.get("text"))
         elif action == "fill_field":
@@ -2391,14 +2403,14 @@ class ActionDispatcher:
             pass
         return summary
 
-    def _handle_desktop(self, action, params):
+    def _handle_desktop(self, action, params, intent: Optional[str] = None):
         """Handle desktop action with smart fallback support."""
         # Define primary action based on action type
         primary_result = self._execute_desktop_action(action, params)
         
         # Check if primary action failed and smart fallback is available
         if self._should_use_fallback(primary_result, action):
-            fallback_result = self._try_smart_fallback("desktop", action, params, primary_result)
+            fallback_result = self._try_smart_fallback("desktop", action, params, primary_result, intent)
             if fallback_result:
                 return fallback_result
         
@@ -2422,6 +2434,11 @@ class ActionDispatcher:
             return self.desktop.take_screenshot(params.get("open", True) is not False, params.get("path"))
         elif action == "open_file":
             return self.desktop.open_file(params.get("path"))
+        elif action == "open_url" or action == "open_page":
+            url = params.get("url") or params.get("query")
+            return self.desktop.open_url(url)
+        elif action == "search":
+            return self.desktop.search(params.get("query"), params.get("browser"))
         elif action == "set_volume":
             return self.desktop.set_volume(params.get("level"), params.get("delta"))
         elif action == "create_directory":
@@ -2840,6 +2857,7 @@ function run() {
         action: str,
         params: dict,
         original_error: str,
+        intent: Optional[str] = None,
     ) -> Optional[str]:
         """Try smart fallback strategies for failed action."""
         if not self._fallback_engine or not SMART_FALLBACK_AVAILABLE:
@@ -2851,6 +2869,7 @@ function run() {
                 action=action,
                 params=params or {},
                 original_error=original_error,
+                user_intent=intent,
             )
             
             # Define a no-op primary (since we already tried)

@@ -97,8 +97,37 @@ class BaseLane:
     def _point_id(user_key: str, memory_id: str) -> int:
         """Generate deterministic point ID from user_key and memory_id."""
         seed = f"{user_key}:{memory_id}".encode("utf-8")
-        value = int.from_bytes(hashlib.sha256(seed).digest()[0:8], "big")
-        return value % (2**63 - 1)
+        return int(hashlib.sha256(seed).digest()[0:8].hex(), 16) % (2**63)
+
+    def _search(
+        self,
+        collection_name: str,
+        query_vector: List[float],
+        query_filter: Optional[qmodels.Filter] = None,
+        limit: int = 10,
+        with_payload: bool = True,
+    ) -> List[Any]:
+        """Defensive search helper to handle QdrantClient version differences."""
+        client = self._get_client()
+        if hasattr(client, "search"):
+            return client.search(
+                collection_name=collection_name,
+                query_vector=query_vector,
+                query_filter=query_filter,
+                limit=limit,
+                with_payload=with_payload,
+            )
+        elif hasattr(client, "query_points"):
+            # Fallback for newer qdrant-client versions
+            return client.query_points(
+                collection_name=collection_name,
+                query=query_vector,
+                query_filter=query_filter,
+                limit=limit,
+                with_payload=with_payload,
+            ).points
+        else:
+            raise AttributeError(f"'QdrantClient' instance has no 'search' or 'query_points' attribute.")
 
 
 class RawLane(BaseLane):
@@ -306,7 +335,7 @@ class FactLane(BaseLane):
         
         filter_cond = qmodels.Filter(must=must_conditions)
         
-        results = self._get_client().search(
+        results = self._search(
             collection_name=self.collection_name,
             query_vector=vector,
             query_filter=filter_cond,
@@ -512,7 +541,7 @@ class SummaryLane(BaseLane):
         
         filter_cond = qmodels.Filter(must=must_conditions)
         
-        results = self._get_client().search(
+        results = self._search(
             collection_name=self.collection_name,
             query_vector=vector,
             query_filter=filter_cond,
@@ -748,7 +777,7 @@ class BeliefLane(BaseLane):
         
         filter_cond = qmodels.Filter(must=must_conditions)
         
-        results = self._get_client().search(
+        results = self._search(
             collection_name=self.collection_name,
             query_vector=vector,
             query_filter=filter_cond,

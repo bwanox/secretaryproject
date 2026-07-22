@@ -6,6 +6,7 @@ export const DOMAIN_ORDER = [
   ["persona", "Persona Engine"],
   ["memory", "Memory"],
   ["logs", "Logs"],
+  ["voice", "Voice"],
 ];
 
 export const TRAIT_GROUPS = {

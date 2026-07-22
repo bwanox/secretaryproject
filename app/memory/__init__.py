@@ -16,6 +16,15 @@ Retrieval budget:
 - 2-3 task/context-relevant facts
 - 1 recent conversational snippet
 """
+from app.memory.config import (
+    CATEGORY_KEYWORDS,
+    MEMORY_CATEGORY_ORDER,
+    PREFERENCE_REQUEST_KEYWORDS,
+    FILTERED_REQUEST_PREFIXES,
+    is_preference_request,
+    should_skip_fact_extraction,
+    get_categories_for_text,
+)
 from app.memory.models import (
     BeliefMemory,
     FactMemory,
@@ -53,6 +62,14 @@ from app.memory.summarizer import (
 
 
 __all__ = [
+    # Config
+    "CATEGORY_KEYWORDS",
+    "MEMORY_CATEGORY_ORDER",
+    "PREFERENCE_REQUEST_KEYWORDS",
+    "FILTERED_REQUEST_PREFIXES",
+    "is_preference_request",
+    "should_skip_fact_extraction",
+    "get_categories_for_text",
     # Models
     "BeliefMemory",
     "FactMemory",

@@ -36,7 +36,7 @@ function OverviewDomain({
   const needsSetup = !health?.LLM || !health?.PostgreSQL || !health?.Qdrant;
 
   return (
-    <div className="domain domain-animate">
+    <div className="domain domain-animate" style={{ flex: 1, minHeight: 0, overflowY: "auto" }}>
       <DomainHeader title="Overview" subtitle="Minimal system state and activity signal" />
 
       {needsSetup && (

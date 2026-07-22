@@ -223,7 +223,10 @@ class AutomationService:
             cm = getattr(h, "_context_manager", None)
             if cm is not None:
                 try:
-                    ctx = cm.get_context_text(goal=combined_goal, max_items=12)
+                    if hasattr(h, "_task_agent_context_text"):
+                        ctx = h._task_agent_context_text(combined_goal, max_items=12)
+                    else:
+                        ctx = cm.get_context_text(goal=combined_goal, max_items=12)
                 except Exception:
                     ctx = ""
             if ctx:
@@ -470,6 +473,27 @@ class AutomationService:
             "success": success,
         }
         h._emit("automation_result", payload)
+
+        # TRIGGER MEMORY ANALYSIS: Capture structured task flow
+        try:
+            memory_service = getattr(h, "_memory_service", None)
+            if memory_service is not None and h._assistant_memory_enabled:
+                import threading
+                analysis_ctx = {
+                    "type": "task_execution",
+                    "action": command.get("action") or action_name,
+                    "params": command.get("params") or command.get("arguments") or {},
+                    "success": success,
+                    "result": result_str
+                }
+                threading.Thread(
+                    target=memory_service.analyze_and_store,
+                    args=(analysis_ctx,),
+                    daemon=True
+                ).start()
+        except Exception:
+            pass
+
         try:
             h._adapt_persona_from_automation_payload(payload)
         except Exception:

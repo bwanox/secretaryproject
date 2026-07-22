@@ -134,7 +134,10 @@ def _regex_matches(state: ScreenState, pattern: str) -> bool:
 def _hash_screen(state: ScreenState) -> str:
     """Quick hash of screen state for change detection."""
     parts = [state.app_name or "", state.window_title or ""]
-    parts.extend(sorted(state.visible_text[:20]))
+    # Use more text items and include coordinates/size if available to detect layout shifts
+    parts.extend(sorted(state.visible_text[:50]))
+    if state.ui_elements:
+        parts.append(str(len(state.ui_elements)))
     return "|".join(parts)
 
 

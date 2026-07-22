@@ -184,7 +184,13 @@ function AutomationDomain({
   onPreviewAgentPlan,
   onEnqueueAgentTask,
   onRunCoordinatorPipeline,
+  onRunAgentGraph,
   onGenerateAgentWorkflow,
+  onListTasks,
+  onPauseTasks,
+  onCancelTask,
+  onUpdateTaskPriority,
+  onRetryTask,
   onSetAutomationPolicyAllow,
   onSetAutomationPolicyPermissive,
 }) {

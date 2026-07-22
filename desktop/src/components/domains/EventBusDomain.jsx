@@ -15,7 +15,7 @@ function EventBusDomain({
   onClearEventMonitor,
 }) {
   return (
-    <div className="domain domain-animate">
+    <div className="domain domain-animate" style={{ flex: 1, minHeight: 0, overflow: "hidden", display: "flex", flexDirection: "column" }}>
       <DomainHeader title="Event Bus" subtitle="Publish and monitor structured flow" />
 
       <section className="section">
@@ -39,7 +39,7 @@ function EventBusDomain({
         </div>
       </section>
 
-      <section className="section grow">
+      <section className="section grow" style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
         <div className="section-title">Stream</div>
         <div className="event-stream-head">
           <button
@@ -54,7 +54,7 @@ function EventBusDomain({
             Clear
           </button>
         </div>
-        <div ref={monitorRef} className="log-stream mono">
+        <div ref={monitorRef} className="log-stream mono" style={{ flex: 1, minHeight: 0, overflowY: "auto" }}>
           {eventMonitorLines.map((line, idx) => (
             <div key={`${idx}_${line}`} className="log-line">
               {line}

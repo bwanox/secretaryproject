@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-import queue
+import queu
 import os
 import random
 import re
@@ -23,6 +23,17 @@ from app.check_bedrock import check_database, check_llm, check_vector_store
 from app.core.event_bus import EventBus
 from app.database import AssistantMemory, AssistantSetting, AssistantBelief, TemporalPattern, Log, get_sync_session, log_event
 from app.llm_client import AssistantLLM, GenerationInterrupted, OllamaClient, ToolCallResponse
+from app.memory.config import (
+    CATEGORY_KEYWORDS,
+    MEMORY_CATEGORY_ORDER,
+    get_categories_for_text,
+    should_skip_fact_extraction,
+)
+try:
+    from app.automation.app_catalog import extract_explicit_apps, resolve_app_name
+except Exception:
+    extract_explicit_apps = None
+    resolve_app_name = None
 try:
     from app.memory_manager import MemoryManager
 
@@ -126,6 +137,10 @@ from app.persona.modes import (
     normalize_persona_mode,
 )
 from app.context.manager import ContextManager
+try:
+    from app.context.models import ContextType
+except Exception:
+    ContextType = None  # type: ignore[assignment]
 from dataclasses import dataclass, field
 
 EventEmitter = Callable[[str, Dict[str, Any]], None]
@@ -188,42 +203,8 @@ class SecretaryService:
     MEMORY_KIND_VALUES = ("moment", "trait", "pattern", "belief")
     MEMORY_SOURCE_VALUES = ("gui", "voice", "memory")
     MEMORY_UNRESTRICTED_SETTING_KEY = "assistant_memory_unrestricted"
-    MEMORY_CATEGORY_ORDER = (
-        "identity",
-        "preferences",
-        "goals",
-        "work",
-        "projects",
-        "schedule",
-        "relationships",
-        "location",
-        "health",
-        "finance",
-        "habits",
-        "profile",
-    )
-    MEMORY_CATEGORY_KEYWORDS: Dict[str, Tuple[str, ...]] = {
-        "identity": ("my name is", "call me", "i am ", "i'm ", "years old", "age "),
-        "preferences": ("i like", "i love", "i prefer", "favorite", "favourite", "i dislike", "i hate"),
-        "goals": ("i want", "my goal", "i plan", "i'm trying", "i am trying", "i need to"),
-        "work": ("i work", "my job", "my role", "my company", "client", "startup", "team"),
-        "projects": ("project", "repository", "repo", "codebase", "build", "shipping", "feature"),
-        "schedule": ("today", "tomorrow", "this week", "deadline", "meeting", "calendar", "schedule"),
-        "relationships": (
-            "my wife",
-            "my husband",
-            "my girlfriend",
-            "my boyfriend",
-            "my friend",
-            "my family",
-            "my mom",
-            "my dad",
-        ),
-        "location": ("i live", "based in", "i am from", "i'm from", "located in"),
-        "health": ("allergy", "medical", "diet", "sleep", "exercise", "medication", "health"),
-        "finance": ("budget", "salary", "income", "expenses", "spend", "cost"),
-        "habits": ("i usually", "i often", "i always", "i never", "routine", "habit"),
-    }
+    MEMORY_CATEGORY_ORDER = MEMORY_CATEGORY_ORDER
+    MEMORY_CATEGORY_KEYWORDS = CATEGORY_KEYWORDS
     TRAIT_GROUPS: Dict[str, List[str]] = {
         "Personality": [
             "openness",
@@ -242,6 +223,7 @@ class SecretaryService:
         self._assistant_lock = threading.Lock()
         self._assistant_history_lock = threading.Lock()
         self._pending_voice_lock = threading.Lock()
+        self._task_agent_dedup_lock = threading.Lock()
         self._closing = False
 
         self.ollama = OllamaClient(timeout=120)
@@ -347,6 +329,22 @@ class SecretaryService:
         self._assistant_history: List[Dict[str, Any]] = []
         self._assistant_plan_telemetry_lock = threading.Lock()
         self._assistant_plan_telemetry: List[Dict[str, Any]] = []
+        self._task_agent_active_goals: Dict[str, float] = {}
+        self._task_agent_last_goal_key: str = ""
+        self._task_agent_last_completed_at: float = 0.0
+        self._task_agent_last_result: Optional[Dict[str, Any]] = None
+        self._task_agent_dedup_window_sec = self._env_float(
+            "TASK_AGENT_DEDUP_WINDOW_SEC",
+            90.0,
+            min_value=5.0,
+            max_value=600.0,
+        )
+        self._task_agent_active_ttl_sec = self._env_float(
+            "TASK_AGENT_ACTIVE_TTL_SEC",
+            180.0,
+            min_value=10.0,
+            max_value=1800.0,
+        )
         self._assistant_session_cutoff_at: Optional[datetime] = None
         self._project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
         self._assistant_memory_enabled = False
@@ -1210,29 +1208,14 @@ class SecretaryService:
 
     @classmethod
     def _categorize_text(cls, value: str) -> List[str]:
-        text = cls._collapse_text(value).lower()
-        if not text:
-            return []
-        categories: List[str] = []
-        for category in cls.MEMORY_CATEGORY_ORDER:
-            keywords = cls.MEMORY_CATEGORY_KEYWORDS.get(category, ())
-            if keywords and any(keyword in text for keyword in keywords):
-                categories.append(category)
-        if not categories and re.search(r"\b(i|i'm|i am|my|me)\b", text):
-            categories.append("profile")
-        return categories[:4]
+        return get_categories_for_text(cls._collapse_text(value))
 
     def _extract_structured_facts(self, prompt: str) -> List[Tuple[str, List[str]]]:
         """
         Uses LLM to extract clean, canonical user traits/facts from user text.
         Returns: [(fact_text, categories_list), ...]
         """
-        if not prompt or len(prompt.split()) < 4:
-            return []
-
-        # 1. Lightweight pre-filter for questions/requests
-        lowered = prompt.lower()
-        if lowered.startswith(("can you", "could you", "would you", "please ", "what ", "when ", "where ", "why ", "how ", "do you")):
+        if should_skip_fact_extraction(prompt):
             return []
 
         extract_prompt = (
@@ -3034,10 +3017,18 @@ class SecretaryService:
 
         session = get_sync_session()
         try:
+            # Add usage_count to metadata for promotion logic
+            if "usage_count" not in metadata:
+                metadata["usage_count"] = 1
+            if "confidence" not in metadata:
+                metadata["confidence"] = 0.5
+
             row = AssistantMemory(
                 user_key=self._assistant_memory_user,
                 role=clean_role,
                 content=clean_content,
+                confidence=metadata["confidence"],
+                importance=clean_importance,
                 extra_metadata=metadata,
             )
             session.add(row)
@@ -3502,7 +3493,21 @@ class SecretaryService:
         inserted = 0
         for fact_text, fact_categories in facts:
             normalized_fact = re.sub(r"\s+", " ", fact_text.strip().lower())
-            if not normalized_fact or normalized_fact in existing_fact_keys:
+            if not normalized_fact:
+                continue
+
+            # Check if it exists to reinforce it
+            existing_id = None
+            for row in snapshot:
+                if self._normalize_memory_kind(row.get("memory_kind", "moment")) != "trait":
+                    continue
+                if normalized_fact in re.sub(r"\s+", " ", str(row.get("content", "")).strip().lower()):
+                    existing_id = row.get("id")
+                    break
+            
+            if existing_id:
+                # REINFORCE instead of skip
+                self._memory_service.reinforce_memory(str(existing_id))
                 continue
 
             merged_categories = self._normalize_memory_categories(prompt_categories + fact_categories)
@@ -5193,6 +5198,21 @@ class SecretaryService:
     def _normalize_tool_name(tool: Any) -> str:
         return str(tool or "").strip().lower()
 
+    @staticmethod
+    def _task_agent_goal_key(prompt: str) -> str:
+        text = str(prompt or "").strip().lower()
+        if not text:
+            return ""
+        marker = re.search(r"(?is)\bcontext\s*:", text)
+        if marker:
+            text = text[: marker.start()].strip()
+        for tag in ("### temporal", "### conversation", "### file"):
+            idx = text.find(tag)
+            if idx > 0:
+                text = text[:idx].strip()
+        text = re.sub(r"\s+", " ", text).strip()
+        return text
+
     def _effective_agent_tools(self, agent_like: Optional[Any]) -> List[str]:
         if agent_like is None:
             return ["skill"]
@@ -5775,38 +5795,6 @@ class SecretaryService:
             dispatcher = self._get_dispatcher()
         except Exception:
             dispatcher = None
-        def llm_generator(prompt_text: str, system_context: Optional[str] = None, format: Optional[str] = None) -> str:
-            chunks: List[str] = []
-            max_chars = 6000
-            try:
-                sc = str(system_context or "").lower()
-                pt = str(prompt_text or "").lower()
-                if "return only a json" in sc or "json array" in sc or "valid json" in sc:
-                    max_chars = 8000
-                if "expand the outline" in pt or "markdown headings" in pt or "## key takeaways" in pt or "write a complete markdown" in pt:
-                    max_chars = 16000
-            except Exception:
-                max_chars = 6000
-            for chunk in self.ollama.generate_response(prompt_text, system_context=system_context, format=format):
-                chunks.append(chunk)
-                if len("".join(chunks)) > max_chars:
-                    break
-            return "".join(chunks).strip()
-        if dispatcher is not None:
-            try:
-                dispatcher.set_llm_generator(llm_generator)
-            except Exception:
-                pass
-        desktop_controller = getattr(dispatcher, "desktop", None)
-        browser_state_provider = None
-        if dispatcher is not None and hasattr(dispatcher, "get_browser_state_summary"):
-            browser_state_provider = dispatcher.get_browser_state_summary
-        proc_memory = None
-        if PROCEDURE_MEMORY_AVAILABLE and ProcedureMemory is not None:
-            try:
-                proc_memory = ProcedureMemory()
-            except Exception:
-                proc_memory = None
         approval_mode = None
         cloud_pref = None
         replan_limit_cfg = None
@@ -5838,6 +5826,69 @@ class SecretaryService:
                             pass
             except Exception:
                 pass
+
+        # --- LLM generator callable ---
+        # The TaskAgent expects a callable (prompt_text, system_context) -> str.
+        # We collect the streaming chunks from the chosen provider into a single string.
+        def llm_generator(prompt_text: str, system_context: Optional[str] = None, format: Optional[str] = None) -> str:
+            chunks: List[str] = []
+            
+            # Use cloud LLM if preferred via config or if global provider is cloud
+            use_cloud = (cloud_pref == "prefer") or (self._assistant_llm_mode != "ollama" and cloud_pref != "avoid")
+            provider = self.cloud_llm if use_cloud else self.ollama
+            
+            # Add a one-time log for the provider being used in this loop
+            if not getattr(llm_generator, "_logged_provider", False):
+                provider_name = self._assistant_cloud_provider if use_cloud else "Ollama (local)"
+                vision_status = "enabled" if os.getenv("SECRETARY_VISION_ENABLED", "true").lower() in ("true", "1", "yes", "on") else "disabled"
+                self._append_activity(f"Agent using {provider_name} for execution (Vision: {vision_status})", level="info")
+                setattr(llm_generator, "_logged_provider", True)
+
+            max_chars = 6000
+            try:
+                sc = str(system_context or "").lower()
+                pt = str(prompt_text or "").lower()
+                if "return only a json" in sc or "json array" in sc or "valid json" in sc:
+                    max_chars = 12000 if use_cloud else 8000
+                if "expand the outline" in pt or "markdown headings" in pt or "## key takeaways" in pt or "write a complete markdown" in pt:
+                    max_chars = 24000 if use_cloud else 16000
+            except Exception:
+                max_chars = 6000
+            gen = None
+            try:
+                gen = provider.generate_response(
+                    prompt=prompt_text,
+                    system_context=system_context,
+                    format=format,
+                )
+            except TypeError:
+                gen = provider.generate_response(
+                    prompt=prompt_text,
+                    system_context=system_context,
+                )
+            for chunk in gen:
+                chunks.append(chunk)
+                if len("".join(chunks)) > max_chars:
+                    break
+            return "".join(chunks).strip()
+
+        if dispatcher is not None:
+            try:
+                dispatcher.set_llm_generator(llm_generator)
+            except Exception:
+                pass
+        
+        desktop_controller = getattr(dispatcher, "desktop", None)
+        browser_state_provider = None
+        if dispatcher is not None and hasattr(dispatcher, "get_browser_state_summary"):
+            browser_state_provider = dispatcher.get_browser_state_summary
+        proc_memory = None
+        if PROCEDURE_MEMORY_AVAILABLE and ProcedureMemory is not None:
+            try:
+                proc_memory = ProcedureMemory()
+            except Exception:
+                proc_memory = None
+
         if dispatcher is not None and approval_mode:
             try:
                 dispatcher.governor.mode = approval_mode
@@ -5871,7 +5922,7 @@ class SecretaryService:
                     desktop_controller=desktop_controller,
                     max_iterations=int(os.getenv("TASK_AGENT_MAX_ITERATIONS", "12")),
                     step_delay=float(os.getenv("TASK_AGENT_STEP_DELAY", "1.0")),
-                    enable_vision=os.getenv("SECRETARY_VISION_ENABLED", "false").lower() in ("true", "1", "yes", "on"),
+                    enable_vision=os.getenv("SECRETARY_VISION_ENABLED", "true").lower() in ("true", "1", "yes", "on"),
                     browser_state_provider=browser_state_provider,
                     governor=getattr(dispatcher, "governor", None),
                     event_emitter=lambda e, d: None,
@@ -5884,11 +5935,12 @@ class SecretaryService:
                 ws = self._capture_world_state(lightweight=True)
                 ctx = ""
                 try:
-                    cm = getattr(self, "_context_manager", None)
-                    if cm is not None:
-                        # Pass history cache to get immediate conversation context
-                        history_snapshot = self._get_memory_cache_snapshot()
-                        ctx = cm.get_context_text(goal=prompt, max_items=12, history=history_snapshot)
+                    history_snapshot = self._get_memory_cache_snapshot()
+                    ctx = self._task_agent_context_text(
+                        prompt,
+                        max_items=12,
+                        history_snapshot=history_snapshot,
+                    )
                 except Exception:
                     ctx = ""
 
@@ -6040,14 +6092,38 @@ class SecretaryService:
         clean = (goal or "").strip()
         if not clean:
             return []
+        lower_goal = clean.lower()
+        explicit_app: Optional[str] = None
+        if extract_explicit_apps is not None:
+            try:
+                matches = extract_explicit_apps(clean, limit=1)
+            except Exception:
+                matches = []
+            if matches:
+                explicit_app = str(matches[0] or "").strip() or None
+        if explicit_app is None:
+            try:
+                for token in ("cursor", "safari", "chrome", "google chrome", "spotify", "vscode", "visual studio code", "finder"):
+                    if re.search(rf"\b{re.escape(token)}\b", lower_goal):
+                        explicit_app = self._normalize_app_name(token)
+                        break
+            except Exception:
+                explicit_app = None
         system_context = (
             "Return ONLY a JSON array of subtasks. Each item must have fields: "
             "index (int), name (string), description (string), hint_tools (array of strings). "
-            "Focus on clear, atomic steps suitable for desktop/browser automation."
+            "Focus on clear, atomic steps suitable for desktop/browser automation.\n"
+            "CRITICAL: Preserve any explicit application names from the user's request (e.g., 'Cursor', 'Safari', 'Spotify'). "
+            "Do not replace them with generic phrases like 'the application'."
         )
         text = ""
         chunks: List[str] = []
-        for chunk in self.ollama.generate_response(clean, system_context=system_context, format=None):
+        provider = self.cloud_llm if getattr(self, "_assistant_llm_mode", "ollama") != "ollama" else self.ollama
+        try:
+            gen = provider.generate_response(prompt=clean, system_context=system_context)
+        except TypeError:
+            gen = provider.generate_response(clean, system_context=system_context)
+        for chunk in gen:
             chunks.append(chunk)
             if len("".join(chunks)) > 2000:
                 break
@@ -6069,6 +6145,19 @@ class SecretaryService:
                             })
             except Exception:
                 steps = []
+        if explicit_app and steps:
+            for s in steps:
+                try:
+                    name = str(s.get("name", "") or "")
+                    desc = str(s.get("description", "") or "")
+                    joined = f"{name}\n{desc}".lower()
+                    if ("open" in joined or "launch" in joined) and explicit_app.lower() not in joined:
+                        if desc:
+                            s["description"] = f"Launch {explicit_app}. {desc}"
+                        else:
+                            s["description"] = f"Launch {explicit_app}."
+                except Exception:
+                    continue
         return steps
 
     def _run_decomposed_goal(self, goal: str, steps: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -6089,6 +6178,69 @@ class SecretaryService:
         payload = {"success": all(x.get("success") for x in out_steps), "result": summary, "steps": out_steps, "source": "goal_decomposer"}
         return payload
 
+    @staticmethod
+    def _task_agent_needs_conversation_context(prompt: str) -> bool:
+        text = str(prompt or "").strip().lower()
+        if not text:
+            return False
+        referential_phrases = (
+            "make it",
+            "turn it",
+            "convert it",
+            "save it",
+            "save that",
+            "turn that",
+            "convert that",
+            "this into",
+            "that into",
+            "as above",
+            "previous answer",
+            "last response",
+        )
+        return any(phrase in text for phrase in referential_phrases)
+
+    @staticmethod
+    def _task_agent_needs_file_context(prompt: str) -> bool:
+        text = str(prompt or "").strip().lower()
+        if not text:
+            return False
+        file_terms = (
+            "file",
+            "folder",
+            "document",
+            "pdf",
+            "download",
+            "desktop",
+            "open recent",
+            "latest file",
+        )
+        return any(term in text for term in file_terms)
+
+    def _task_agent_context_text(
+        self,
+        prompt: str,
+        *,
+        max_items: int = 12,
+        history_snapshot: Optional[List[Dict[str, Any]]] = None,
+    ) -> str:
+        cm = getattr(self, "_context_manager", None)
+        if cm is None or ContextType is None:
+            return ""
+        context_types = {ContextType.TEMPORAL, ContextType.SYSTEM_STATE}
+        if self._task_agent_needs_conversation_context(prompt):
+            context_types.add(ContextType.CONVERSATION)
+        if self._task_agent_needs_file_context(prompt):
+            context_types.add(ContextType.FILE)
+        try:
+            return cm.get_context_text(
+                goal=prompt,
+                max_items=max_items,
+                context_types=context_types,
+                history=history_snapshot,
+            )
+        except Exception:
+            return ""
+
     def _run_task_agent(self, prompt: str, agent: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
         """
         Create a TaskAgent instance, run the observe-act loop, and return
@@ -6103,6 +6255,87 @@ class SecretaryService:
                 level="warning",
             )
             return None
+
+        goal_key = self._task_agent_goal_key(prompt) or re.sub(
+            r"\s+",
+            " ",
+            str(prompt or "").strip().lower(),
+        )
+        now_ts = time.time()
+        with self._task_agent_dedup_lock:
+            if self._task_agent_active_goals:
+                stale_keys = [
+                    key
+                    for key, started_at in list(self._task_agent_active_goals.items())
+                    if (now_ts - float(started_at)) > float(self._task_agent_active_ttl_sec)
+                ]
+                for key in stale_keys:
+                    self._task_agent_active_goals.pop(key, None)
+
+            if goal_key in self._task_agent_active_goals:
+                cached = self._task_agent_last_result if isinstance(self._task_agent_last_result, dict) else None
+                self._append_activity(
+                    "[_run_task_agent] duplicate in-flight task-agent request detected; skipping re-entry",
+                    level="warning",
+                )
+                if cached:
+                    payload = dict(cached)
+                    payload["source"] = "task_agent_dedup_cache"
+                    payload["deduplicated"] = True
+                    payload.setdefault("goal", prompt)
+                    payload.setdefault("result", "Skipped duplicate in-flight task-agent run.")
+                    return payload
+                return {
+                    "action_name": "Task agent automation",
+                    "success": False,
+                    "result": "Skipped duplicate in-flight task-agent run.",
+                    "steps": [],
+                    "source": "task_agent_dedup_inflight",
+                    "goal": prompt,
+                    "deduplicated": True,
+                }
+
+            if (
+                goal_key
+                and self._task_agent_last_goal_key == goal_key
+                and (now_ts - float(self._task_agent_last_completed_at)) <= float(self._task_agent_dedup_window_sec)
+            ):
+                cached = self._task_agent_last_result if isinstance(self._task_agent_last_result, dict) else None
+                self._append_activity(
+                    "[_run_task_agent] duplicate task-agent prompt detected after recent success; returning cached result",
+                    level="info",
+                )
+                if cached:
+                    payload = dict(cached)
+                    payload["source"] = "task_agent_dedup_cache"
+                    payload["deduplicated"] = True
+                    payload.setdefault("goal", prompt)
+                    return payload
+                return {
+                    "action_name": "Task agent automation",
+                    "success": True,
+                    "result": "Skipped duplicate task-agent run (already completed).",
+                    "steps": [],
+                    "source": "task_agent_dedup_recent",
+                    "goal": prompt,
+                    "deduplicated": True,
+                }
+
+            self._task_agent_active_goals[goal_key] = now_ts
+        claimed_goal_key = [goal_key]
+
+        def _release_task_agent_goal(payload: Optional[Dict[str, Any]] = None) -> None:
+            key = claimed_goal_key[0]
+            if not key:
+                return
+            with self._task_agent_dedup_lock:
+                self._task_agent_active_goals.pop(key, None)
+                if isinstance(payload, dict):
+                    self._task_agent_last_result = dict(payload)
+                    if bool(payload.get("success")):
+                        self._task_agent_last_goal_key = key
+                        self._task_agent_last_completed_at = time.time()
+            claimed_goal_key[0] = ""
 
         self._append_activity(
             f"Task agent activated for: {prompt[:80]}{'…' if len(prompt) > 80 else ''}",
@@ -6124,23 +6357,48 @@ class SecretaryService:
 
         # --- LLM generator callable ---
         # The TaskAgent expects a callable (prompt_text, system_context) -> str.
-        # We collect the streaming chunks from Ollama into a single string.
+        # We collect the streaming chunks from the chosen provider into a single string.
         def llm_generator(prompt_text: str, system_context: Optional[str] = None, format: Optional[str] = None) -> str:
             chunks: List[str] = []
-            for chunk in self.ollama.generate_response(
-                prompt_text,
-                system_context=system_context,
-                format=format,
-            ):
+            
+            # Use cloud LLM if preferred via config or if global provider is cloud
+            use_cloud = (cloud_pref == "prefer") or (self._assistant_llm_mode != "ollama" and cloud_pref != "avoid")
+            provider = self.cloud_llm if use_cloud else self.ollama
+            
+            # Add a one-time log for the provider being used in this loop
+            if not getattr(llm_generator, "_logged_provider", False):
+                provider_name = self._assistant_cloud_provider if use_cloud else "Ollama (local)"
+                vision_status = "enabled" if os.getenv("SECRETARY_VISION_ENABLED", "true").lower() in ("true", "1", "yes", "on") else "disabled"
+                self._append_activity(f"Agent using {provider_name} for execution (Vision: {vision_status})", level="info")
+                setattr(llm_generator, "_logged_provider", True)
+
+            gen = None
+            try:
+                gen = provider.generate_response(
+                    prompt=prompt_text,
+                    system_context=system_context,
+                    cancel_event=cancel_event,
+                    format=format,
+                )
+            except TypeError:
+                gen = provider.generate_response(
+                    prompt=prompt_text,
+                    system_context=system_context,
+                    cancel_event=cancel_event,
+                )
+            for chunk in gen:
                 chunks.append(chunk)
-                # Safety limit: agent prompts should not need huge responses
-                if len("".join(chunks)) > 4000:
+                # Cloud responses can be more detailed, so we allow a larger buffer
+                if len("".join(chunks)) > (12000 if use_cloud else 4000):
                     break
             return "".join(chunks).strip()
 
+        dispatcher = None
         try:
+            dispatcher = self._get_dispatcher()
             dispatcher.set_llm_generator(llm_generator)
         except Exception:
+            dispatcher = None
             pass
 
         # --- Action executor callable ---
@@ -6312,7 +6570,7 @@ class SecretaryService:
                 desktop_controller=desktop_controller,
                 max_iterations=int(os.getenv("TASK_AGENT_MAX_ITERATIONS", "12")),
                 step_delay=float(os.getenv("TASK_AGENT_STEP_DELAY", "1.0")),
-                enable_vision=os.getenv("SECRETARY_VISION_ENABLED", "false").lower()
+                enable_vision=os.getenv("SECRETARY_VISION_ENABLED", "true").lower()
                 in ("true", "1", "yes", "on"),
                 browser_state_provider=browser_state_provider,
                 governor=getattr(dispatcher, "governor", None),
@@ -6336,17 +6594,19 @@ class SecretaryService:
                 pass
         except Exception as exc:
             self._append_activity(f"Task agent init failed: {exc}", level="error")
+            _release_task_agent_goal()
             return None
 
         try:
             combined_goal = prompt
             try:
                 ctx = ""
-                cm = getattr(self, "_context_manager", None)
-                if cm is not None:
-                    # Pass history cache to get immediate conversation context
-                    history_snapshot = self._get_memory_cache_snapshot()
-                    ctx = cm.get_context_text(goal=prompt, max_items=12, history=history_snapshot)
+                history_snapshot = self._get_memory_cache_snapshot()
+                ctx = self._task_agent_context_text(
+                    prompt,
+                    max_items=12,
+                    history_snapshot=history_snapshot,
+                )
 
                 if ctx:
                     combined_goal = f"{prompt}\n\nContext:\n{ctx}"
@@ -6356,10 +6616,12 @@ class SecretaryService:
             agent_result = agent_instance.run(goal=combined_goal)
         except Exception as exc:
             self._append_activity(f"[_run_task_agent] agent.run() raised: {exc}", level="error")
+            _release_task_agent_goal()
             return None
 
         if agent_result is None:
             self._append_activity("[_run_task_agent] agent.run() returned None", level="warning")
+            _release_task_agent_goal()
             return None
 
         self._append_activity(
@@ -6413,6 +6675,7 @@ class SecretaryService:
             clear_threshold_override()
         except Exception:
             pass
+        _release_task_agent_goal(payload)
         return payload
 
     def _adapt_persona_from_prompt(self, prompt: str, response: str, source: str) -> None:
@@ -8299,11 +8562,15 @@ class AgentManager:
                 # 3. Semantic Cache check
                 cached_result = self._get_semantic_cache_hit(aid, step_goal, step_context)
                 if cached_result:
+                    if isinstance(cached_result, dict):
+                        cached_result.setdefault("agent_id", aid)
                     return cached_result
                 
                 context_json = json.dumps(step_context, indent=2)
                 step_prompt = f"System Instruction: Pipeline step execution.\nGoal: {step_goal}\nStep Context: {context_json}\n\nPlease proceed."
                 result = self.run_agent(aid, step_prompt)
+                if isinstance(result, dict):
+                    result.setdefault("agent_id", aid)
                 
                 # Update cache
                 cache_key = f"{aid}_{step_goal}_{json.dumps(step_context)}"
@@ -8339,9 +8606,17 @@ class AgentManager:
                 while metrics.get("confidence_score", 1.0) < 0.6 and refinement_count < max_refinements:
                     print(f"Low confidence ({metrics.get('confidence_score')}) detected. Refinement attempt {refinement_count+1}...")
                     refine_prompt = f"The following result has low confidence. Please refine, verify, and improve: {result.get('result')}"
-                    
-                    prev_result_text = result.get("result")
-                    result = self.run_agent(aid, refine_prompt)
+
+                    refine_agent_id = str(
+                        result.get("agent_id")
+                        or (result.get("agent", {}) or {}).get("id")
+                        or coordinator_id
+                    ).strip()
+                    if not refine_agent_id:
+                        break
+                    result = self.run_agent(refine_agent_id, refine_prompt)
+                    if isinstance(result, dict):
+                        result.setdefault("agent_id", refine_agent_id)
                     result["is_refinement"] = True
                     metrics = result.get("metrics", {})
                     
@@ -9296,6 +9571,7 @@ Return ONLY the JSON, no explanation.'''
             "google chrome": "Google Chrome",
             "safari": "Safari",
             "firefox": "Firefox",
+            "cursor": "Cursor",
             "terminal": "Terminal",
             "vscode": "Visual Studio Code",
             "code": "Visual Studio Code",
@@ -9310,7 +9586,16 @@ Return ONLY the JSON, no explanation.'''
             "clock": "Clock",
         }
         lowered = (name or "").strip().lower()
-        return m.get(lowered, name.strip())
+        if lowered in m:
+            return m[lowered]
+        if resolve_app_name is not None:
+            try:
+                resolved = str(resolve_app_name(name) or "").strip()
+            except Exception:
+                resolved = ""
+            if resolved:
+                return resolved
+        return name.strip()
 
     @staticmethod
     def _is_known_app(name: str) -> bool:
@@ -9318,6 +9603,7 @@ Return ONLY the JSON, no explanation.'''
             "google chrome",
             "safari",
             "firefox",
+            "cursor",
             "terminal",
             "visual studio code",
             "finder",
@@ -9381,7 +9667,7 @@ Return ONLY the JSON, no explanation.'''
 
             wants_new_window = bool(re.search(r"\b(?:new|another)\s+window\b", lowered))
             wants_first_video = bool(re.search(r"\b(?:first|1st)\s+video\b", lowered))
-            wants_first_result = bool(re.search(r"\b(?:first|1st)\s+(?:result|link)\b", lowered))
+            wants_first_result = bool(re.search(r"\b(?:first|1st)\s+(?:result|link|item|search item|entry)\b", lowered))
 
             site_url = ""
             m_site = re.search(
@@ -10404,6 +10690,14 @@ Return ONLY the JSON, no explanation.'''
         params = command.get("params")
         if params is None:
             params = command.get("arguments", {})
+        if tool == "browser" and action in ("open_page", "open_url"):
+            try:
+                url = str((params or {}).get("url") or "").strip().strip("`")
+            except Exception:
+                url = ""
+            if url:
+                if ("open safari" in lower or "launch safari" in lower) and "safari.app" in url.lower():
+                    return {"tool": "open_app", "arguments": {"application": "Safari"}}
         if tool == "desktop" and action == "take_screenshot":
             want_desktop = any(k in lower for k in ("desktop", "save to desktop", "save in desktop"))
             if want_desktop:

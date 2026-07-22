@@ -88,13 +88,26 @@ class MemoryManager:
                 qmodels.FieldCondition(key="memory_kind", match=qmodels.MatchAny(any=kinds))
             )
         selector = qmodels.Filter(must=conditions)
-        results = self.client.search(
-            collection_name=self.collection_name,
-            query_vector=vector,
-            query_filter=selector,
-            limit=max(1, min(int(limit), 30)),
-            with_payload=True,
-        )
+        if not hasattr(self.client, "search"):
+            # Try falling back to query_points if using a very new version
+            if hasattr(self.client, "query_points"):
+                results = self.client.query_points(
+                    collection_name=self.collection_name,
+                    query=vector,
+                    query_filter=selector,
+                    limit=max(1, min(int(limit), 30)),
+                    with_payload=True,
+                ).points
+            else:
+                raise AttributeError("'QdrantClient' instance has no 'search' or 'query_points' attribute.")
+        else:
+            results = self.client.search(
+                collection_name=self.collection_name,
+                query_vector=vector,
+                query_filter=selector,
+                limit=max(1, min(int(limit), 30)),
+                with_payload=True,
+            )
         hits: List[Dict[str, Any]] = []
         for point in results:
             payload = dict(point.payload or {})

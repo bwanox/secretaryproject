@@ -38,6 +38,25 @@ try:
 except Exception:
     TypeAdapter = None
 
+try:
+    from app.automation.app_catalog import extract_explicit_apps, resolve_app_name
+except Exception:
+    extract_explicit_apps = None
+    resolve_app_name = None
+
+try:
+    from app.automation.app_workflows import (
+        lookup_workflow,
+        get_macos_knowledge,
+        get_all_app_hints_for_goal,
+    )
+    APP_WORKFLOWS_AVAILABLE = True
+except Exception:
+    APP_WORKFLOWS_AVAILABLE = False
+    lookup_workflow = None
+    get_macos_knowledge = None
+    get_all_app_hints_for_goal = None
+
 from app.automation.actions import AutomationAction
 from app.automation.screen_state import ScreenState, ScreenStateCapture
 from app.automation.semantic_actions import is_semantic_action, expand_semantic_action
@@ -150,14 +169,15 @@ class AgentResult:
 # Constants
 # ---------------------------------------------------------------------------
 
-DEFAULT_MAX_ITERATIONS = 20
+DEFAULT_MAX_ITERATIONS = 6
 DEFAULT_STEP_DELAY = 1.0  # seconds between steps for UI to settle
-DEFAULT_VISION_ENABLED = os.getenv("SECRETARY_VISION_ENABLED", "false").lower() in (
+DEFAULT_VISION_ENABLED = os.getenv("SECRETARY_VISION_ENABLED", "true").lower() in (
     "true", "1", "yes", "on",
 )
 DEFAULT_FULL_CAPTURE_INTERVAL = int(os.getenv("TASK_AGENT_FULL_CAPTURE_INTERVAL", "3") or "3")
 REPAIR_MAX_ATTEMPTS = 2
 SEMANTIC_MIN_SCORE = float(os.getenv("TASK_AGENT_SEMANTIC_MIN_SCORE", "0.12"))
+APP_FOCUS_CONFIDENCE_SECONDS = float(os.getenv("TASK_AGENT_FOCUS_CONFIDENCE_SECONDS", "8.0"))
 SCREEN_CHANGE_MIN_DELTA = float(os.getenv("TASK_AGENT_SCREEN_CHANGE_MIN_DELTA", "0.08"))
 DEFAULT_PLANNING_ENABLED = os.getenv("TASK_AGENT_PLANNING_ENABLED", "true").lower() in (
     "true", "1", "yes", "on",
@@ -178,6 +198,7 @@ ALLOWED_ACTIONS: Tuple[str, ...] = (
     "open_url",
     "browser.click_text",
     "browser.click_selector",
+    "browser.click_first_href_containing",
     "browser.fill_field",
     "browser.press_key",
     "browser.set_file_input",
@@ -201,6 +222,16 @@ ALLOWED_ACTIONS: Tuple[str, ...] = (
     "fill_form",
     "reset_password",
     "skill.web_search",
+    "safari.open_url",
+    "safari.search",
+    "safari.new_tab",
+    "safari.close_tab",
+    "safari.reload",
+    "chrome.open_url",
+    "chrome.search",
+    "chrome.new_tab",
+    "chrome.close_tab",
+    "chrome.reload",
     "skill.summarize",
     "skill.research_ai_news",
     "skill.research_web",
@@ -211,6 +242,9 @@ ALLOWED_ACTIONS: Tuple[str, ...] = (
     "done",
     "stuck",
     "run_procedure",
+    "ui.search_command",
+    "terminal.run",
+    "shell.run",
 )
 ALLOWED_ACTIONS_SET = set(ALLOWED_ACTIONS)
 
@@ -244,8 +278,10 @@ Action: One short natural-language description of the action you will take.
 Then output ONLY the JSON action object for the next step.
 
 AVAILABLE ACTIONS:
-- Open an app: {{"action": "open_app", "application": "App Name"}}
-- Bring an app to the foreground: {{"action": "focus_app", "application": "App Name"}}
+- Launch/Start an app: {{"action": "open_app", "application": "App Name"}}
+- Bring app to foreground: {{"action": "focus_app", "application": "App Name"}}
+- Open a website URL (ONLY for navigation): {{"action": "open_url", "url": "https://www.google.com"}}
+- Search within the active app (command palette / menu search): {{"action": "ui.search_command", "query": "open folder"}}
 - Click on visible text: {{"action": "click_text", "text": "exact label to click"}}
 - Click on a UI element/icon: {{"action": "click_icon", "name": "icon description"}}
 - Click at coordinates: {{"action": "click_at", "x": 100, "y": 200}}
@@ -260,19 +296,18 @@ AVAILABLE ACTIONS:
 - Check if text is visible now: {{"action": "assert_text", "text": "Now Playing"}}
 - Check if an app is active now: {{"action": "assert_app", "app": "Chrome"}}
 - Take a screenshot to observe: {{"action": "screenshot"}}
-- Open a URL: {{"action": "open_url", "url": "https://..."}}
 - Browser click by text: {{"action": "browser.click_text", "text": "Sign in"}}
 - Browser click by selector: {{"action": "browser.click_selector", "selector": "button[type=submit]"}}
 - Browser fill a field: {{"action": "browser.fill_field", "field": "Email", "value": "me@example.com"}}
 - Browser press a key: {{"action": "browser.press_key", "key": "Enter"}}
 - Browser upload a file: {{"action": "browser.set_file_input", "path": "/path/file.pdf", "field": "Upload"}}
-- Browser scrape a page: {{"action": "browser.scrape", "url": "https://example.com", "item_selector": ".result", "fields": {{"title": "h2", "link": "a"}},"max_items": 10}}
+- Browser scrape a page: {{"action": "browser.scrape", "url": "https://example.com", "item_selector": ".result", "fields": {{"title": "h2", "link": "a"}}, "max_items": 10}}
 - Search the live web and collect sources: {{"action": "skill.research_web", "query": "latest AI coding agents", "max_results": 3}}
 - Run a web search and return result URLs: {{"action": "skill.web_search", "query": "OpenAI latest announcements"}}
 - Summarize provided content: {{"action": "skill.summarize", "text": "content to summarize"}}
-- CONVERT CONTENT TO DOCUMENT — use when the user says "make it into PDF", "save that as a document", "turn it into a report", or similar referential commands. The summary can be left empty; the system will auto-fill from the last assistant response: {{"action": "skill.write_report", "title": "Report Title", "summary": "...", "format": "pdf"}}
+- CONVERT CONTENT TO DOCUMENT: {{"action": "skill.write_report", "title": "Report Title", "summary": "...", "format": "pdf"}}
 - Write and save a research report/summary to disk: {{"action": "skill.write_report", "title": "Research Report", "summary": "actual content here", "format": "rtf"}}
-- EXPORT ENTIRE CHAT TRANSCRIPT TO PDF (use ONLY when the user explicitly asks to export/save the full conversation/chat history): {{"action": "skill.export_chat_to_pdf", "title": "Chat Export", "path": "/path/to/export.pdf", "open": true}}
+- EXPORT ENTIRE CHAT TRANSCRIPT TO PDF: {{"action": "skill.export_chat_to_pdf", "title": "Chat Export", "path": "/path/to/export.pdf", "open": true}}
 - Search for files on macOS (Spotlight): {{"action": "skill.search_files", "query": "filename part"}}
 - Extract text from image (OCR): {{"action": "skill.ocr_image", "path": "/path/to/image.png"}}
 - Get weather: {{"action": "get_weather", "location": "San Francisco"}}
@@ -289,13 +324,21 @@ SEMANTIC ACTIONS (preferred when applicable):
 - Fill a form: {{"action": "fill_form", "url": "https://example.com/form", "fields": {{"Name": "Ada", "Email": "a@b.com"}}, "submit": true}}
 - Reset a password: {{"action": "reset_password", "url": "https://example.com/login", "email": "a@b.com"}}
 DRIVER ACTIONS (preferred for known apps):
-- Safari: {{"action": "safari.open_url", "url": "https://example.com"}}
+- Safari: {{"action": "safari.open_url", "url": "https://www.google.com"}}
+- Safari Search: {{"action": "safari.search", "query": "something"}}
+- Safari New Tab: {{"action": "safari.new_tab", "url": "https://www.google.com"}}
 - Chrome: {{"action": "chrome.search", "query": "something"}}
+- Chrome New Tab: {{"action": "chrome.new_tab", "url": "https://www.google.com"}}
 - Finder: {{"action": "finder.open_path", "path": "~/Downloads"}}
 - Notes: {{"action": "notes.create_note", "text": "..." }}
 - Calendar: {{"action": "calendar.create_event", "title": "Meeting", "date": "tomorrow", "time": "3pm"}}
 - Mail: {{"action": "mail.compose", "to": "a@b.com", "subject": "Hi", "body": "...", "send": false}}
 - Messages: {{"action": "messages.send", "to": "Name", "text": "..."}}
+SHELL COMMANDS (PREFERRED for file/folder operations — much more reliable than GUI):
+- Run a shell command directly: {{"action": "shell.run", "command": "mkdir -p ~/Desktop/myproject"}}
+- Run shell and open in a new VSCode window: {{"action": "shell.run", "command": "code -n ~/Desktop/myproject"}}
+- Run shell with working dir: {{"action": "shell.run", "command": "ls -la", "cwd": "~/Desktop"}}
+- Run in Terminal.app: {{"action": "terminal.run", "command": "npm init -y"}}
 
 TOOLS REGISTRY:
 - open_app(app) → start target app
@@ -337,24 +380,31 @@ Execute ONE sub-task per step. Move to the next sub-task only after the current 
 
 CRITICAL RULES — READ CAREFULLY:
 1. Return ONLY a single JSON object for the NEXT action. No markdown, no extra text.
-2. LOOK at the screen state carefully — what app is active? What text is visible?
-3. Use click_text with the EXACT text shown on screen (case-sensitive).
-4. After every action, the next iteration shows you the updated screen — READ IT.
-5. If the screen didn't change after an action, try a DIFFERENT approach — DO NOT repeat the same action with the same parameters.
-6. If the goal is already achieved (based on screen state), return done immediately.
-7. Maximum {max_iterations} iterations. Be efficient — NEVER repeat an action that already succeeded.
-8. ABSOLUTELY NEVER issue the same action with the same parameters twice in a row.
-   - If open_app already succeeded for "Spotify", do NOT call open_app "Spotify" again.
+2. NEVER use a CSS selector, URL, or text label that you cannot see in the CURRENT SCREEN STATE.
+3. DO NOT use information from your training data or external context (like Google search suggestions) to guess selectors. If it's not on the screen, you cannot click it.
+4. To open or switch to an application on the computer, ALWAYS use open_app.
+5. NEVER use open_url or safari.open_url to launch the Safari application. Use open_app "Safari" instead.
+6. ONLY use open_url or safari.open_url if you are already inside a browser and need to navigate to a SPECIFIC website URL mentioned by the user.
+7. If the user says "open safari" or "start chrome", use open_app.
+8. LOOK at the screen state carefully — what app is active? What text is visible?
+9. Prefer deterministic browser anchors/selectors over fuzzy labels. Use browser.click_selector when a stable selector is available; otherwise use click_text with exact visible text.
+10. After every action, the next iteration shows you the updated screen — READ IT.
+11. If the screen didn't change after an action, try a DIFFERENT approach — DO NOT repeat the same action with the same parameters.
+12. If the goal is already achieved (based on screen state), return done immediately.
+13. Maximum {max_iterations} iterations. Be efficient — NEVER repeat an action that already succeeded.
+14. ABSOLUTELY NEVER issue the same action with the same parameters twice in a row.
+   - If open_app already succeeded for "Safari", do NOT call open_app "Safari" again.
    - Instead use focus_app to bring it to the foreground, or proceed to the next step.
-9. If you already opened an app successfully (shown as [✓] in history), it IS running.
+   - ALWAYS provide the 'application' name for open_app, focus_app, and close_app.
+15. If you already opened an app successfully (shown as [✓] in history), it IS running.
    The Active App in screen state may still show a different app — that's normal.
    Use focus_app to bring your target app to the foreground, then continue.
-10. If click_text fails or doesn't achieve what you wanted, try a DIFFERENT approach:
+16. If click_text fails or doesn't achieve what you wanted, try a DIFFERENT approach:
    - Use click_at with coordinates if you can see the target's position
    - Use click_icon for buttons/icons instead of their text labels
    - Use press_hotkey for keyboard shortcuts
    - Use a different, more specific text string that uniquely identifies the target
-11. TEMPORAL REASONING:
+17. TEMPORAL REASONING:
    - If you just typed text or clicked a button and the screen hasn't changed much, but less than 2 seconds have passed, consider using wait_for_change to give it time to load.
    - If results are not loading after a reasonable time, try a different search or refresh (Cmd+R).
    - Consider the EXPECTED RESULT of your last action. If it hasn't happened yet and time elapsed is short, wait.
@@ -405,13 +455,24 @@ IMPORTANT APP-SPECIFIC SHORTCUTS:
 14. After opening an app, if the Active App in screen state still shows a different app,
     use focus_app to bring it to the foreground before doing anything else.
 15. After clicking something that loads new content, use wait_for_change or wait_for_text.
-16. When you see search results or a list of items, pick the FIRST result or the one whose
-    text BEST MATCHES the goal. Use the exact text visible on screen.
+16. When you see search results or a list of items, prefer deterministic anchors:
+    - browser.click_selector for first-result patterns (e.g. first video/result selectors)
+    - exact visible link/button text from DOM/accessibility snapshots
+    Avoid vague placeholders like "first video result" unless they are exact visible labels.
 17. If you need to take a photo (Photo Booth, camera apps): open the app, wait for
     it to load, then look for a capture/shutter button and click it.
 
+PREFER SHELL COMMANDS FOR FILE/FOLDER OPERATIONS:
+18. When creating files, folders, or projects — ALWAYS prefer shell.run over GUI navigation:
+    - shell.run with "mkdir -p ~/Desktop/myproject" instead of navigating Finder
+    - shell.run with "code -n ~/Desktop/myproject" to open a folder directly in a new VSCode window
+    - shell.run with "touch ~/Desktop/file.txt" to create files
+    - shell.run with "open ~/Desktop" to open Finder at a path
+    This is MUCH more reliable than clicking through file dialogs.
+
 STRATEGY WHEN STUCK:
-18. If an action failed, DO NOT retry it identically. Instead:
+19. If an action failed, DO NOT retry it identically. Instead:
+    - Try shell.run as an alternative (e.g., mkdir instead of Finder "New Folder")
     - Try a keyboard shortcut alternative (e.g., Cmd+N instead of clicking "New Window")
     - Try click_at with coordinates instead of click_text
     - Try scrolling to reveal hidden content
@@ -427,46 +488,54 @@ CURRENT SCREEN STATE:
 TASK GOAL: {goal}
 
 ALLOWED ACTIONS:
-- {{"action": "open_app", "application": "Spotify"}}
-- {{"action": "focus_app", "application": "Spotify"}}
-- {{"action": "click_text", "text": "Search"}}
-- {{"action": "click_icon", "name": "play button"}}
-- {{"action": "click_at", "x": 100, "y": 200}}
-- {{"action": "type_text", "text": "violin playlist"}}
-- {{"action": "press_key", "key": "return"}}
-- {{"action": "press_hotkey", "keys": ["command", "k"]}}
-- {{"action": "scroll", "amount": -300}}
-- {{"action": "open_url", "url": "https://example.com"}}
-- {{"action": "browser.click_text", "text": "Sign in"}}
-- {{"action": "browser.click_selector", "selector": "button[type=submit]"}}
-- {{"action": "browser.fill_field", "field": "Email", "value": "me@example.com"}}
-- {{"action": "browser.press_key", "key": "Enter"}}
-- {{"action": "browser.set_file_input", "path": "/path/file.pdf", "field": "Upload"}}
-- {{"action": "browser.scrape", "url": "https://example.com", "item_selector": ".result", "fields": {{"title": "h2", "link": "a"}},"max_items": 10}}
-- {{"action": "get_weather", "location": "current location"}}
-- {{"action": "wait_for_app", "app": "Spotify", "timeout": 5}}
-- {{"action": "wait_for_text", "text": "Search", "timeout": 8}}
-- {{"action": "wait_for_change", "timeout": 6}}
-- {{"action": "assert_text", "text": "Playing"}}
-- {{"action": "done", "summary": "what was accomplished"}}
+- Launch/Start an app: {"action": "open_app", "application": "Spotify"}
+- Bring app to foreground: {"action": "focus_app", "application": "Spotify"}
+- Search within the active app (command palette / menu search): {"action": "ui.search_command", "query": "open folder"}
+- Open a website URL (ONLY for navigation): {"action": "open_url", "url": "https://www.google.com"}
+- Click on text: {"action": "click_text", "text": "Search"}
+- Click on icon: {"action": "click_icon", "name": "play button"}
+- Click at coordinates: {"action": "click_at", "x": 100, "y": 200}
+- Type text: {"action": "type_text", "text": "violin playlist"}
+- Press key: {"action": "press_key", "key": "return"}
+- Press keyboard shortcut: {"action": "press_hotkey", "keys": ["command", "k"]}
+- Scroll: {"action": "scroll", "amount": -300}
+- Browser click by text: {"action": "browser.click_text", "text": "Sign in"}
+- Browser click by selector: {"action": "browser.click_selector", "selector": "button[type=submit]"}
+- Browser fill field: {"action": "browser.fill_field", "field": "Email", "value": "me@example.com"}
+- Browser press key: {"action": "browser.press_key", "key": "Enter"}
+- Browser upload file: {"action": "browser.set_file_input", "path": "/path/file.pdf", "field": "Upload"}
+- Browser scrape page: {"action": "browser.scrape", "url": "https://example.com", "item_selector": ".result", "fields": {"title": "h2", "link": "a"},"max_items": 10}
+- Get weather: {"action": "get_weather", "location": "current location"}
+- Wait for app: {"action": "wait_for_app", "app": "Spotify", "timeout": 5}
+- Wait for text: {"action": "wait_for_text", "text": "Search", "timeout": 8}
+- Wait for change: {"action": "wait_for_change", "timeout": 6}
+- Assert text: {"action": "assert_text", "text": "Playing"}
+- Done: {"action": "done", "summary": "what was accomplished"}
 SEMANTIC ACTIONS (use when it saves multiple steps):
-- {{"action": "login_to_website", "url": "https://example.com", "username": "me", "password": "secret"}}
-- {{"action": "download_file", "url": "https://example.com/file.pdf", "link_text": "Download"}}
-- {{"action": "send_email", "to": "a@b.com", "subject": "Hi", "body": "..."}}
-- {{"action": "post_message", "app": "slack", "channel": "#general", "text": "..."}}
-- {{"action": "upload_file", "url": "https://example.com/upload", "path": "/path/file.pdf", "field": "Upload"}}
-- {{"action": "fill_form", "url": "https://example.com/form", "fields": {{"Name": "Ada", "Email": "a@b.com"}}, "submit": true}}
-- {{"action": "reset_password", "url": "https://example.com/login", "email": "a@b.com"}}
+- Log into site: {"action": "login_to_website", "url": "https://example.com", "username": "me", "password": "secret"}
+- Download file: {"action": "download_file", "url": "https://example.com/file.pdf", "link_text": "Download"}
+- Send email: {"action": "send_email", "to": "a@b.com", "subject": "Hi", "body": "..."}
+- Post message: {"action": "post_message", "app": "slack", "channel": "#general", "text": "..."}
+- Upload file: {"action": "upload_file", "url": "https://example.com/upload", "path": "/path/file.pdf", "field": "Upload"}
+- Fill form: {"action": "fill_form", "url": "https://example.com/form", "fields": {"Name": "Ada", "Email": "a@b.com"}, "submit": true}
+- Reset password: {"action": "reset_password", "url": "https://example.com/login", "email": "a@b.com"}
 DRIVER ACTIONS (use when target app is known to reduce steps):
-- {{"action": "safari.open_url", "url": "https://example.com"}}
-- {{"action": "chrome.search", "query": "something"}}
-- {{"action": "finder.open_path", "path": "~/Downloads"}}
-- {{"action": "notes.create_note", "text": "..." }}
-- {{"action": "calendar.create_event", "title": "Meeting", "date": "tomorrow", "time": "3pm"}}
-- {{"action": "mail.compose", "to": "a@b.com", "subject": "Hi", "body": "...", "send": false}}
+- Safari: {"action": "safari.open_url", "url": "https://www.google.com"}
+- Safari Search: {"action": "safari.search", "query": "something"}
+- Safari New Tab: {"action": "safari.new_tab", "url": "https://www.google.com"}
+- Chrome: {"action": "chrome.search", "query": "something"}
+- Chrome New Tab: {"action": "chrome.new_tab", "url": "https://www.google.com"}
+- Finder: {"action": "finder.open_path", "path": "~/Downloads"}
+- Notes: {"action": "notes.create_note", "text": "..." }
+- Calendar: {"action": "calendar.create_event", "title": "Meeting", "date": "tomorrow", "time": "3pm"}
+- Mail: {"action": "mail.compose", "to": "a@b.com", "subject": "Hi", "body": "...", "send": false}
 
 PLANNING RULES:
 - Plan 3-8 steps maximum.
+- NEVER use a selector, URL, or text label that is not visible on the screen.
+- ALWAYS use open_app to launch or start an application. NEVER use open_url to launch an app.
+- ONLY use open_url or safari.open_url if you are already inside a browser and need to navigate to a specific website.
+- Always provide the application name for open_app, focus_app, and close_app.
 - Use wait_for_app after open_app.
 - Use a search hotkey when available before type_text.
 - Use press_key 'return' after typing searches.
@@ -502,7 +571,17 @@ class AppDriver:
             return self._p._execute(cmd)
         return self._p._handle_agent_action(parsed)
     def _ensure_app(self, name: str) -> None:
-        _ = self._do({"action": "open_app", "application": name})
+        canonical = self._p._canonicalize_application_name(name)
+        if canonical and self._p._has_recent_assumed_active_app(canonical):
+            return
+        focus_res = str(self._do({"action": "focus_app", "application": name}) or "")
+        if self._p._is_success(focus_res):
+            if canonical:
+                self._p._mark_assumed_active_app(canonical)
+        else:
+            open_res = str(self._do({"action": "open_app", "application": name}) or "")
+            if self._p._is_success(open_res) and canonical:
+                self._p._mark_assumed_active_app(canonical)
         if WAIT_CONDITIONS_AVAILABLE:
             try:
                 wait_for_app(name, capture=self._p._screen_capture, timeout=6.0, interval=0.5)
@@ -521,7 +600,7 @@ class SpotifyDriver(AppDriver):
         return ("spotify.play_playlist", "spotify.search", "spotify.play", "spotify.pause", "spotify.next_track")
     def can_handle(self, action: Dict[str, Any], goal: str, app_lock: str) -> bool:
         a = str(action.get("action", "")).strip().lower()
-        g = (goal or "").lower()
+        g = self._p._goal_stem_for_lock(goal).lower()
         lock = (app_lock or "").lower()
         if a in ("spotify.play_playlist", "spotify.search", "spotify.play", "spotify.pause", "spotify.next_track", "play_music"):
             return True
@@ -530,6 +609,8 @@ class SpotifyDriver(AppDriver):
         return False
     def execute(self, action: Dict[str, Any]) -> str:
         a = str(action.get("action", "")).strip().lower()
+        if a in ("open_app", "focus_app", "press_hotkey", "type_text", "press_key", "scroll", "click_text", "click_icon", "click_at"):
+            return self._do({k: v for k, v in action.items()})
         if a == "spotify.play_playlist" or a == "spotify.search" or a == "play_music":
             query = str(action.get("query") or action.get("playlist") or "").strip()
             self._ensure_app("Spotify")
@@ -550,38 +631,115 @@ class SpotifyDriver(AppDriver):
             self._ensure_app("Spotify")
             self._hotkey(["command", "right"])
             return "Driver executed: Spotify next track"
+        if a.startswith("spotify."):
+            return f"Error: Unknown Spotify action: {a}"
         return "Driver executed: Spotify"
 
 class SafariDriver(AppDriver):
     app_name = "Safari"
     def supported_actions(self) -> Tuple[str, ...]:
-        return ("safari.open_url", "safari.search", "safari.new_tab", "safari.close_tab", "safari.reload")
+        return (
+            "safari.open_url",
+            "safari.search",
+            "safari.new_tab",
+            "safari.close_tab",
+            "safari.reload",
+            "browser.click_text",
+            "browser.click_selector",
+            "browser.click_first_href_containing",
+            "browser.fill_field",
+            "browser.press_key",
+        )
+
+    @staticmethod
+    def _selector_to_native_click(selector: str) -> Optional[Dict[str, Any]]:
+        s = str(selector or "").strip().lower()
+        if not s:
+            return None
+        if any(token in s for token in ("ytd-video-renderer", "a#video-title", "video-title", "ytd-rich-item-renderer")):
+            return {"action": "click_icon", "name": "video thumbnail"}
+        if "#rso" in s or "a h3" in s or " h3" in s:
+            return {"action": "click_icon", "name": "search result"}
+        if "youtube" in s:
+            return {"action": "click_text", "text": "YouTube"}
+        return None
+
     def can_handle(self, action: Dict[str, Any], goal: str, app_lock: str) -> bool:
         a = str(action.get("action", "")).strip().lower()
-        g = (goal or "").lower()
+        g = self._p._goal_stem_for_lock(goal).lower()
         lock = (app_lock or "").lower()
         if a.startswith("safari."):
             return True
+        if a.startswith("browser.") and ("safari" in g or lock == "safari"):
+            return a in (
+                "browser.open_url",
+                "browser.click_text",
+                "browser.click_selector",
+                "browser.click_first_href_containing",
+                "browser.fill_field",
+                "browser.press_key",
+            )
         if "safari" in g or lock == "safari":
-            return a in ("open_url", "press_hotkey", "type_text", "press_key")
+            return a in (
+                "open_url",
+                "press_hotkey",
+                "type_text",
+                "press_key",
+                "browser.click_text",
+                "browser.click_selector",
+                "browser.click_first_href_containing",
+                "browser.fill_field",
+                "browser.press_key",
+            )
         return False
     def execute(self, action: Dict[str, Any]) -> str:
         a = str(action.get("action", "")).strip().lower()
         self._ensure_app("Safari")
+        if a in ("press_hotkey", "type_text", "press_key", "scroll", "click_text", "click_icon", "click_at"):
+            return self._do({k: v for k, v in action.items()})
+        if a == "open_url":
+            url = str(action.get("url") or "").strip()
+            if not url:
+                return "Error: open_url requires url."
+            self._hotkey(["command", "l"])
+            self._type(url)
+            self._key("return")
+            return "Driver executed: Safari open_url"
         if a == "safari.open_url":
             url = str(action.get("url") or "").strip()
             self._hotkey(["command", "l"])
             self._type(url)
             self._key("return")
             return "Driver executed: Safari open_url"
-        if a == "safari.search":
-            q = str(action.get("query") or "").strip()
+        if a == "browser.open_url":
+            url = str(action.get("url") or "").strip()
+            if not url:
+                return "Error: browser.open_url requires url."
             self._hotkey(["command", "l"])
+            self._type(url)
+            self._key("return")
+            return "Driver executed: Safari open_url"
+        if a == "safari.search":
+            q = str(action.get("query") or action.get("text") or "").strip()
+            if not q:
+                q = self._p._goal_search_phrase(getattr(self._p, "_current_goal", ""))
+            if not q:
+                return "Error: safari.search requires query."
+            self._hotkey(["command", "l"])
+            # Aggressively clear the address bar
+            self._key("backspace")
+            time.sleep(0.1)
             self._type(q)
             self._key("return")
             return "Driver executed: Safari search"
         if a == "safari.new_tab":
             self._hotkey(["command", "t"])
+            url = str(action.get("url") or "").strip()
+            if url:
+                self._hotkey(["command", "l"])
+                self._type(url)
+                self._key("return")
+                return f"Driver executed: Safari new_tab with URL: {url}"
             return "Driver executed: Safari new_tab"
         if a == "safari.close_tab":
             self._hotkey(["command", "w"])
@@ -589,38 +747,153 @@ class SafariDriver(AppDriver):
         if a == "safari.reload":
             self._hotkey(["command", "r"])
             return "Driver executed: Safari reload"
+        if a == "browser.click_text":
+            text = str(action.get("text") or "").strip()
+            if not text:
+                return "Error: browser.click_text requires text."
+            return self._do({"action": "click_text", "text": text})
+        if a == "browser.press_key":
+            key = str(action.get("key") or "return").strip() or "return"
+            return self._do({"action": "press_key", "key": key})
+        if a == "browser.fill_field":
+            field = str(action.get("field") or "").strip()
+            value = str(action.get("value") or "").strip()
+            if field:
+                _ = self._do({"action": "click_text", "text": field})
+            if value:
+                return self._do({"action": "type_text", "text": value})
+            return "Driver executed: Safari fill_field (no value provided)"
+        if a == "browser.click_first_href_containing" or a == "safari.click_first_href_containing":
+            substring = str(action.get("substring") or action.get("query") or action.get("text") or "").strip()
+            goal_phrase = str(self._p._goal_search_phrase(getattr(self._p, "_current_goal", "")) or "").strip()
+            if not substring:
+                return self._do({"action": "click_icon", "name": "search result"})
+            if goal_phrase and substring.lower() == goal_phrase.lower():
+                return self._do({"action": "click_icon", "name": "search result"})
+            # Fallback: click a visible link containing the substring
+            return self._do({"action": "click_text", "text": substring})
+        if a == "browser.click_selector" or a == "safari.click_selector":
+            selector = str(action.get("selector") or "").strip()
+            if not selector:
+                return "Error: click_selector requires selector."
+            mapped = self._selector_to_native_click(selector)
+            if mapped is None:
+                # Fallback: if we can't map it, try to click the text if the selector looks like it contains text
+                if "text" in selector.lower() or "label" in selector.lower():
+                    m = re.search(r"['\"](.+?)['\"]", selector)
+                    if m:
+                        return self._do({"action": "click_text", "text": m.group(1)})
+                return "Error: Unsupported browser selector in Safari native mode."
+            return self._do(mapped)
+        if a.startswith("safari."):
+            return f"Error: Unknown Safari action: {a}"
         return "Driver executed: Safari"
 
 class ChromeDriver(AppDriver):
     app_name = "Google Chrome"
     def supported_actions(self) -> Tuple[str, ...]:
-        return ("chrome.open_url", "chrome.search", "chrome.new_tab", "chrome.close_tab", "chrome.reload")
+        return (
+            "chrome.open_url",
+            "chrome.search",
+            "chrome.new_tab",
+            "chrome.close_tab",
+            "chrome.reload",
+            "browser.click_text",
+            "browser.click_selector",
+            "browser.click_first_href_containing",
+            "browser.fill_field",
+            "browser.press_key",
+        )
+
+    @staticmethod
+    def _selector_to_native_click(selector: str) -> Optional[Dict[str, Any]]:
+        s = str(selector or "").strip().lower()
+        if not s:
+            return None
+        if any(token in s for token in ("ytd-video-renderer", "a#video-title", "video-title", "ytd-rich-item-renderer")):
+            return {"action": "click_icon", "name": "video thumbnail"}
+        if "#rso" in s or "a h3" in s or " h3" in s:
+            return {"action": "click_icon", "name": "search result"}
+        if "youtube" in s:
+            return {"action": "click_text", "text": "YouTube"}
+        return None
+
     def can_handle(self, action: Dict[str, Any], goal: str, app_lock: str) -> bool:
         a = str(action.get("action", "")).strip().lower()
-        g = (goal or "").lower()
+        g = self._p._goal_stem_for_lock(goal).lower()
         lock = (app_lock or "").lower()
         if a.startswith("chrome."):
             return True
+        if a.startswith("browser.") and ("chrome" in g or lock in ("chrome", "google chrome")):
+            return a in (
+                "browser.open_url",
+                "browser.click_text",
+                "browser.click_selector",
+                "browser.click_first_href_containing",
+                "browser.fill_field",
+                "browser.press_key",
+            )
         if "chrome" in g or lock in ("chrome", "google chrome"):
-            return a in ("open_url", "press_hotkey", "type_text", "press_key")
+            return a in (
+                "open_url",
+                "press_hotkey",
+                "type_text",
+                "press_key",
+                "browser.click_text",
+                "browser.click_selector",
+                "browser.click_first_href_containing",
+                "browser.fill_field",
+                "browser.press_key",
+            )
         return False
     def execute(self, action: Dict[str, Any]) -> str:
         a = str(action.get("action", "")).strip().lower()
         self._ensure_app("Google Chrome")
+        if a in ("press_hotkey", "type_text", "press_key", "scroll", "click_text", "click_icon", "click_at"):
+            return self._do({k: v for k, v in action.items()})
+        if a == "open_url":
+            url = str(action.get("url") or "").strip()
+            if not url:
+                return "Error: open_url requires url."
+            self._hotkey(["command", "l"])
+            self._type(url)
+            self._key("return")
+            return "Driver executed: Chrome open_url"
         if a == "chrome.open_url":
             url = str(action.get("url") or "").strip()
             self._hotkey(["command", "l"])
             self._type(url)
             self._key("return")
             return "Driver executed: Chrome open_url"
-        if a == "chrome.search":
-            q = str(action.get("query") or "").strip()
+        if a == "browser.open_url":
+            url = str(action.get("url") or "").strip()
+            if not url:
+                return "Error: browser.open_url requires url."
             self._hotkey(["command", "l"])
+            self._type(url)
+            self._key("return")
+            return "Driver executed: Chrome open_url"
+        if a == "chrome.search":
+            q = str(action.get("query") or action.get("text") or "").strip()
+            if not q:
+                q = self._p._goal_search_phrase(getattr(self._p, "_current_goal", ""))
+            if not q:
+                return "Error: chrome.search requires query."
+            self._hotkey(["command", "l"])
+            # Aggressively clear the address bar
+            self._key("backspace")
+            time.sleep(0.1)
             self._type(q)
             self._key("return")
             return "Driver executed: Chrome search"
         if a == "chrome.new_tab":
             self._hotkey(["command", "t"])
+            url = str(action.get("url") or "").strip()
+            if url:
+                self._hotkey(["command", "l"])
+                self._type(url)
+                self._key("return")
+                return f"Driver executed: Chrome new_tab with URL: {url}"
             return "Driver executed: Chrome new_tab"
         if a == "chrome.close_tab":
             self._hotkey(["command", "w"])
@@ -628,6 +901,45 @@ class ChromeDriver(AppDriver):
         if a == "chrome.reload":
             self._hotkey(["command", "r"])
             return "Driver executed: Chrome reload"
+        if a == "browser.click_text":
+            text = str(action.get("text") or "").strip()
+            if not text:
+                return "Error: browser.click_text requires text."
+            return self._do({"action": "click_text", "text": text})
+        if a == "browser.press_key":
+            key = str(action.get("key") or "return").strip() or "return"
+            return self._do({"action": "press_key", "key": key})
+        if a == "browser.fill_field":
+            field = str(action.get("field") or "").strip()
+            value = str(action.get("value") or "").strip()
+            if field:
+                _ = self._do({"action": "click_text", "text": field})
+            if value:
+                return self._do({"action": "type_text", "text": value})
+            return "Driver executed: Chrome fill_field (no value provided)"
+        if a == "browser.click_first_href_containing" or a == "chrome.click_first_href_containing":
+            substring = str(action.get("substring") or action.get("query") or action.get("text") or "").strip()
+            goal_phrase = str(self._p._goal_search_phrase(getattr(self._p, "_current_goal", "")) or "").strip()
+            if not substring:
+                return self._do({"action": "click_icon", "name": "search result"})
+            if goal_phrase and substring.lower() == goal_phrase.lower():
+                return self._do({"action": "click_icon", "name": "search result"})
+            return self._do({"action": "click_text", "text": substring})
+        if a == "browser.click_selector" or a == "chrome.click_selector":
+            selector = str(action.get("selector") or "").strip()
+            if not selector:
+                return "Error: click_selector requires selector."
+            mapped = self._selector_to_native_click(selector)
+            if mapped is None:
+                # Fallback: if we can't map it, try to click the text if the selector looks like it contains text
+                if "text" in selector.lower() or "label" in selector.lower():
+                    m = re.search(r"['\"](.+?)['\"]", selector)
+                    if m:
+                        return self._do({"action": "click_text", "text": m.group(1)})
+                return "Error: Unsupported browser selector in Chrome native mode."
+            return self._do(mapped)
+        if a.startswith("chrome."):
+            return f"Error: Unknown Chrome action: {a}"
         return "Driver executed: Chrome"
 
 class FinderDriver(AppDriver):
@@ -636,7 +948,7 @@ class FinderDriver(AppDriver):
         return ("finder.open_path", "finder.search", "finder.new_window", "finder.reveal_file")
     def can_handle(self, action: Dict[str, Any], goal: str, app_lock: str) -> bool:
         a = str(action.get("action", "")).strip().lower()
-        g = (goal or "").lower()
+        g = self._p._goal_stem_for_lock(goal).lower()
         lock = (app_lock or "").lower()
         if a.startswith("finder."):
             return True
@@ -674,7 +986,7 @@ class NotesDriver(AppDriver):
         return ("notes.create_note", "notes.search_notes", "notes.append_note")
     def can_handle(self, action: Dict[str, Any], goal: str, app_lock: str) -> bool:
         a = str(action.get("action", "")).strip().lower()
-        g = (goal or "").lower()
+        g = self._p._goal_stem_for_lock(goal).lower()
         lock = (app_lock or "").lower()
         if a.startswith("notes."):
             return True
@@ -709,7 +1021,7 @@ class CalendarDriver(AppDriver):
         return ("calendar.create_event",)
     def can_handle(self, action: Dict[str, Any], goal: str, app_lock: str) -> bool:
         a = str(action.get("action", "")).strip().lower()
-        g = (goal or "").lower()
+        g = self._p._goal_stem_for_lock(goal).lower()
         lock = (app_lock or "").lower()
         if a.startswith("calendar."):
             return True
@@ -739,7 +1051,7 @@ class RemindersDriver(AppDriver):
         return ("reminders.add_reminder",)
     def can_handle(self, action: Dict[str, Any], goal: str, app_lock: str) -> bool:
         a = str(action.get("action", "")).strip().lower()
-        g = (goal or "").lower()
+        g = self._p._goal_stem_for_lock(goal).lower()
         lock = (app_lock or "").lower()
         if a.startswith("reminders."):
             return True
@@ -764,7 +1076,7 @@ class MailDriver(AppDriver):
         return ("mail.compose",)
     def can_handle(self, action: Dict[str, Any], goal: str, app_lock: str) -> bool:
         a = str(action.get("action", "")).strip().lower()
-        g = (goal or "").lower()
+        g = self._p._goal_stem_for_lock(goal).lower()
         lock = (app_lock or "").lower()
         if a.startswith("mail."):
             return True
@@ -798,7 +1110,7 @@ class MessagesDriver(AppDriver):
         return ("messages.send",)
     def can_handle(self, action: Dict[str, Any], goal: str, app_lock: str) -> bool:
         a = str(action.get("action", "")).strip().lower()
-        g = (goal or "").lower()
+        g = self._p._goal_stem_for_lock(goal).lower()
         lock = (app_lock or "").lower()
         if a.startswith("messages."):
             return True
@@ -828,7 +1140,7 @@ class TerminalDriver(AppDriver):
         return ("terminal.run",)
     def can_handle(self, action: Dict[str, Any], goal: str, app_lock: str) -> bool:
         a = str(action.get("action", "")).strip().lower()
-        g = (goal or "").lower()
+        g = self._p._goal_stem_for_lock(goal).lower()
         lock = (app_lock or "").lower()
         if a.startswith("terminal."):
             return True
@@ -852,7 +1164,7 @@ class SystemSettingsDriver(AppDriver):
         return ("settings.open", "settings.search")
     def can_handle(self, action: Dict[str, Any], goal: str, app_lock: str) -> bool:
         a = str(action.get("action", "")).strip().lower()
-        g = (goal or "").lower()
+        g = self._p._goal_stem_for_lock(goal).lower()
         lock = (app_lock or "").lower()
         if a.startswith("settings."):
             return True
@@ -895,7 +1207,7 @@ class PhotosDriver(AppDriver):
         return ("photos.search",)
     def can_handle(self, action: Dict[str, Any], goal: str, app_lock: str) -> bool:
         a = str(action.get("action", "")).strip().lower()
-        g = (goal or "").lower()
+        g = self._p._goal_stem_for_lock(goal).lower()
         lock = (app_lock or "").lower()
         if a.startswith("photos."):
             return True
@@ -920,7 +1232,7 @@ class VSCodeDriver(AppDriver):
         return ("vscode.quick_open", "vscode.search", "vscode.new_file")
     def can_handle(self, action: Dict[str, Any], goal: str, app_lock: str) -> bool:
         a = str(action.get("action", "")).strip().lower()
-        g = (goal or "").lower()
+        g = self._p._goal_stem_for_lock(goal).lower()
         lock = (app_lock or "").lower()
         if a.startswith("vscode."):
             return True
@@ -930,6 +1242,8 @@ class VSCodeDriver(AppDriver):
     def execute(self, action: Dict[str, Any]) -> str:
         self._ensure_app("Visual Studio Code")
         a = str(action.get("action", "")).strip().lower()
+        if a in ("press_hotkey", "type_text", "press_key", "scroll", "click_text", "click_icon", "click_at"):
+            return self._do({k: v for k, v in action.items()})
         if a == "vscode.quick_open":
             q = str(action.get("query") or "").strip()
             self._hotkey(["command", "p"])
@@ -947,6 +1261,8 @@ class VSCodeDriver(AppDriver):
         if a == "vscode.new_file":
             self._hotkey(["command", "n"])
             return "Driver executed: VSCode new_file"
+        if a.startswith("vscode."):
+            return f"Error: Unknown VSCode action: {a}"
         return "Driver executed: VSCode"
 
 class XcodeDriver(AppDriver):
@@ -955,7 +1271,7 @@ class XcodeDriver(AppDriver):
         return ("xcode.search",)
     def can_handle(self, action: Dict[str, Any], goal: str, app_lock: str) -> bool:
         a = str(action.get("action", "")).strip().lower()
-        g = (goal or "").lower()
+        g = self._p._goal_stem_for_lock(goal).lower()
         lock = (app_lock or "").lower()
         if a.startswith("xcode."):
             return True
@@ -980,7 +1296,7 @@ class SlackDriver(AppDriver):
         return ("slack.search", "slack.message")
     def can_handle(self, action: Dict[str, Any], goal: str, app_lock: str) -> bool:
         a = str(action.get("action", "")).strip().lower()
-        g = (goal or "").lower()
+        g = self._p._goal_stem_for_lock(goal).lower()
         lock = (app_lock or "").lower()
         if a.startswith("slack."):
             return True
@@ -1016,7 +1332,7 @@ class TeamsDriver(AppDriver):
         return ("teams.search", "teams.message")
     def can_handle(self, action: Dict[str, Any], goal: str, app_lock: str) -> bool:
         a = str(action.get("action", "")).strip().lower()
-        g = (goal or "").lower()
+        g = self._p._goal_stem_for_lock(goal).lower()
         lock = (app_lock or "").lower()
         if a.startswith("teams."):
             return True
@@ -1052,7 +1368,7 @@ class ContactsDriver(AppDriver):
         return ("contacts.search",)
     def can_handle(self, action: Dict[str, Any], goal: str, app_lock: str) -> bool:
         a = str(action.get("action", "")).strip().lower()
-        g = (goal or "").lower()
+        g = self._p._goal_stem_for_lock(goal).lower()
         lock = (app_lock or "").lower()
         if a.startswith("contacts."):
             return True
@@ -1257,12 +1573,16 @@ class TaskAgent:
         self._completed_actions: List[str] = []
         # Track failed actions so LLM avoids retrying them
         self._failed_actions: List[str] = []
+        self._failed_action_keys: set[str] = set()
         # Track consecutive duplicate action attempts
         self._consecutive_dupes: int = 0
         self._last_action_key: str = ""
+        self._consecutive_failures: int = 0
         self._stuck_recovery_attempted: bool = False
         self._target_app_lock: str = ""
         self._last_action_time: float = 0.0
+        self._assumed_active_app: str = ""
+        self._assumed_active_until: float = 0.0
         # Track capability group usage for analytics
         self._capability_group_usage: Dict[CapabilityGroup, int] = {}
         # Track current capability group for logging
@@ -1369,14 +1689,19 @@ class TaskAgent:
         self._state_hashes = []
         self._completed_actions = []
         self._failed_actions = []
+        self._failed_action_keys = set()
         self._consecutive_dupes = 0
+        self._consecutive_non_interactive = 0
         self._last_action_key = ""
         self._stuck_recovery_attempted = False
         self._target_app_lock = self._extract_primary_app(goal)
         self._last_action_time = 0.0
+        self._assumed_active_app = ""
+        self._assumed_active_until = 0.0
         self._ui_cache: Dict[str, Dict[str, Tuple[int, int, float]]] = {}
         self._planned_actions = []
         self._replan_attempts = 0
+        self._consecutive_failures = 0
 
         self._emit_event("task_agent_started", {"goal": goal})
 
@@ -1553,6 +1878,7 @@ Examples:
         "open_url": "url",
         "browser.click_text": "text",
         "browser.click_selector": "selector",
+        "browser.click_first_href_containing": "substring",
         "browser.fill_field": "field",
         "browser.press_key": "key",
         "browser.set_file_input": "path",
@@ -1655,6 +1981,38 @@ Examples:
                     if k not in obj:
                         obj[k] = v
 
+        # --- Parameter normalization for known actions ---
+        # e.g. {"action": "open_app", "app": "Chrome"} -> {"action": "open_app", "application": "Chrome"}
+        action_name = str(obj.get("action", "")).strip().lower()
+        if action_name == "open_app":
+            for alt in ("app", "app_name", "name", "target"):
+                if alt in obj and "application" not in obj:
+                    obj["application"] = obj.pop(alt)
+        elif action_name == "click_text":
+            for alt in ("label", "target", "value"):
+                if alt in obj and "text" not in obj:
+                    obj["text"] = obj.pop(alt)
+            sel_raw = obj.get("selector")
+            if isinstance(sel_raw, str):
+                s = sel_raw.strip()
+                sl = s.lower()
+                if sl in ("css_selector", "css", "xpath", "selector"):
+                    obj.pop("selector", None)
+                else:
+                    is_css = bool(s) and (
+                        s[0] in ".#[>"
+                        or s.startswith("(")
+                        or (">" in s and " " not in s.split(">")[0])
+                    )
+                    if not is_css:
+                        if not str(obj.get("text", "")).strip():
+                            obj["text"] = s
+                    obj.pop("selector", None)
+        elif action_name == "type_text":
+            for alt in ("text_to_type", "value", "input"):
+                if alt in obj and "text" not in obj:
+                    obj["text"] = obj.pop(alt)
+
         return obj
 
     @staticmethod
@@ -1702,13 +2060,13 @@ Examples:
     # Translate agent actions → dispatcher commands
     # ------------------------------------------------------------------
 
-    @staticmethod
-    def _translate_to_dispatcher_command(parsed: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    def _translate_to_dispatcher_command(self, parsed: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """
         Translate the agent's action JSON into a dispatcher-compatible command.
         Returns None for agent-internal actions (wait, screenshot).
         """
         action = parsed.get("action", "")
+        goal = getattr(self, "_current_goal", "")
 
         if isinstance(action, str) and action.startswith("skill."):
             skill_action = action.split(".", 1)[1]
@@ -1716,27 +2074,50 @@ Examples:
                 "tool": "skill",
                 "action": skill_action,
                 "params": {k: v for k, v in parsed.items() if k != "action"},
+                "intent": goal,
             }
 
         if action == "open_app":
+            app_name = str(parsed.get("application") or parsed.get("app") or parsed.get("app_name") or "").strip()
+            app_name = self._canonicalize_application_name(app_name)
+            if not app_name:
+                # Infer from target app lock or goal if missing
+                app_name = self._target_app_lock or self._extract_primary_app(goal)
+            app_name = self._resolve_locked_app_name(action, app_name, goal)
+            
             return {
-                "tool": "open_app",
-                "arguments": {"application": parsed.get("application", "")},
+                "tool": "desktop",
+                "action": "open_application",
+                "params": {"application": app_name},
+                "intent": goal,
             }
 
         if action == "focus_app":
-            # Bring an already-running app to the foreground via AppleScript
+            app_name = str(parsed.get("application") or parsed.get("app") or parsed.get("app_name") or "").strip()
+            app_name = self._canonicalize_application_name(app_name)
+            if not app_name:
+                app_name = self._target_app_lock or self._extract_primary_app(goal)
+            app_name = self._resolve_locked_app_name(action, app_name, goal)
+            
             return {
                 "tool": "desktop",
                 "action": "focus_application",
-                "params": {"application": parsed.get("application", "")},
+                "params": {"application": app_name},
+                "intent": goal,
             }
 
         if action == "close_app":
+            app_name = str(parsed.get("application") or parsed.get("app") or parsed.get("app_name") or "").strip()
+            app_name = self._canonicalize_application_name(app_name)
+            if not app_name:
+                app_name = self._target_app_lock or self._extract_primary_app(goal)
+            app_name = self._resolve_locked_app_name(action, app_name, goal)
+                
             return {
                 "tool": "desktop",
                 "action": "close_application",
-                "params": {"application": parsed.get("application", "")},
+                "params": {"application": app_name},
+                "intent": goal,
             }
 
         if action == "click_text":
@@ -1749,6 +2130,7 @@ Examples:
                     "corner": parsed.get("corner", ""),
                     "color": parsed.get("color", ""),
                 },
+                "intent": goal,
             }
 
         if action == "click_icon":
@@ -1760,6 +2142,7 @@ Examples:
                     "corner": parsed.get("corner", ""),
                     "click": True,
                 },
+                "intent": goal,
             }
 
         if action == "click_at":
@@ -1767,6 +2150,7 @@ Examples:
                 "tool": "desktop",
                 "action": "click_at",
                 "params": {"x": parsed.get("x", 0), "y": parsed.get("y", 0)},
+                "intent": goal,
             }
 
         if action == "type_text":
@@ -1774,6 +2158,7 @@ Examples:
                 "tool": "desktop",
                 "action": "type_text",
                 "params": {"text": parsed.get("text", "")},
+                "intent": goal,
             }
 
         if action == "press_hotkey":
@@ -1784,6 +2169,7 @@ Examples:
                 "tool": "desktop",
                 "action": "press_hotkey",
                 "params": {"keys": keys},
+                "intent": goal,
             }
 
         if action == "press_key":
@@ -1792,6 +2178,7 @@ Examples:
                 "tool": "desktop",
                 "action": "press_hotkey",
                 "params": {"keys": [key]},
+                "intent": goal,
             }
 
         if action == "scroll":
@@ -1799,6 +2186,7 @@ Examples:
                 "tool": "desktop",
                 "action": "scroll",
                 "params": {"amount": parsed.get("amount", -300)},
+                "intent": goal,
             }
 
         if action == "open_url":
@@ -1806,6 +2194,7 @@ Examples:
                 "tool": "browser",
                 "action": "open_page",
                 "params": {"url": parsed.get("url", "")},
+                "intent": goal,
             }
 
         if isinstance(action, str) and action.startswith("n8n."):
@@ -1818,6 +2207,8 @@ Examples:
 
         if isinstance(action, str) and action.startswith("browser."):
             browser_action = action.split(".", 1)[1]
+            if browser_action == "open_url":
+                browser_action = "open_page"
             return {
                 "tool": "browser",
                 "action": browser_action,
@@ -1857,7 +2248,8 @@ Examples:
         # Agent-internal actions
         if action in ("wait", "screenshot", "done", "stuck",
                        "wait_for_text", "wait_for_app", "wait_for_change",
-                       "assert_text", "assert_app"):
+                       "assert_text", "assert_app", "ui.search_command",
+                       "shell.run", "run_procedure"):
             return None
 
         # Unknown action — try as generic desktop action
@@ -1893,9 +2285,103 @@ Examples:
                 return f"Replayed learned procedure: {replay_result.message}"
             return f"Learned procedure replay failed: {replay_result.message}"
 
+        if action == "ui.search_command":
+            query = str(
+                parsed.get("query")
+                or parsed.get("text")
+                or parsed.get("command")
+                or ""
+            ).strip()
+            if not query:
+                return "Error: ui.search_command requires query."
+            try:
+                state = self._screen_capture.capture_lightweight()
+            except Exception:
+                state = ScreenState(timestamp=time.time())
+            app = str(
+                parsed.get("app")
+                or parsed.get("application")
+                or self._target_app_lock
+                or (state.app_name or "")
+                or ""
+            ).strip()
+            if not app:
+                return "Error: ui.search_command requires an active app or application."
+            app_canon = self._canonicalize_application_name(app)
+            app_l = app_canon.lower()
+            if app_l in ("visual studio code", "cursor"):
+                keys = ["command", "shift", "p"]
+            elif app_l == "spotify":
+                keys = ["command", "k"]
+            else:
+                keys = ["command", "shift", "/"]
+
+            try:
+                if state.app_name and not self._app_names_equivalent(state.app_name, app_canon):
+                    cmd = self._translate_to_dispatcher_command({"action": "focus_app", "application": app_canon})
+                    if cmd is not None:
+                        self._execute(cmd)
+            except Exception:
+                pass
+
+            cmd1 = self._translate_to_dispatcher_command({"action": "press_hotkey", "keys": keys})
+            if cmd1 is not None:
+                self._execute(cmd1)
+            time.sleep(0.2)
+            cmd2 = self._translate_to_dispatcher_command({"action": "type_text", "text": query})
+            if cmd2 is not None:
+                self._execute(cmd2)
+            cmd3 = self._translate_to_dispatcher_command({"action": "press_key", "key": "return"})
+            if cmd3 is not None:
+                self._execute(cmd3)
+
+            if WAIT_CONDITIONS_AVAILABLE:
+                try:
+                    wait_res = wait_for_change(
+                        reference_state=None,
+                        capture=self._screen_capture,
+                        timeout=6.0,
+                        interval=0.5,
+                    )
+                    return f"Driver executed: ui.search_command ({app_canon}) {wait_res}"
+                except Exception:
+                    pass
+            time.sleep(0.8)
+            return f"Driver executed: ui.search_command ({app_canon})"
+
+        if action == "shell.run":
+            import subprocess as _sp
+            cmd_text = str(parsed.get("command") or "").strip()
+            if not cmd_text:
+                return "Error: shell.run requires 'command' parameter."
+            # Safety: block dangerous commands
+            _dangerous = ("rm -rf /", "rm -rf ~", "mkfs", "dd if=", ":(){", "sudo rm")
+            cmd_lower = cmd_text.lower().strip()
+            for d in _dangerous:
+                if d in cmd_lower:
+                    return f"Error: shell.run blocked dangerous command: {cmd_text}"
+            try:
+                result = _sp.run(
+                    cmd_text,
+                    shell=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    cwd=parsed.get("cwd") or None,
+                )
+                output = (result.stdout or "").strip()
+                err = (result.stderr or "").strip()
+                if result.returncode == 0:
+                    return f"Shell command succeeded (exit 0): {output[:500]}" + (f"\nstderr: {err[:200]}" if err else "")
+                return f"Shell command failed (exit {result.returncode}): {err[:500] or output[:500]}"
+            except _sp.TimeoutExpired:
+                return f"Error: shell.run timed out after 30s: {cmd_text}"
+            except Exception as exc:
+                return f"Error: shell.run failed: {exc}"
+
         if action == "wait":
             seconds = float(parsed.get("seconds", 1))
-            seconds = max(0.5, min(10.0, seconds))  # clamp
+            seconds = max(0.5, min(5.0, seconds))  # clamp
             time.sleep(seconds)
             reason = parsed.get("reason", "waiting")
             return f"Waited {seconds:.1f}s ({reason})"
@@ -1963,6 +2449,10 @@ Examples:
                 return f"Waited {parsed.get('timeout', 2)}s (wait_conditions module unavailable, used simple sleep)"
             return f"Unknown wait/assert action: {action}"
 
+        if action == "stuck":
+            return "Error: Agent reported as stuck."
+        if action == "done":
+            return "Error: Agent reported as done."
         return f"Unknown agent action: {action}"
 
     def _map_intent_to_planning_mode(self, intent_type: Optional[IntentType]) -> PlanningMode:
@@ -2005,7 +2495,63 @@ Examples:
             return validated
         return [a for a in normalized if a.get("action")]
 
+    def _deduplicate_plan_actions(self, actions: List[Dict[str, Any]], goal: str) -> List[Dict[str, Any]]:
+        """Remove repeated/no-op steps and fill missing search payloads from goal context."""
+        deduped: List[Dict[str, Any]] = []
+        seen_keys: set[str] = set()
+        last_detail = ""
+        search_phrase = self._goal_search_phrase(goal)
+
+        for raw in list(actions or []):
+            if not isinstance(raw, dict):
+                continue
+            act = self._clamp_action_to_app_lock(TaskAgent._normalize_action(dict(raw)), goal)
+            action_name = str(act.get("action", "")).strip().lower()
+            if not action_name:
+                continue
+
+            if action_name in ("safari.search", "chrome.search"):
+                if not str(act.get("query") or "").strip() and search_phrase:
+                    act["query"] = search_phrase
+
+            if action_name == "type_text":
+                typed = str(act.get("text") or "").strip()
+                if not typed and search_phrase:
+                    act["text"] = search_phrase
+
+            key = self._action_key(act)
+            detail = self._detailed_action_key(act)
+
+            if key and key in seen_keys:
+                continue
+            if detail and detail == last_detail:
+                continue
+
+            deduped.append(act)
+            if key:
+                seen_keys.add(key)
+            if detail:
+                last_detail = detail
+            if len(deduped) >= 8:
+                break
+
+        return deduped
+
     def _generate_plan(self, goal: str, state_text: str) -> List[Dict[str, Any]]:
+        # --- Priority 0: Check pre-seeded app workflow library ---
+        if APP_WORKFLOWS_AVAILABLE and lookup_workflow is not None:
+            try:
+                workflow_steps = lookup_workflow(goal)
+                if workflow_steps:
+                    self._emit_event("task_agent_workflow_library_hit", {
+                        "goal": goal,
+                        "steps_count": len(workflow_steps),
+                        "provider": "app_workflow_library",
+                    })
+                    return self._deduplicate_plan_actions(workflow_steps, goal)
+            except Exception:
+                pass
+
         cloud_actions: List[Dict[str, Any]] = []
         capability_group: Optional[CapabilityGroup] = None
         planning_mode: PlanningMode = PlanningMode.GENERAL
@@ -2064,16 +2610,47 @@ Examples:
         except Exception:
             cloud_actions = []
         if cloud_actions:
-            return cloud_actions
+            return self._deduplicate_plan_actions(cloud_actions, goal)
+
+        # --- Local LLM fallback with enriched context ---
         allowed_examples = self._build_allowed_actions_examples()
+        # Inject macOS knowledge and app-specific hints into the local prompt
+        macos_ctx = ""
+        app_hints_ctx = ""
+        if APP_WORKFLOWS_AVAILABLE:
+            try:
+                if get_macos_knowledge is not None:
+                    macos_ctx = get_macos_knowledge()
+            except Exception:
+                pass
+            try:
+                if get_all_app_hints_for_goal is not None:
+                    app_hints_ctx = get_all_app_hints_for_goal(goal)
+            except Exception:
+                pass
+
+        knowledge_block = ""
+        if macos_ctx:
+            knowledge_block += f"\n{macos_ctx}\n"
+        if app_hints_ctx:
+            knowledge_block += f"\nAPP-SPECIFIC KNOWLEDGE:\n{app_hints_ctx}\n"
+
         prompt_text = (
-            "You are a desktop automation planner. Produce a concise ordered plan of actions to achieve the goal. "
+            "You are a desktop automation planner for macOS. Produce a concise ordered plan of actions to achieve the goal. "
             "Return a pure JSON array of action objects, no extra text.\n\n"
+            "CRITICAL RULES:\n"
+            "1. Always specify the 'application' name for open_app, focus_app, and close_app actions. Never leave it empty.\n"
+            "2. For apps with a command palette (VSCode, Cursor, Sublime), ALWAYS prefer 'ui.search_command' over clicking menus.\n"
+            "3. After opening an app, include a wait_for_app step before sending keyboard shortcuts.\n"
+            "4. Prefer keyboard shortcuts (press_hotkey) over clicking through menus.\n"
+            "5. Maximum 8 steps.\n"
+            f"{knowledge_block}\n"
             f"CURRENT SCREEN STATE:\n{state_text}\n\nTASK GOAL: {goal}\n\nALLOWED ACTIONS:\n{allowed_examples}\n"
         )
         payload = prompt_text
         text = self._call_llm(payload)
         local_actions = self._parse_plan(text)
+        local_actions = self._deduplicate_plan_actions(local_actions, goal)
         if self._allowed_tools:
             local_actions = [a for a in local_actions if self._infer_tool_for_action(a.get("action", "")) in self._allowed_tools]
         try:
@@ -2153,6 +2730,11 @@ Examples:
                 '- {"action": "wait_for_app", "app": "Spotify", "timeout": 5}',
                 '- {"action": "wait_for_text", "text": "Search", "timeout": 8}',
                 '- {"action": "wait_for_change", "timeout": 6}',
+                '- {"action": "shell.run", "command": "mkdir -p ~/Desktop/myproject"}',
+                '- {"action": "shell.run", "command": "code -n ~/Desktop/myproject", "_note": "open folder in a new VSCode window"}',
+                '- {"action": "terminal.run", "command": "ls -la"}',
+                '- {"action": "ui.search_command", "query": "Open Folder"}',
+                '- {"action": "press_hotkey", "keys": ["command", "shift", "p"]}',
                 '- {"action": "done", "summary": "what was accomplished"}',
             ])
         examples: List[str] = []
@@ -2222,7 +2804,7 @@ Examples:
         different contexts (click_text, click_icon, press_key, press_hotkey)
         — those are guarded by the consecutive-dupe tracker instead.
         """
-        action = parsed.get("action", "")
+        action = str(parsed.get("action", "")).strip().lower()
         if not action:
             return ""
         # Include the most distinctive parameter for each action type
@@ -2232,12 +2814,37 @@ Examples:
             return f"{action}:{parsed.get('app', '') or parsed.get('application', '')}".lower()
         if action == "open_url":
             return f"{action}:{parsed.get('url', '')}".lower()
+        if action in ("safari.search", "chrome.search"):
+            q = str(parsed.get("query", "") or parsed.get("text", "") or "").strip()
+            q = q.strip("`\"' ")
+            q = re.sub(r"\s+", " ", q)
+            return f"{action}:{q}".lower()
         if action == "browser.fill_field":
             return f"{action}:{parsed.get('field', '')}".lower()
         if action == "browser.set_file_input":
             return f"{action}:{parsed.get('field', '') or parsed.get('selector', '')}".lower()
+        if action in ("shell.run", "terminal.run"):
+            command = re.sub(r"\s+", " ", str(parsed.get("command", "") or "").strip())
+            cwd = re.sub(r"\s+", " ", str(parsed.get("cwd", "") or "").strip())
+            key = f"{action}:{command}".lower()
+            if cwd:
+                key += f"@{cwd.lower()}"
+            return key
+        if action == "ui.search_command":
+            query = re.sub(r"\s+", " ", str(parsed.get("query", "") or "").strip())
+            return f"{action}:{query}".lower()
         if action == "type_text":
             return f"{action}:{parsed.get('text', '')}".lower()
+        if action == "press_key":
+            return f"{action}:{parsed.get('key', '')}".lower()
+        if action == "press_hotkey":
+            keys = parsed.get("keys", [])
+            if isinstance(keys, str):
+                keys = [k.strip() for k in keys.split("+")]
+            if isinstance(keys, list):
+                joined = "+".join(str(k).strip().lower() for k in keys if str(k).strip())
+                return f"{action}:{joined}".lower()
+            return action
         if action in ("play_music", "stop_music"):
             return f"{action}:{parsed.get('application', '')}".lower()
         # click_text, click_icon, click_at, press_key, press_hotkey, scroll
@@ -2246,7 +2853,6 @@ Examples:
         # completed-actions dedup list.  The consecutive-dupe tracker handles
         # truly repeated actions.
         if action in ("click_text", "click_icon", "click_at",
-                       "press_key", "press_hotkey",
                        "browser.click_text", "browser.click_selector", "browser.press_key",
                        "done", "stuck", "wait", "wait_for_change",
                        "wait_for_text", "screenshot", "scroll", "set_volume"):
@@ -2304,9 +2910,251 @@ Examples:
 
         return "\n".join(lines)
 
+    def _record_action_outcome(self, parsed: Dict[str, Any], success: bool, result: str) -> None:
+        """Track successful/failed actions so later iterations can avoid loops."""
+        action_name = str(parsed.get("action", "")).strip().lower()
+        app_name = self._canonicalize_application_name(
+            str(
+                parsed.get("application")
+                or parsed.get("app")
+                or parsed.get("app_name")
+                or parsed.get("target")
+                or ""
+            ).strip()
+        )
+        if success and action_name in ("open_app", "focus_app") and app_name:
+            self._mark_assumed_active_app(app_name)
+        elif success and action_name == "close_app" and app_name:
+            self._clear_assumed_active_app(app_name)
+
+        key = self._action_key(parsed)
+        if success:
+            if key and key in self._failed_action_keys:
+                self._failed_action_keys.discard(key)
+            if key and key not in self._completed_actions:
+                self._completed_actions.append(key)
+                self._completed_actions = self._completed_actions[-30:]
+            return
+        if key:
+            self._failed_action_keys.add(key)
+        action = str(parsed.get("action", "unknown") or "unknown").strip().lower() or "unknown"
+        short = re.sub(r"\s+", " ", str(result or "").strip())[:140]
+        failure_desc = f"{action} -> {short}" if short else action
+        self._failed_actions.append(failure_desc)
+        self._failed_actions = self._failed_actions[-30:]
+
+    def _mark_assumed_active_app(self, app_name: str) -> None:
+        app = self._canonicalize_application_name(str(app_name or "").strip())
+        if not app:
+            return
+        self._assumed_active_app = app
+        self._assumed_active_until = time.time() + max(1.0, APP_FOCUS_CONFIDENCE_SECONDS)
+
+    def _clear_assumed_active_app(self, app_name: str) -> None:
+        app = self._canonicalize_application_name(str(app_name or "").strip())
+        if not app:
+            return
+        if self._assumed_active_app and self._app_names_equivalent(self._assumed_active_app, app):
+            self._assumed_active_app = ""
+            self._assumed_active_until = 0.0
+
+    def _has_recent_assumed_active_app(self, app_name: str) -> bool:
+        app = self._canonicalize_application_name(str(app_name or "").strip())
+        if not app:
+            return False
+        if time.time() > float(self._assumed_active_until or 0.0):
+            return False
+        return self._app_names_equivalent(self._assumed_active_app, app)
+
+    def _coerce_completed_repeat_action(
+        self,
+        parsed: Dict[str, Any],
+        state: Optional[ScreenState],
+    ) -> Optional[Dict[str, Any]]:
+        """Rewrite repeated completed actions into a safer no-loop alternative."""
+        action = str(parsed.get("action", "")).strip().lower()
+        goal_stem = self._goal_stem_for_lock(getattr(self, "_current_goal", "")).lower()
+        search_phrase = self._goal_search_phrase(getattr(self, "_current_goal", ""))
+
+        if action in ("safari.new_tab", "chrome.new_tab"):
+            if search_phrase:
+                return {"action": "safari.search" if "safari" in action else "chrome.search", "query": search_phrase}
+            if "new window" in goal_stem:
+                return {"action": "press_hotkey", "keys": ["command", "n"]}
+            return {"action": "wait", "seconds": 0.5, "reason": "new tab already created"}
+
+        if action in ("safari.search", "chrome.search"):
+            # If search already done, maybe we need to click or scroll
+            if "click" in goal_stem or "first" in goal_stem:
+                return {"action": "click_icon", "name": "search result"}
+            return {"action": "scroll", "amount": -300}
+
+        if "click_first_href_containing" in action:
+            # If we already tried to click first result, try scrolling to find more
+            return {"action": "scroll", "amount": -400}
+
+        if action == "press_hotkey":
+            keys = [str(k).strip().lower() for k in (parsed.get("keys") or [])]
+            if keys == ["command", "l"] and search_phrase:
+                return {"action": "type_text", "text": search_phrase}
+            if keys in (["command", "n"], ["command", "t"]) and search_phrase:
+                return {"action": "press_hotkey", "keys": ["command", "l"]}
+            return {"action": "wait", "seconds": 0.4, "reason": "avoid repeated hotkey loop"}
+
+        if action == "type_text":
+            typed = str(parsed.get("text", "")).strip().lower()
+            if search_phrase and typed == search_phrase.lower():
+                return {"action": "press_key", "key": "return"}
+            return {"action": "wait", "seconds": 0.4, "reason": "avoid repeated typing"}
+
+        if action == "press_key":
+            key = str(parsed.get("key", "")).strip().lower()
+            if key in ("return", "enter") and (
+                "first search item" in goal_stem
+                or "first result" in goal_stem
+                or "first item" in goal_stem
+            ):
+                return {"action": "browser.click_selector", "selector": "#search a h3"}
+            return {"action": "wait", "seconds": 0.5, "reason": "avoid repeated keypress loop"}
+
+        if action not in ("open_app", "focus_app"):
+            return {"action": "wait", "seconds": 0.5, "reason": f"avoid repeated action loop ({action})"}
+
+        requested = str(
+            parsed.get("application")
+            or parsed.get("app")
+            or parsed.get("app_name")
+            or parsed.get("target")
+            or self._target_app_lock
+            or ""
+        ).strip()
+        app = self._canonicalize_application_name(requested)
+        if not app:
+            return None
+
+        if action == "open_app":
+            # If app was already opened successfully, refocus instead of reopening.
+            return {"action": "focus_app", "application": app}
+
+        if action == "focus_app":
+            if self._is_browser_app(app):
+                if "new window" in goal_stem:
+                    return {"action": "press_hotkey", "keys": ["command", "n"]}
+                if "new tab" in goal_stem:
+                    return {"action": "press_hotkey", "keys": ["command", "t"]}
+                if search_phrase or "search" in goal_stem or "open " in goal_stem:
+                    return {"action": "press_hotkey", "keys": ["command", "l"]}
+            if state is not None and self._app_names_equivalent(state.app_name or "", app):
+                return {"action": "wait", "seconds": 0.6, "reason": "app already focused"}
+            # Even when state probes are noisy, repeating focus_app rarely helps.
+            return {"action": "wait", "seconds": 0.6, "reason": "avoid repeated focus loop"}
+        return None
+
+    @staticmethod
+    def _actions_equivalent(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+        aa = str(a.get("action", "")).strip().lower()
+        bb = str(b.get("action", "")).strip().lower()
+        if not aa or aa != bb:
+            return False
+        if aa in ("open_app", "focus_app", "close_app"):
+            av = str(a.get("application") or a.get("app") or "").strip().lower()
+            bv = str(b.get("application") or b.get("app") or "").strip().lower()
+            return av == bv
+        if aa == "press_hotkey":
+            akeys = [str(k).strip().lower() for k in (a.get("keys") or [])]
+            bkeys = [str(k).strip().lower() for k in (b.get("keys") or [])]
+            return akeys == bkeys
+        a_params = {k: v for k, v in a.items() if k != "action"}
+        b_params = {k: v for k, v in b.items() if k != "action"}
+        return a_params == b_params
+
+    def _next_progress_action_from_plan(
+        self,
+        current_action: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        if not self._planned_actions:
+            return None
+        goal = str(getattr(self, "_current_goal", "") or "")
+        for raw in list(self._planned_actions)[:8]:
+            if not isinstance(raw, dict):
+                continue
+            candidate = self._clamp_action_to_app_lock(TaskAgent._normalize_action(dict(raw)), goal)
+            action_name = str(candidate.get("action", "")).strip().lower()
+            if not action_name or action_name in ("done", "stuck"):
+                continue
+            if self._actions_equivalent(candidate, current_action):
+                continue
+            candidate_key = self._action_key(candidate)
+            if candidate_key and candidate_key in self._completed_actions:
+                continue
+            if candidate_key and candidate_key in self._failed_action_keys:
+                continue
+            return candidate
+        return None
+
+    def _next_planned_action(self, goal: str) -> Optional[Dict[str, Any]]:
+        """Return next viable planned step, skipping already-completed/failed/no-op items."""
+        while self._planned_actions:
+            raw = self._planned_actions[0]
+            if not isinstance(raw, dict):
+                self._planned_actions.pop(0)
+                continue
+            candidate = self._clamp_action_to_app_lock(TaskAgent._normalize_action(dict(raw)), goal)
+            action_name = str(candidate.get("action", "")).strip().lower()
+            if not action_name or action_name in ("done", "stuck"):
+                self._planned_actions.pop(0)
+                continue
+            key = self._action_key(candidate)
+            if key and (key in self._completed_actions or key in self._failed_action_keys):
+                self._planned_actions.pop(0)
+                continue
+            return candidate
+        return None
+
+    def _consume_planned_action_if_matched(self, executed_action: Dict[str, Any]) -> None:
+        if not self._planned_actions:
+            return
+        goal = str(getattr(self, "_current_goal", "") or "")
+        max_scan = min(3, len(self._planned_actions))
+        for idx in range(max_scan):
+            raw = self._planned_actions[idx]
+            if not isinstance(raw, dict):
+                continue
+            candidate = self._clamp_action_to_app_lock(TaskAgent._normalize_action(dict(raw)), goal)
+            if self._actions_equivalent(candidate, executed_action):
+                self._planned_actions.pop(idx)
+                return
+
     # ------------------------------------------------------------------
     # History formatting
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _format_history_from_dicts(history: List[Dict[str, Any]]) -> str:
+        """Format previous steps from raw dictionaries as context for LLM."""
+        if not history:
+            return ""
+        lines: List[str] = []
+        for entry in history[-10:]:  # last 10 steps for better context
+            iteration = entry.get("iteration", 0)
+            thought = entry.get("thought", "")
+            action = entry.get("action")
+            result = entry.get("result", "")
+            success = entry.get("success", False)
+            
+            action_desc = "unknown"
+            if action and isinstance(action, dict):
+                action_desc = action.get("action", "unknown")
+                params = {k: v for k, v in action.items() if k != "action" and v}
+                if params:
+                    action_desc += f" {json.dumps(params)}"
+            
+            status = "✓" if success else "✗"
+            result_short = str(result or "")[:200]
+            lines.append(
+                f"  Step {iteration}: [Thought: {thought}] [{status}] {action_desc} → {result_short}"
+            )
+        return "\n".join(lines)
 
     @staticmethod
     def _format_history(steps: List[AgentStep]) -> str:
@@ -2418,23 +3266,135 @@ Examples:
             "spotify", "safari", "google chrome", "chrome", "firefox",
             "finder", "mail", "photos", "messages", "slack", "teams",
             "notes", "calendar", "reminders", "contacts", "system settings", "preview",
-            "xcode", "terminal", "vscode", "visual studio code",
-            "youtube",
+            "xcode", "terminal", "cursor", "vscode", "visual studio code",
+            "youtube", "arc", "brave browser", "brave",
         )
 
+    @staticmethod
+    def _goal_stem_for_lock(goal: Optional[str]) -> str:
+        """
+        User intent for app-lock decisions must ignore injected Context / conversation
+        (otherwise 'Google Chrome' from prior tool logs allows Chrome on a Safari-only goal).
+        """
+        g = str(goal or "").strip()
+        if not g:
+            return ""
+
+        # Prefer user instruction text before any injected context block.
+        marker_match = re.search(r"(?is)\bcontext\s*:", g)
+        if marker_match:
+            before_context = g[: marker_match.start()].strip()
+            if before_context:
+                g = before_context
+
+        for marker in ("### temporal", "### conversation", "### file"):
+            idx = g.lower().find(marker)
+            if idx > 0:
+                g = g[:idx].strip()
+
+        g = re.sub(r"\s+", " ", g).strip()
+        return g
+
+    @staticmethod
+    def _canonicalize_application_name(name: str) -> str:
+        raw = str(name or "").strip()
+        if not raw:
+            return ""
+
+        if resolve_app_name is not None:
+            resolved = str(resolve_app_name(raw) or "").strip()
+            if resolved:
+                raw = resolved
+
+        normalized = re.sub(r"[^a-z0-9]+", " ", raw.lower())
+        normalized = re.sub(r"\s+", " ", normalized).strip()
+        if not normalized:
+            return raw
+
+        alias_map = {
+            "safari": "Safari",
+            "chrome": "Google Chrome",
+            "google chrome": "Google Chrome",
+            "firefox": "Firefox",
+            "arc": "Arc",
+            "brave": "Brave Browser",
+            "brave browser": "Brave Browser",
+            "finder": "Finder",
+            "mail": "Mail",
+            "messages": "Messages",
+            "notes": "Notes",
+            "calendar": "Calendar",
+            "reminders": "Reminders",
+            "contacts": "Contacts",
+            "photos": "Photos",
+            "preview": "Preview",
+            "system settings": "System Settings",
+            "terminal": "Terminal",
+            "cursor": "Cursor",
+            "xcode": "Xcode",
+            "vscode": "Visual Studio Code",
+            "visual studio code": "Visual Studio Code",
+            "spotify": "Spotify",
+            "youtube": "YouTube",
+        }
+
+        if normalized in alias_map:
+            return alias_map[normalized]
+
+        for token, canonical in alias_map.items():
+            if token in normalized:
+                return canonical
+
+        close = difflib.get_close_matches(normalized, list(alias_map.keys()), n=1, cutoff=0.72)
+        if close:
+            return alias_map[close[0]]
+
+        return raw
+
+    @classmethod
+    def _app_names_equivalent(cls, actual: str, expected: str) -> bool:
+        actual_raw = str(actual or "").strip()
+        expected_raw = str(expected or "").strip()
+        if not actual_raw or not expected_raw:
+            return False
+
+        actual_canonical = cls._canonicalize_application_name(actual_raw).strip().lower()
+        expected_canonical = cls._canonicalize_application_name(expected_raw).strip().lower()
+        if actual_canonical and expected_canonical and actual_canonical == expected_canonical:
+            return True
+
+        actual_norm = re.sub(r"[^a-z0-9]+", " ", actual_raw.lower())
+        actual_norm = re.sub(r"\s+", " ", actual_norm).strip()
+        expected_norm = re.sub(r"[^a-z0-9]+", " ", expected_raw.lower())
+        expected_norm = re.sub(r"\s+", " ", expected_norm).strip()
+        if not actual_norm or not expected_norm:
+            return False
+
+        return expected_norm in actual_norm or actual_norm in expected_norm
+
     def _extract_primary_app(self, goal: str) -> str:
-        g = (goal or "").lower()
+        g = self._goal_stem_for_lock(goal).lower()
         best = ""
+        # Prefer full-word matches, then fall back to substring matches.
         for app in self._known_apps():
-            if app in g:
+            if re.search(rf"\b{re.escape(app)}\b", g):
                 best = app
                 break
-        # Normalize common aliases
-        if best == "chrome":
-            return "Google Chrome"
-        if best == "vscode" or best == "visual studio code":
-            return "Visual Studio Code"
-        return best.title() if best else ""
+        if not best:
+            for app in self._known_apps():
+                if app in g:
+                    best = app
+                    break
+        if not best and extract_explicit_apps is not None:
+            try:
+                matches = extract_explicit_apps(goal, limit=1)
+            except Exception:
+                matches = []
+            if matches:
+                best = str(matches[0] or "").strip()
+        if not best:
+            return ""
+        return self._canonicalize_application_name(best)
 
     def _violates_target_app_lock(self, parsed: Dict[str, Any], goal: str) -> bool:
         if not self._target_app_lock:
@@ -2451,14 +3411,14 @@ Examples:
             if implied == "settings":
                 implied = "system settings"
             if implied and implied != self._target_app_lock.lower():
-                if implied in (goal or "").lower():
+                if implied in self._goal_stem_for_lock(goal).lower():
                     return False
                 return True
         if action in ("open_app", "focus_app", "close_app", "wait_for_app", "assert_app", "play_music", "stop_music"):
-            app = parsed.get("application") or parsed.get("app") or ""
-            if app and app.lower() != self._target_app_lock.lower():
-                # Allow exception if goal explicitly mentions the other app
-                if app.lower() in (goal or "").lower():
+            app = parsed.get("application") or parsed.get("app") or parsed.get("app_name") or parsed.get("target") or ""
+            if app and not self._app_names_equivalent(str(app), self._target_app_lock):
+                stem = self._goal_stem_for_lock(goal).lower()
+                if app.lower() in stem:
                     return False
                 return True
         # Opening a URL implicitly targets a browser; treat as violation if lock is a non-browser app
@@ -2531,17 +3491,37 @@ Examples:
         try:
             score = self._relevance_score(goal, parsed)
             # Basic app mismatch heuristic
-            g = (goal or "").lower()
+            g = self._goal_stem_for_lock(goal).lower()
             txt = json.dumps(parsed).lower()
             if ("youtube" in txt and "spotify" in g) or ("spotify" in txt and "youtube" in g):
                 return False
+            action_values_text = " ".join(
+                str(v) for k, v in parsed.items() if k != "action"
+            ).lower()
+            action_tokens = set(re.findall(r"[a-z0-9]+", action_values_text))
+            goal_search_tokens = self._goal_search_tokens(goal)
+            if goal_search_tokens:
+                action_name = str(parsed.get("action", "")).strip().lower()
+                if action_name == "ui.search_command":
+                    goal_l = self._goal_stem_for_lock(goal).lower()
+                    if any(k in goal_l for k in ("project", "workspace", "open folder", "folder", "settings", "preferences", "command palette")):
+                        return True
+                if action_name in ("click_text", "browser.click_text", "click_icon", "open_url", "type_text", "ui.search_command"):
+                    if not (action_tokens & goal_search_tokens):
+                        generic = {"first", "result", "item", "search"}
+                        if not action_tokens.issubset(generic):
+                            return False
+                stale_media_tokens = {"youtube", "video", "thumbnail", "playlist", "song", "spotify"}
+                if (action_tokens & stale_media_tokens) and not (goal_search_tokens & stale_media_tokens):
+                    return False
             return score >= SEMANTIC_MIN_SCORE
         except Exception:
             return True
 
     @staticmethod
     def _relevance_score(goal: str, parsed: Dict[str, Any]) -> float:
-        goal_tokens = set(re.findall(r"[a-z0-9]+", (goal or "").lower()))
+        stem = TaskAgent._goal_stem_for_lock(goal)
+        goal_tokens = set(re.findall(r"[a-z0-9]+", stem.lower()))
         action_desc = parsed.get("action", "")
         for k, v in parsed.items():
             if k == "action":
@@ -2554,6 +3534,49 @@ Examples:
         union = len(goal_tokens | act_tokens)
         return intersect / max(union, 1)
 
+    @staticmethod
+    def _goal_search_phrase(goal: str) -> str:
+        stem = TaskAgent._goal_stem_for_lock(goal).lower()
+        # Handle "search for X", "search X", "find X", "look for X"
+        m = re.search(r"\b(?:search|find|look)(?:\s+for)?\s+(.+?)(?:\s+(?:and|then|after|click|select|open)\b|$)", stem)
+        if not m:
+            # Fallback for "open safari and search asura scan"
+            m = re.search(r"\bsearch\s+(.+?)(?:\s+(?:and|then|after)\b|$)", stem)
+        if not m:
+            return ""
+        phrase = re.sub(r"\s+", " ", (m.group(1) or "").strip())
+        # Clean up common prefixes/suffixes
+        phrase = re.sub(r"^(?:for|a|the)\s+", "", phrase)
+        return phrase.strip()
+
+    @staticmethod
+    def _is_retryable_action(parsed: Dict[str, Any]) -> bool:
+        action = str(parsed.get("action", "")).strip().lower()
+        return action in (
+            "click_text",
+            "click_icon",
+            "click_at",
+            "browser.click_text",
+            "browser.click_selector",
+            "browser.click_first_href_containing",
+        )
+
+    @classmethod
+    def _max_attempts_for_action(cls, parsed: Dict[str, Any]) -> int:
+        return 2 if cls._is_retryable_action(parsed) else 1
+
+    @staticmethod
+    def _goal_search_tokens(goal: str) -> set[str]:
+        phrase = TaskAgent._goal_search_phrase(goal)
+        if not phrase:
+            return set()
+        tokens = set(re.findall(r"[a-z0-9]+", phrase))
+        stop_words = {
+            "the", "a", "an", "for", "on", "in", "at", "to", "of",
+            "and", "then", "first", "result", "item", "search",
+        }
+        return {tok for tok in tokens if tok not in stop_words}
+
     def _ground_parameters(self, parsed: Dict[str, Any], state: ScreenState, goal: str) -> Dict[str, Any]:
         action = parsed.get("action", "")
         if action == "click_text":
@@ -2564,7 +3587,7 @@ Examples:
                     parsed["text"] = candidates[0]
         if action in ("open_app", "focus_app") and self._target_app_lock:
             app = parsed.get("application", "")
-            if app and app.lower() in (self._target_app_lock.lower(), self._target_app_lock.lower().replace("google ", "")):
+            if app and self._app_names_equivalent(str(app), self._target_app_lock):
                 parsed["application"] = self._target_app_lock
         return parsed
 
@@ -2585,6 +3608,329 @@ Examples:
             if conf >= 0.2:
                 return {"action": "click_at", "x": int(x), "y": int(y)}
         return parsed
+
+    @staticmethod
+    def _normalized_target_text(raw: str) -> str:
+        text = str(raw or "").strip()
+        if not text:
+            return ""
+        text = text.strip("\"' ")
+        text = re.sub(r"\s+", " ", text)
+        return text
+
+    def _is_low_signal_click_target(self, parsed: Dict[str, Any], state: ScreenState) -> bool:
+        action = str(parsed.get("action", "")).strip().lower()
+        if action not in ("click_text", "browser.click_text", "click_icon"):
+            return False
+        raw = parsed.get("text") if "text" in parsed else parsed.get("name")
+        target = self._normalized_target_text(raw).lower()
+        if not target:
+            return False
+        generic_phrases = {
+            "first result",
+            "first search result",
+            "first search item",
+            "first item",
+            "first video result",
+            "youtube first video result",
+            "video result",
+        }
+        if target not in generic_phrases:
+            return False
+
+        anchors: set[str] = set()
+        for t in list(state.visible_text or []):
+            norm = self._normalized_target_text(t).lower()
+            if norm:
+                anchors.add(norm)
+        dom = state.dom or {}
+        for t in list(dom.get("links", []) or []) + list(dom.get("buttons", []) or []):
+            norm = self._normalized_target_text(t).lower()
+            if norm:
+                anchors.add(norm)
+        ax = state.browser_accessibility or {}
+        for t in list(ax.get("links", []) or []) + list(ax.get("buttons", []) or []):
+            norm = self._normalized_target_text(t).lower()
+            if norm:
+                anchors.add(norm)
+
+        return target not in anchors
+
+    @staticmethod
+    def _is_browser_app(app_name: str) -> bool:
+        app = (app_name or "").strip().lower()
+        return app in ("safari", "google chrome", "chrome", "firefox", "arc", "brave browser")
+
+    def _state_verification_before_action(
+        self,
+        parsed: Dict[str, Any],
+        state: ScreenState,
+        goal: str,
+    ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+        action = str(parsed.get("action", "")).strip().lower()
+        app_name = (state.app_name or "").strip()
+        window_title = (state.window_title or "").strip().lower()
+        dom = state.dom or {}
+        dom_title = str(dom.get("title", "") or "").strip().lower()
+        dom_url = str(dom.get("url", "") or "").strip().lower()
+
+        non_interactive = {
+            "wait", "wait_for_text",
+            "wait_for_app", "wait_for_change", "assert_text", "assert_app",
+            "screenshot", "done", "stuck",
+        }
+        if action in non_interactive:
+            return True, None, "skip_verification_for_action"
+
+        if action in ("open_app", "focus_app", "close_app") and self._target_app_lock:
+            requested = str(
+                parsed.get("application")
+                or parsed.get("app")
+                or parsed.get("app_name")
+                or parsed.get("target")
+                or ""
+            ).strip()
+            if requested and not self._app_names_equivalent(requested, self._target_app_lock):
+                stem_l = self._goal_stem_for_lock(goal).lower()
+                req_norm = self._canonicalize_application_name(requested).lower()
+                if req_norm not in stem_l and requested.lower() not in stem_l:
+                    return (
+                        False,
+                        {"action": action, "application": self._target_app_lock},
+                        f"app_action_lock_override requested={requested} expected={self._target_app_lock}",
+                    )
+
+        if self._target_app_lock and app_name and not self._app_names_equivalent(app_name, self._target_app_lock):
+            if self._has_recent_assumed_active_app(self._target_app_lock):
+                return (
+                    True,
+                    None,
+                    f"state_mismatch_but_recent_focus_success current={app_name} assumed={self._target_app_lock}",
+                )
+            last_key = str(getattr(self, "_last_action_key", "") or "").lower()
+            expected_l = self._target_app_lock.lower()
+            recently_focused_target = (
+                ("focus_app:" in last_key or "open_app:" in last_key)
+                and expected_l in last_key
+            )
+            if recently_focused_target:
+                return (
+                    False,
+                    {"action": "wait", "seconds": 0.8, "reason": "allow app focus to settle"},
+                    f"state_mismatch_after_recent_focus current={app_name} expected={self._target_app_lock}",
+                )
+            return (
+                False,
+                {"action": "focus_app", "application": self._target_app_lock},
+                f"state_mismatch_active_app current={app_name} expected={self._target_app_lock}",
+            )
+
+        if action.startswith("browser.") and not self._is_browser_app(app_name):
+            target_browser = self._target_app_lock if self._is_browser_app(self._target_app_lock) else "Safari"
+            if self._has_recent_assumed_active_app(target_browser):
+                return (
+                    True,
+                    None,
+                    f"browser_focus_assumed_after_recent_focus assumed={target_browser} current={app_name or 'Unknown'}",
+                )
+            return (
+                False,
+                {"action": "focus_app", "application": target_browser},
+                f"browser_action_without_browser_focus current={app_name or 'Unknown'}",
+            )
+
+        if action.startswith("browser.") and not (window_title or dom_title or dom_url):
+            return (
+                False,
+                {"action": "wait_for_change", "timeout": 2},
+                "browser_state_not_ready_no_title_or_url",
+            )
+
+        if action == "open_url" and self._target_app_lock and not self._is_browser_app(self._target_app_lock):
+            url = str(parsed.get("url") or "").strip().strip("`\"' ")
+            lower_url = url.lower()
+            looks_placeholder = ("path/to" in lower_url) or ("your/" in lower_url) or ("<" in lower_url and ">" in lower_url)
+            if looks_placeholder or lower_url.startswith("vscode://") or lower_url.startswith("file://"):
+                goal_l = self._goal_stem_for_lock(goal).lower()
+                q = ""
+                if "new window" in goal_l or "createnewwindow" in lower_url:
+                    q = "new window"
+                elif any(k in goal_l for k in ("project", "workspace", "folder", "open folder")) or lower_url.startswith("file://"):
+                    q = "open folder"
+                else:
+                    q = "command"
+                return (
+                    False,
+                    {"action": "ui.search_command", "query": q, "application": self._target_app_lock},
+                    f"open_url_disallowed_in_non_browser_app url={url}",
+                )
+
+        goal_l = self._goal_stem_for_lock(goal).lower()
+        if ("youtube" in goal_l) and action.startswith("browser.") and ("youtube" not in dom_url and "youtube" not in dom_title and "youtube" not in window_title):
+            return (
+                False,
+                {"action": "open_url", "url": "https://www.youtube.com"},
+                "goal_requires_youtube_context",
+            )
+
+        return True, None, "state_verified"
+
+    def _apply_deterministic_targeting(self, parsed: Dict[str, Any], state: ScreenState) -> Dict[str, Any]:
+        action = str(parsed.get("action", "")).strip().lower()
+        dom = state.dom or {}
+        dom_links = [str(x or "").strip() for x in (dom.get("links", []) or []) if str(x or "").strip()]
+        dom_buttons = [str(x or "").strip() for x in (dom.get("buttons", []) or []) if str(x or "").strip()]
+        ax = state.browser_accessibility or {}
+        ax_links = [str(x or "").strip() for x in (ax.get("links", []) or []) if str(x or "").strip()]
+        ax_buttons = [str(x or "").strip() for x in (ax.get("buttons", []) or []) if str(x or "").strip()]
+        anchors = list(dict.fromkeys(dom_links + dom_buttons + ax_links + ax_buttons + list(state.visible_text or [])))
+
+        if action in ("click_text", "browser.click_text"):
+            original_text = self._normalized_target_text(parsed.get("text", ""))
+            lowered = original_text.lower()
+            if not original_text:
+                return parsed
+            parsed["text"] = original_text
+
+            # Browser-specific deterministic selector upgrades.
+            dom_url = str(dom.get("url", "") or "").lower()
+            native_browser_lock = self._is_browser_app(self._target_app_lock)
+            if "youtube" in dom_url:
+                if "first video" in lowered or "first result" in lowered:
+                    if native_browser_lock:
+                        return {"action": "click_icon", "name": "video thumbnail"}
+                    return {"action": "browser.click_selector", "selector": "ytd-video-renderer a#video-title"}
+                if lowered in ("youtube", "youtube videos"):
+                    if native_browser_lock:
+                        return {"action": "click_text", "text": "YouTube"}
+                    return {"action": "browser.click_selector", "selector": "a[href*='youtube.com']"}
+
+            # Anchor-based deterministic replacement.
+            exact = next((a for a in anchors if a.lower() == lowered), None)
+            if exact:
+                parsed["text"] = exact
+                return parsed
+            closest = difflib.get_close_matches(original_text, anchors, n=1, cutoff=0.72)
+            if closest:
+                parsed["text"] = closest[0]
+                return parsed
+
+        return parsed
+
+    def _fallback_action_for_failure(self, parsed: Dict[str, Any], state: ScreenState) -> Optional[Dict[str, Any]]:
+        action = str(parsed.get("action", "")).strip().lower()
+        if action in ("click_text", "browser.click_text"):
+            text = str(parsed.get("text", "")).strip().lower()
+            if "first video" in text or "first result" in text:
+                return {"action": "scroll", "amount": -250}
+            if WAIT_CONDITIONS_AVAILABLE:
+                return {"action": "wait_for_change", "timeout": 2}
+            return {"action": "wait", "seconds": 1.2}
+        if action in ("browser.click_selector", "browser.click_first_href_containing", "click_at"):
+            if WAIT_CONDITIONS_AVAILABLE:
+                return {"action": "wait_for_change", "timeout": 2}
+        if action in ("type_text", "press_key", "press_hotkey"):
+            if WAIT_CONDITIONS_AVAILABLE:
+                return {"action": "wait_for_change", "timeout": 2}
+        if action.startswith("browser.") and self._target_app_lock:
+            return {"action": "focus_app", "application": self._target_app_lock}
+        return None
+
+    def _goal_completed(self, goal: str, state: Optional[ScreenState]) -> Tuple[bool, str]:
+        if state is None:
+            return False, "no_state"
+        goal_l = self._goal_stem_for_lock(goal).lower()
+        app = (state.app_name or "").lower()
+        title = (state.window_title or "").lower()
+        dom = state.dom or {}
+        dom_title = str(dom.get("title", "") or "").lower()
+        dom_url = str(dom.get("url", "") or "").lower()
+        visible_joined = " ".join([str(t or "").lower() for t in (state.visible_text or [])[:30]])
+
+        if "open " in goal_l and self._target_app_lock and self._target_app_lock.lower() in app:
+            if "search" not in goal_l and "click" not in goal_l:
+                return True, "target_app_opened"
+
+        needs_first_result_click = (
+            "first" in goal_l
+            and any(
+                ph in goal_l
+                for ph in (
+                    "click",
+                    "open ",
+                    "search item",
+                    "search result",
+                    "first result",
+                    "first item",
+                )
+            )
+        )
+
+        if "youtube" in goal_l and ("youtube" in dom_url or "youtube" in dom_title or "youtube" in title):
+            if ("first" in goal_l and ("watch" in dom_url or "watch" in dom_title or "watch" in title)):
+                return True, "youtube_first_item_opened"
+            if (
+                "search for" in goal_l
+                and ("youtube" in visible_joined or "results" in visible_joined)
+                and not needs_first_result_click
+            ):
+                return True, "youtube_search_loaded"
+
+        if needs_first_result_click:
+            if dom_url:
+                is_google_search = ("google." in dom_url) and ("/search" in dom_url or "tbm=" in dom_url or "q=" in dom_url)
+                if not is_google_search:
+                    return True, "first_result_opened"
+
+        return False, "goal_not_yet_met"
+
+    def _resolve_locked_app_name(self, action: str, requested_app: str, goal: str) -> str:
+        app_name = self._canonicalize_application_name(str(requested_app or "").strip())
+        if not self._target_app_lock:
+            return app_name
+        if not app_name:
+            return self._target_app_lock
+        if self._app_names_equivalent(app_name, self._target_app_lock):
+            return self._target_app_lock
+        stem_l = self._goal_stem_for_lock(goal).lower()
+        # If user explicitly named this app in their request (stem only), allow it.
+        if app_name.lower() in stem_l:
+            return app_name
+        # Otherwise enforce lock to prevent cross-app drift loops.
+        self._emit_event("task_agent_app_lock_override", {
+            "action": action,
+            "requested_application": app_name,
+            "locked_application": self._target_app_lock,
+        })
+        return self._target_app_lock
+
+    def _clamp_action_to_app_lock(self, parsed: Dict[str, Any], goal: str) -> Dict[str, Any]:
+        """Canonicalize open_app/focus_app/close_app to the locked app (ignores context-poisoned params)."""
+        a = str(parsed.get("action", "")).strip().lower()
+        if a not in ("open_app", "focus_app", "close_app"):
+            return parsed
+        app = str(
+            parsed.get("application")
+            or parsed.get("app")
+            or parsed.get("app_name")
+            or parsed.get("target")
+            or ""
+        ).strip()
+        canonical = self._canonicalize_application_name(app)
+        if not self._target_app_lock:
+            if not canonical:
+                return parsed
+            out = dict(parsed)
+            out["application"] = canonical
+            for k in ("app", "app_name", "target"):
+                out.pop(k, None)
+            return out
+        resolved = self._resolve_locked_app_name(a, canonical, goal)
+        out = dict(parsed)
+        out["application"] = resolved
+        for k in ("app", "app_name", "target"):
+            out.pop(k, None)
+        return out
 
     @staticmethod
     def _screen_change_confidence(prev: ScreenState, new: ScreenState) -> float:
@@ -2723,14 +4069,266 @@ Examples:
         return None
 
     def _try_deterministic_shortcut(self, goal: str) -> Optional[AgentResult]:
-        g = (goal or "").lower()
-        m = re.search(r"open\s+spotify.*search\s+(.+?)\s+and\s+play", g)
+        g = self._goal_stem_for_lock(goal).lower()
+        lock = getattr(self, "_target_app_lock", "")
+
+        def _run_action(act: Dict[str, Any]) -> str:
+            try:
+                if self._driver_router.supports(act, goal, lock):
+                    return self._driver_router.execute(act, goal, lock)
+            except Exception:
+                pass
+            cmd = self._translate_to_dispatcher_command(act)
+            if cmd is not None:
+                return str(self._execute(cmd) or "")
+            return str(self._handle_agent_action(act) or "")
+        safari_first_result = (
+            ("open safari" in g or ("safari" in g and "open" in g))
+            and any(k in g for k in ("search ", "search for", "find ", "look for"))
+            and any(k in g for k in ("first search item", "first result", "first link", "first item", "first entry"))
+        )
+        safari_youtube = (
+            ("open safari" in g or ("safari" in g and "open" in g))
+            and ("search for youtube" in g or "search youtube" in g)
+            and ("first search item" in g or "first result" in g)
+        )
+        if safari_first_result and not safari_youtube:
+            query = self._goal_search_phrase(goal).strip()
+            if not query:
+                return None
+            steps: List[AgentStep] = []
+            started = time.time()
+            scripted_actions: List[Dict[str, Any]] = [
+                {"action": "open_app", "application": "Safari"},
+                {"action": "focus_app", "application": "Safari"},
+            ]
+            if "new window" in g or "another window" in g:
+                scripted_actions.append({"action": "press_hotkey", "keys": ["command", "n"]})
+            scripted_actions.extend(
+                [
+                    {"action": "safari.search", "query": query},
+                    {"action": "wait", "seconds": 2.5, "reason": "search results render"},
+                ]
+            )
+            click_attempts: List[Dict[str, Any]] = [
+                {"action": "click_icon", "name": "search result"},
+                {"action": "click_at", "x": 260, "y": 320},
+                {"action": "click_at", "x": 300, "y": 360},
+                {"action": "scroll", "amount": -250},
+                {"action": "click_icon", "name": "search result"},
+            ]
+            try:
+                for act in scripted_actions:
+                    t0 = time.time()
+                    res = _run_action(act)
+                    steps.append(
+                        AgentStep(
+                            iteration=0,
+                            screen_state_summary="[Deterministic] Safari->Search->Click first result",
+                            llm_response=json.dumps(act),
+                            parsed_action=act,
+                            action_result=str(res),
+                            success=self._is_success(str(res)),
+                            time=datetime.now().strftime("%H:%M:%S"),
+                            duration_ms=(time.time() - t0) * 1000,
+                        )
+                    )
+                    if not self._is_success(str(res)):
+                        return None
+
+                clicked = False
+                for act in click_attempts:
+                    t0 = time.time()
+                    res = _run_action(act)
+                    ok = self._is_success(str(res))
+                    steps.append(
+                        AgentStep(
+                            iteration=0,
+                            screen_state_summary="[Deterministic] click first search result",
+                            llm_response=json.dumps(act),
+                            parsed_action=act,
+                            action_result=str(res),
+                            success=ok,
+                            time=datetime.now().strftime("%H:%M:%S"),
+                            duration_ms=(time.time() - t0) * 1000,
+                        )
+                    )
+                    if not ok:
+                        continue
+
+                    # Prefer a real screen change confirmation.
+                    wait_res = ""
+                    try:
+                        if WAIT_CONDITIONS_AVAILABLE:
+                            wait_res = self._handle_agent_action({"action": "wait_for_change", "timeout": 6})
+                        else:
+                            wait_res = self._handle_agent_action({"action": "wait", "seconds": 1.2, "reason": "post-click settle"})
+                        steps.append(
+                            AgentStep(
+                                iteration=0,
+                                screen_state_summary="[Deterministic] post-click settle",
+                                llm_response=json.dumps({"action": "wait_for_change", "timeout": 6} if WAIT_CONDITIONS_AVAILABLE else {"action": "wait", "seconds": 1.2}),
+                                parsed_action={"action": "wait_for_change", "timeout": 6} if WAIT_CONDITIONS_AVAILABLE else {"action": "wait", "seconds": 1.2},
+                                action_result=str(wait_res),
+                                success=self._is_success(str(wait_res)),
+                                time=datetime.now().strftime("%H:%M:%S"),
+                                duration_ms=0.0,
+                            )
+                        )
+                    except Exception:
+                        pass
+
+                    # If the goal-completion check can confirm, prefer it.
+                    post_state: Optional[ScreenState] = None
+                    try:
+                        post_state = self._screen_capture.capture_lightweight()
+                    except Exception:
+                        post_state = None
+                    goal_done, _reason = self._goal_completed(goal, post_state)
+                    if goal_done:
+                        clicked = True
+                        break
+
+                    # Fallback heuristic: accept click_icon success only if it reports a change.
+                    if "changed=true" in str(res).lower() or (wait_res and self._is_success(str(wait_res))):
+                        clicked = True
+                        break
+
+                if not clicked:
+                    return None
+                result_obj = AgentResult(
+                    success=True,
+                    summary=f"Opened Safari, searched '{query}', and clicked the first result",
+                    steps=steps,
+                    total_iterations=0,
+                    total_duration_ms=(time.time() - started) * 1000,
+                    goal=goal,
+                    learned_procedure=self._extract_procedure(steps),
+                )
+                self._store_procedure(goal, result_obj)
+                return result_obj
+            except Exception:
+                return None
+        if safari_youtube:
+            steps: List[AgentStep] = []
+            started = time.time()
+            scripted_actions: List[Dict[str, Any]] = [
+                {"action": "open_app", "application": "Safari"},
+                {"action": "focus_app", "application": "Safari"},
+                {"action": "press_hotkey", "keys": ["command", "n"]},
+                {"action": "press_hotkey", "keys": ["command", "l"]},
+                {"action": "type_text", "text": "https://www.google.com/search?q=youtube"},
+                {"action": "press_key", "key": "return"},
+                {"action": "wait", "seconds": 3, "reason": "Google SERP render"},
+            ]
+            click_attempts: List[Dict[str, Any]] = [
+                {"action": "click_icon", "name": "search result"},
+                {"action": "click_text", "text": "YouTube"},
+                {"action": "click_icon", "name": "video thumbnail"},
+            ]
+            try:
+                for act in scripted_actions:
+                    t0 = time.time()
+                    cmd = self._translate_to_dispatcher_command(act)
+                    res = self._execute(cmd) if cmd else self._handle_agent_action(act)
+                    steps.append(
+                        AgentStep(
+                            iteration=0,
+                            screen_state_summary="[Deterministic] Safari->Google->YouTube first result",
+                            llm_response=json.dumps(act),
+                            parsed_action=act,
+                            action_result=str(res),
+                            success=self._is_success(str(res)),
+                            time=datetime.now().strftime("%H:%M:%S"),
+                            duration_ms=(time.time() - t0) * 1000,
+                        )
+                    )
+                    if not self._is_success(str(res)):
+                        return None
+                clicked = False
+                for act in click_attempts:
+                    t0 = time.time()
+                    cmd = self._translate_to_dispatcher_command(act)
+                    res = self._execute(cmd) if cmd else self._handle_agent_action(act)
+                    ok = self._is_success(str(res))
+                    steps.append(
+                        AgentStep(
+                            iteration=0,
+                            screen_state_summary="[Deterministic] click first YouTube result",
+                            llm_response=json.dumps(act),
+                            parsed_action=act,
+                            action_result=str(res),
+                            success=ok,
+                            time=datetime.now().strftime("%H:%M:%S"),
+                            duration_ms=(time.time() - t0) * 1000,
+                        )
+                    )
+                    if not ok:
+                        continue
+
+                    # A successful click is not enough; verify we actually navigated.
+                    try:
+                        if WAIT_CONDITIONS_AVAILABLE:
+                            wait_res = self._handle_agent_action({"action": "wait_for_change", "timeout": 2})
+                        else:
+                            wait_res = self._handle_agent_action({"action": "wait", "seconds": 1.2, "reason": "post-click settle"})
+                        steps.append(
+                            AgentStep(
+                                iteration=0,
+                                screen_state_summary="[Deterministic] post-click settle",
+                                llm_response=json.dumps({"action": "wait_for_change", "timeout": 2} if WAIT_CONDITIONS_AVAILABLE else {"action": "wait", "seconds": 1.2}),
+                                parsed_action={"action": "wait_for_change", "timeout": 2} if WAIT_CONDITIONS_AVAILABLE else {"action": "wait", "seconds": 1.2},
+                                action_result=str(wait_res),
+                                success=True,
+                                time=datetime.now().strftime("%H:%M:%S"),
+                                duration_ms=0.0,
+                            )
+                        )
+                    except Exception:
+                        pass
+
+                    post_state: Optional[ScreenState] = None
+                    try:
+                        post_state = self._screen_capture.capture_lightweight()
+                    except Exception:
+                        post_state = None
+                    goal_done, _reason = self._goal_completed(goal, post_state)
+                    if goal_done:
+                        clicked = True
+                        break
+                if not clicked:
+                    return None
+                result_obj = AgentResult(
+                    success=True,
+                    summary="Opened Safari, searched YouTube, and clicked first result",
+                    steps=steps,
+                    total_iterations=0,
+                    total_duration_ms=(time.time() - started) * 1000,
+                    goal=goal,
+                    learned_procedure=self._extract_procedure(steps),
+                )
+                self._store_procedure(goal, result_obj)
+                return result_obj
+            except Exception:
+                return None
+
+        m = re.search(r"open\s+spotify.*search\s+(.+?)\s+(?:and|then)\s+play", g)
         if m:
             query = m.group(1).strip().strip('"')
             # Normalize common phrasing like "search for X" → "X"
             if query.startswith("for "):
                 query = query[4:].strip()
             # Collapse excess whitespace
+            query = re.sub(r"\s+", " ", query)
+        else:
+            m2 = re.search(r"open\s+spotify.*\bplay\s+(.+?)(?:\s+song)?$", g)
+            if not m2:
+                m2 = re.search(r"\bplay\s+(.+?)\s+on\s+spotify\b", g)
+            if not m2:
+                return None
+            query = m2.group(1).strip().strip('"')
+            query = re.sub(r"^(?:the\s+)?song\s+", "", query).strip()
+            query = re.sub(r"\s+song$", "", query).strip()
             query = re.sub(r"\s+", " ", query)
             steps: List[AgentStep] = []
             started = time.time()
@@ -2831,19 +4429,84 @@ Examples:
                 
                 success = self._is_success(str(res5))
                 if success:
-                    return AgentResult(
+                    result_obj = AgentResult(
                         success=True,
                         summary=f"Opened Spotify and started playing: {query}",
                         steps=steps,
                         total_iterations=0,
                         total_duration_ms=(time.time() - started) * 1000,
                         goal=goal,
-                        learned_procedure=None,
+                        learned_procedure=self._extract_procedure(steps),
                     )
+                    self._store_procedure(goal, result_obj)
+                    return result_obj
             except Exception:
                 # Fallback to full agent loop
                 return None
         return None
+
+    def _execute_loop(
+        self,
+        goal: str,
+        initial_state: Optional[ScreenState],
+        planner_agent: "PlannerAgent",
+        exec_agent: "ExecutionAgent",
+        verifier_agent: "VerifierAgent",
+    ) -> AgentResult:
+        """Modular execution loop (used by modular sub-agents)."""
+        limit = self._max_iterations
+        history: List[Dict[str, Any]] = []
+        steps: List[AgentStep] = []
+        start_ts = time.time()
+        current_state = initial_state
+
+        for iteration in range(1, limit + 1):
+            if self._cancel_event and self._cancel_event.is_set():
+                return AgentResult(False, "Canceled", steps, iteration-1, (time.time()-start_ts)*1000, goal)
+
+            # 1. Plan (or get next step from plan)
+            try:
+                state_ctx = current_state.to_prompt_context() if current_state else ""
+                plan = planner_agent.generate_plan(goal, state_ctx)
+                if not plan:
+                    return AgentResult(False, "No plan generated", steps, iteration, (time.time()-start_ts)*1000, goal)
+                next_action = plan[0]
+            except Exception as exc:
+                return AgentResult(False, f"Planning error: {exc}", steps, iteration, (time.time()-start_ts)*1000, goal)
+
+            # 2. Execute
+            iter_start = time.time()
+            try:
+                result_str, dispatcher_cmd = exec_agent.execute(next_action)
+            except Exception as exc:
+                result_str, dispatcher_cmd = f"Error: {exc}", None
+
+            # 3. Verify
+            success, final_res, new_state, conf = verifier_agent.verify(
+                current_state or ScreenState(time.time()),
+                next_action,
+                result_str,
+                dispatcher_cmd
+            )
+
+            step = AgentStep(
+                iteration=iteration,
+                screen_state_summary=current_state.to_agent_context()[:200] if current_state else "none",
+                llm_response=json.dumps(next_action),
+                parsed_action=next_action,
+                action_result=final_res,
+                success=success,
+                duration_ms=(time.time() - iter_start) * 1000,
+            )
+            steps.append(step)
+            current_state = new_state
+
+            if success and next_action.get("action") == "done":
+                return AgentResult(True, next_action.get("summary", "Done"), steps, iteration, (time.time()-start_ts)*1000, goal)
+
+            time.sleep(self._step_delay)
+
+        return AgentResult(False, "Iteration limit reached", steps, limit, (time.time()-start_ts)*1000, goal)
 
     # -----------------------------------------------------------------------
     # ReAct structured execution loop
@@ -2887,7 +4550,6 @@ Examples:
 
         if self._emit:
             self._emit("agent_react_start", {"goal": goal, "max_iterations": limit})
-            self._emit("task_agent_started", {"goal": goal, "max_iterations": limit})
 
         for iteration in range(1, limit + 1):
             if self._cancel_event is not None and self._cancel_event.is_set():
@@ -2904,60 +4566,80 @@ Examples:
             iter_start = time.time()
 
             # 1. Observe
+            state: ScreenState = ScreenState(timestamp=time.time())
             try:
-                state: ScreenState = self._screen_capture.capture()
+                state = self._screen_capture.capture()
                 state_text = state.to_agent_context()
             except Exception as exc:
                 state_text = f"[Screen capture failed: {exc}]"
+            history_text = self._format_history_from_dicts(history)
 
             # 2. Build filtered prompt
             system_prompt = AGENT_SYSTEM_PROMPT.format(
                 screen_state=state_text,
                 goal=goal,
-                history=self._format_history(history),
+                history=history_text,
                 plan=self._format_plan(self._planned_actions),
                 time_since_last_action=time.time() - start_ts,
-                dedup_warning="",
-                target_app_context="any",
+                dedup_warning=self._build_dedup_warning(),
+                target_app_context=(
+                    f"{self._target_app_lock} — do not open_app/focus_app any other app unless the user explicitly named it in the goal"
+                    if self._target_app_lock
+                    else "any"
+                ),
                 max_iterations=limit,
             )
             filtered_prompt = self._filter_allowed_tools(system_prompt)
 
-            # 3. Call LLM (optionally with vision)
-            screenshot_b64: Optional[str] = None
-            if vision_enabled:
-                try:
-                    screenshot_b64 = self._screen_capture.capture_screenshot_b64()
-                except Exception:
-                    screenshot_b64 = None
-            raw_response = self._vision_aware_call(filtered_prompt, screenshot_b64)
-
-            # 4. Parse ReAct output → extract JSON action
-            thought, action_json_str = self._parse_thought_action(raw_response)
-
-            if self._emit:
-                self._emit("agent_react_thought", {
-                    "iteration": iteration,
-                    "thought": thought,
-                    "raw": raw_response[:400],
-                })
-
-            # 5. Parse JSON action
             parsed_action: Optional[Dict[str, Any]] = None
-            try:
-                parsed_action = json.loads(action_json_str.strip()) if action_json_str.strip() else None
-            except Exception:
-                parsed_action = None
-
-            if not parsed_action:
-                # Try last JSON object in the raw response
-                json_matches = re.findall(r"\{[^{}]*\}", raw_response, re.DOTALL)
-                for candidate in reversed(json_matches):
+            thought = ""
+            raw_response = ""
+            planned_action = self._next_planned_action(goal)
+            if planned_action is not None:
+                parsed_action = dict(planned_action)
+                thought = "Following deduplicated planned step"
+                raw_response = json.dumps(parsed_action, ensure_ascii=True)
+                if self._emit:
+                    self._emit("task_agent_plan_step_selected", {
+                        "iteration": iteration,
+                        "action": parsed_action.get("action", ""),
+                        "remaining_plan_steps": len(self._planned_actions),
+                    })
+            else:
+                # 3. Call LLM (optionally with vision)
+                screenshot_b64: Optional[str] = None
+                if vision_enabled:
                     try:
-                        parsed_action = json.loads(candidate)
-                        break
+                        screenshot_b64 = self._screen_capture.capture_screenshot_b64()
                     except Exception:
-                        continue
+                        screenshot_b64 = None
+                raw_response = self._vision_aware_call(filtered_prompt, screenshot_b64)
+
+                # 4. Parse ReAct output → extract JSON action
+                thought, action_json_str = self._parse_thought_action(raw_response)
+
+                if self._emit:
+                    self._emit("agent_react_thought", {
+                        "iteration": iteration,
+                        "thought": thought,
+                        "raw": raw_response[:400],
+                    })
+
+                # 5. Parse JSON action
+                try:
+                    parsed_action = json.loads(action_json_str.strip()) if action_json_str.strip() else None
+                except Exception:
+                    parsed_action = None
+
+                if not parsed_action:
+                    # Try last JSON object in the raw response
+                    json_matches = re.findall(r"\{[^{}]*\}", raw_response, re.DOTALL)
+                    for candidate in reversed(json_matches):
+                        try:
+                            parsed_action = json.loads(candidate)
+                            break
+                        except Exception:
+                            continue
 
             if not parsed_action:
                 step = AgentStep(
@@ -2973,6 +4655,63 @@ Examples:
                 steps.append(step)
                 history.append({"iteration": iteration, "thought": thought, "result": "[parse error]"})
                 continue
+
+            parsed_action = TaskAgent._normalize_action(dict(parsed_action))
+            try:
+                _validated = _pydantic_validate_action(parsed_action)
+                if _validated is not None:
+                    parsed_action = _validated
+            except Exception:
+                pass
+            parsed_action = self._clamp_action_to_app_lock(parsed_action, goal)
+            if self._is_low_signal_click_target(parsed_action, state):
+                reconsidered = self._request_reconsideration(
+                    "The proposed click target is a generic placeholder and is not visible. Pick a concrete, visible target.",
+                    goal,
+                    history_text,
+                    state_text,
+                )
+                if reconsidered is not None:
+                    parsed_action = self._clamp_action_to_app_lock(reconsidered, goal)
+            if not self._is_action_semantically_relevant(goal, parsed_action):
+                reconsidered = self._request_reconsideration(
+                    "The proposed action is not semantically aligned with the task goal. Choose a next action that directly advances the requested task.",
+                    goal,
+                    history_text,
+                    state_text,
+                )
+                if reconsidered is not None and self._is_action_semantically_relevant(goal, reconsidered):
+                    parsed_action = self._clamp_action_to_app_lock(reconsidered, goal)
+                else:
+                    goal_stem = self._goal_stem_for_lock(goal).lower()
+                    wants_open_app = any(k in goal_stem for k in ("open ", "launch ", "start "))
+                    current_app = (state.app_name or "").strip()
+                    if (
+                        wants_open_app
+                        and self._target_app_lock
+                        and current_app
+                        and not self._app_names_equivalent(current_app, self._target_app_lock)
+                    ):
+                        parsed_action = {"action": "open_app", "application": self._target_app_lock}
+                    elif (
+                        wants_open_app
+                        and self._target_app_lock
+                        and current_app
+                        and self._app_names_equivalent(current_app, self._target_app_lock)
+                    ):
+                        q = ""
+                        if any(k in goal_stem for k in ("new project", "create project", "start new project")):
+                            q = "open folder"
+                        elif "new window" in goal_stem:
+                            q = "new window"
+                        elif any(k in goal_stem for k in ("settings", "preferences")):
+                            q = "settings"
+                        if q:
+                            parsed_action = {"action": "ui.search_command", "query": q, "application": self._target_app_lock}
+                        else:
+                            parsed_action = {"action": "wait", "seconds": 0.8, "reason": "recover from off-goal action"}
+                    else:
+                        parsed_action = {"action": "wait", "seconds": 0.8, "reason": "recover from off-goal action"}
 
             # 6. Check terminal states
             action_name = str(parsed_action.get("action", "")).strip().lower()
@@ -3001,17 +4740,237 @@ Examples:
                     goal=goal,
                 )
 
+            non_interactive_actions = {
+                "wait",
+                "screenshot",
+                "wait_for_text",
+                "wait_for_app",
+                "wait_for_change",
+                "assert_text",
+                "assert_app",
+            }
+            if action_name in non_interactive_actions:
+                self._consecutive_non_interactive = getattr(self, "_consecutive_non_interactive", 0) + 1
+            else:
+                self._consecutive_non_interactive = 0
+            if (
+                self._consecutive_non_interactive >= 2
+                and self._target_app_lock
+                and action_name in ("wait", "screenshot")
+            ):
+                goal_stem = self._goal_stem_for_lock(goal).lower()
+                query = ""
+                if any(k in goal_stem for k in ("new project", "create project", "start new project")):
+                    query = "new project"
+                elif "new window" in goal_stem:
+                    query = "new window"
+                elif any(k in goal_stem for k in ("open folder", "folder", "workspace")):
+                    query = "open folder"
+                elif any(k in goal_stem for k in ("settings", "preferences", "options")):
+                    query = "settings"
+                if query:
+                    parsed_action = {
+                        "action": "ui.search_command",
+                        "query": query,
+                        "application": self._target_app_lock,
+                    }
+                    action_name = "ui.search_command"
+                    self._consecutive_non_interactive = 0
+
             if self._emit:
                 params = {k: v for k, v in parsed_action.items() if k != "action"}
                 self._emit("task_agent_step", {"goal": goal, "iteration": iteration, "action": action_name, "params": params})
 
-            # 7. Execute action
+            # 6.4 Deterministic targeting and state verification before action.
             try:
-                result_str = self._handle_agent_action(parsed_action)
-                success = True
+                parsed_action = self._apply_deterministic_targeting(parsed_action, state)
+            except Exception:
+                pass
+            try:
+                state_ok, corrective_action, verify_reason = self._state_verification_before_action(parsed_action, state, goal)
+            except Exception:
+                state_ok, corrective_action, verify_reason = True, None, "verification_error_ignored"
+            if not state_ok and corrective_action:
+                parsed_action = corrective_action
+                action_name = str(parsed_action.get("action", "")).strip().lower()
+                if self._emit:
+                    self._emit("task_agent_state_verification", {
+                        "iteration": iteration,
+                        "reason": verify_reason,
+                        "corrective_action": parsed_action,
+                    })
+            completed_key = self._action_key(parsed_action)
+            if completed_key and completed_key in self._completed_actions:
+                original_action = dict(parsed_action)
+                planned_escape = self._next_progress_action_from_plan(parsed_action)
+                if planned_escape is not None:
+                    parsed_action = planned_escape
+                    action_name = str(parsed_action.get("action", "")).strip().lower()
+                    if self._emit:
+                        self._emit("task_agent_loop_guard", {
+                            "iteration": iteration,
+                            "reason": "repeated_completed_action_use_planned_step",
+                            "original_action": original_action,
+                            "rewritten_action": parsed_action,
+                            "completed_key": completed_key,
+                        })
+                else:
+                    reconsidered = self._request_reconsideration(
+                        "This app-control action already succeeded. Do not repeat it. Choose a concrete next step that advances the goal.",
+                        goal,
+                        history_text,
+                        state_text,
+                    )
+                    if reconsidered is not None and not self._actions_equivalent(reconsidered, original_action):
+                        parsed_action = self._clamp_action_to_app_lock(reconsidered, goal)
+                        action_name = str(parsed_action.get("action", "")).strip().lower()
+                        if self._emit:
+                            self._emit("task_agent_loop_guard", {
+                                "iteration": iteration,
+                                "reason": "repeated_completed_action_reconsidered",
+                                "original_action": original_action,
+                                "rewritten_action": parsed_action,
+                                "completed_key": completed_key,
+                            })
+                    else:
+                        rewritten = self._coerce_completed_repeat_action(parsed_action, state)
+                        if rewritten is not None:
+                            parsed_action = rewritten
+                            action_name = str(parsed_action.get("action", "")).strip().lower()
+                            if self._emit:
+                                self._emit("task_agent_loop_guard", {
+                                    "iteration": iteration,
+                                    "reason": "repeated_completed_action",
+                                    "original_action": original_action,
+                                    "rewritten_action": parsed_action,
+                                    "completed_key": completed_key,
+                                })
+            action_name = str(parsed_action.get("action", "")).strip().lower()
+            failed_key = self._action_key(parsed_action)
+            if failed_key and failed_key in self._failed_action_keys:
+                original_failed_action = dict(parsed_action)
+                reconsidered = self._request_reconsideration(
+                    "This exact action failed earlier. Do not repeat it. Choose a different next step.",
+                    goal,
+                    history_text,
+                    state_text,
+                )
+                if reconsidered is not None and self._action_key(reconsidered) != failed_key:
+                    parsed_action = self._clamp_action_to_app_lock(reconsidered, goal)
+                    action_name = str(parsed_action.get("action", "")).strip().lower()
+                    if self._emit:
+                        self._emit("task_agent_loop_guard", {
+                            "iteration": iteration,
+                            "reason": "repeated_failed_action_reconsidered",
+                            "original_action": original_failed_action,
+                            "rewritten_action": parsed_action,
+                            "failed_key": failed_key,
+                        })
+                else:
+                    fallback_action = self._fallback_action_for_failure(parsed_action, state)
+                    parsed_action = fallback_action or {"action": "wait", "seconds": 0.6, "reason": "avoid repeating failed action"}
+                    action_name = str(parsed_action.get("action", "")).strip().lower()
+                    if self._emit:
+                        self._emit("task_agent_loop_guard", {
+                            "iteration": iteration,
+                            "reason": "repeated_failed_action_fallback",
+                            "original_action": original_failed_action,
+                            "rewritten_action": parsed_action,
+                            "failed_key": failed_key,
+                        })
+
+            # --- 6.5 Deduplication / Loop protection ---
+            params_for_key = {k: v for k, v in parsed_action.items() if k != "action"}
+            action_key = f"{action_name}:{json.dumps(params_for_key, sort_keys=True)}"
+            if action_key == self._last_action_key:
+                self._consecutive_dupes += 1
+            else:
+                self._consecutive_dupes = 0
+                self._last_action_key = action_key
+
+            if self._consecutive_dupes >= 3:
+                # LLM is stuck in a loop repeating the same action
+                reason = f"Agent stuck in loop repeating '{action_name}'"
+                if self._emit:
+                    self._emit("task_agent_stuck", {"goal": goal, "reason": reason, "iteration": iteration})
+                return AgentResult(
+                    success=False,
+                    summary=f"Stuck: {reason}",
+                    steps=steps,
+                    total_iterations=iteration,
+                    total_duration_ms=(time.time() - start_ts) * 1000,
+                    goal=goal,
+                )
+
+            # 7. Execute action with bounded retry/fallback
+            action_attempts = 0
+            max_action_attempts = self._max_attempts_for_action(parsed_action)
+            try:
+                while action_attempts < max_action_attempts:
+                    action_attempts += 1
+                    # A. Try specialized app drivers first (Phase 2 Drivers)
+                    target_app = self._target_app_lock or ""
+                    if self._driver_router.supports(parsed_action, goal, target_app):
+                        result_str = self._driver_router.execute(parsed_action, goal, target_app)
+                        success = self._is_success(result_str)
+                    else:
+                        # B. Try translating to dispatcher command (Phase 1 Actions)
+                        dispatcher_cmd = self._translate_to_dispatcher_command(parsed_action)
+                        if dispatcher_cmd:
+                            result_str = self._execute(dispatcher_cmd)
+                            success = self._is_success(result_str)
+                        else:
+                            # C. Fallback to internal agent action (waits, screenshots, etc)
+                            result_str = self._handle_agent_action(parsed_action)
+                            # Internal actions are successful only if their result is semantically successful.
+                            success = self._is_success(result_str) and ("Unknown agent action" not in result_str)
+                    if success:
+                        break
+                    if action_attempts < max_action_attempts:
+                        wait_res = self._handle_agent_action({"action": "wait", "seconds": 0.8, "reason": "retrying failed action"})
+                        if self._emit:
+                            self._emit("task_agent_action_retry", {
+                                "iteration": iteration,
+                                "attempt": action_attempts + 1,
+                                "previous_result": result_str[:220],
+                                "wait_result": wait_res,
+                            })
+
+                # Self-healing fallback if action still failed
+                if not success and self._is_retryable_action(parsed_action):
+                    healed, heal_msg = self._attempt_self_healing(parsed_action, result_str)
+                    if healed:
+                        result_str = heal_msg
+                        success = True
+                    else:
+                        fallback_action = self._fallback_action_for_failure(parsed_action, state)
+                        if fallback_action:
+                            try:
+                                fb_cmd = self._translate_to_dispatcher_command(fallback_action)
+                                if fb_cmd:
+                                    fb_result = self._execute(fb_cmd)
+                                else:
+                                    fb_result = self._handle_agent_action(fallback_action)
+                                if self._emit:
+                                    self._emit("task_agent_fallback_action", {
+                                        "iteration": iteration,
+                                        "failed_action": parsed_action,
+                                        "fallback_action": fallback_action,
+                                        "fallback_result": str(fb_result)[:240],
+                                    })
+                            except Exception:
+                                pass
+
             except Exception as exc:
                 result_str = f"[Action error: {exc}]"
                 success = False
+
+            if success:
+                self._consecutive_failures = 0
+                self._consume_planned_action_if_matched(parsed_action)
+            else:
+                self._consecutive_failures += 1
+            self._record_action_outcome(parsed_action, success, result_str)
 
             step = AgentStep(
                 iteration=iteration,
@@ -3040,6 +4999,78 @@ Examples:
                     "result": result_str,
                     "success": success,
                 })
+
+            # Goal-completion check after each step.
+            post_state: Optional[ScreenState] = None
+            try:
+                post_state = self._screen_capture.capture_lightweight()
+            except Exception:
+                post_state = None
+            goal_done, done_reason = self._goal_completed(goal, post_state)
+            if goal_done:
+                summary = f"Goal completed ({done_reason})"
+                if self._emit:
+                    self._emit("task_agent_done", {"goal": goal, "summary": summary, "success": True, "iteration": iteration})
+                result_obj = AgentResult(
+                    success=True,
+                    summary=summary,
+                    steps=steps,
+                    total_iterations=iteration,
+                    total_duration_ms=(time.time() - start_ts) * 1000,
+                    goal=goal,
+                    learned_procedure=self._extract_procedure(steps),
+                )
+                self._store_procedure(goal, result_obj)
+                return result_obj
+
+            # Heuristic completion for "click first search result" goals when the
+            # click action reports a visible page change but URL/title probes are noisy.
+            goal_stem = self._goal_stem_for_lock(goal).lower()
+            needs_first_result_click = (
+                "first" in goal_stem
+                and any(ph in goal_stem for ph in ("click", "search item", "search result", "first result", "first link", "first item"))
+            )
+            result_l = str(result_str or "").lower()
+            if (
+                success
+                and needs_first_result_click
+                and action_name in (
+                    "click_icon",
+                    "click_text",
+                    "browser.click_selector",
+                    "browser.click_first_href_containing",
+                    "safari.click_first_href_containing",
+                )
+                and "changed=true" in result_l
+            ):
+                summary = "Goal completed (first_result_clicked_changed)"
+                if self._emit:
+                    self._emit("task_agent_done", {"goal": goal, "summary": summary, "success": True, "iteration": iteration})
+                result_obj = AgentResult(
+                    success=True,
+                    summary=summary,
+                    steps=steps,
+                    total_iterations=iteration,
+                    total_duration_ms=(time.time() - start_ts) * 1000,
+                    goal=goal,
+                    learned_procedure=self._extract_procedure(steps),
+                )
+                self._store_procedure(goal, result_obj)
+                return result_obj
+
+            # Clean exit when repeated failures indicate a loop.
+            if self._consecutive_failures >= 4:
+                reason = "Repeated action failures with no stable progress"
+                if self._emit:
+                    self._emit("task_agent_stuck", {"goal": goal, "reason": reason, "iteration": iteration})
+                return AgentResult(
+                    success=False,
+                    summary=f"Stuck: {reason}",
+                    steps=steps,
+                    total_iterations=iteration,
+                    total_duration_ms=(time.time() - start_ts) * 1000,
+                    goal=goal,
+                )
 
             time.sleep(self._step_delay)
 

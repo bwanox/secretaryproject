@@ -81,6 +81,11 @@ class SecretaryBridge:
             "agent_generate_workflow": self._handle_agent_generate_workflow,
             "agent_run_graph": self._handle_agent_run_graph,
             "agent_run_pipeline": self._handle_agent_run_pipeline,
+            "task_list": self._handle_task_list,
+            "task_pause": self._handle_task_pause,
+            "task_cancel": self._handle_task_cancel,
+            "task_update_priority": self._handle_task_update_priority,
+            "task_retry": self._handle_task_retry,
             "set_voice_options": self._handle_set_voice_options,
             "persona_load": self._handle_persona_load,
             "persona_save": self._handle_persona_save,
@@ -88,6 +93,18 @@ class SecretaryBridge:
             "persona_defaults": self._handle_persona_defaults,
             "logs_refresh": self._handle_logs_refresh,
             "shutdown": self._handle_shutdown,
+        }
+        self.method_aliases: Dict[str, str] = {
+            "tasks_list": "task_list",
+            "tasks_pause": "task_pause",
+            "tasks_cancel": "task_cancel",
+            "tasks_update_priority": "task_update_priority",
+            "tasks_retry": "task_retry",
+            "queue_list": "task_list",
+            "queue_pause": "task_pause",
+            "queue_cancel": "task_cancel",
+            "queue_update_priority": "task_update_priority",
+            "queue_retry": "task_retry",
         }
 
     # ------------------------------------------------------------------
@@ -174,12 +191,13 @@ class SecretaryBridge:
     def _handle_request(self, request: Dict[str, Any]) -> None:
         request_id = str(request.get("id", ""))
         method = str(request.get("method", "")).strip()
+        canonical_method = self.method_aliases.get(method, method)
         params = request.get("params") or {}
         if not isinstance(params, dict):
             self._write_response(request_id, ok=False, error="params must be a JSON object")
             return
 
-        handler = self.handlers.get(method)
+        handler = self.handlers.get(canonical_method)
         if handler is None:
             self._write_response(request_id, ok=False, error=f"Unknown method: {method}")
             return
@@ -187,7 +205,7 @@ class SecretaryBridge:
         try:
             result = handler(params)
         except Exception as exc:
-            print(f"[SecretaryBridge] method={method} failed: {exc}", file=sys.stderr, flush=True)
+            print(f"[SecretaryBridge] method={canonical_method} failed: {exc}", file=sys.stderr, flush=True)
             print(traceback.format_exc(), file=sys.stderr, flush=True)
             self._write_response(request_id, ok=False, error=str(exc))
             return

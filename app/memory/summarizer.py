@@ -17,6 +17,11 @@ from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional, Tuple
 import uuid
 
+from app.memory.config import (
+    CATEGORY_KEYWORDS,
+    MEMORY_CATEGORY_ORDER,
+    get_categories_for_text,
+)
 from app.memory.models import (
     FactMemory,
     RawMemory,
@@ -45,20 +50,6 @@ class SummarizationConfig:
         self.fact_extraction_enabled = fact_extraction_enabled
         self.daily_digest_hour = daily_digest_hour
 
-
-# Category keywords for fact extraction
-CATEGORY_KEYWORDS: Dict[str, Tuple[str, ...]] = {
-    "identity": ("my name is", "call me", "i am ", "i'm ", "years old", "age "),
-    "preferences": ("i like", "i love", "i prefer", "favorite", "favourite", "i dislike", "i hate"),
-    "goals": ("i want", "my goal", "i plan", "i'm trying", "i am trying", "i need to"),
-    "work": ("i work", "my job", "my role", "my company", "client", "startup", "team"),
-    "projects": ("project", "repository", "repo", "codebase", "build", "shipping", "feature"),
-    "schedule": ("today", "tomorrow", "this week", "deadline", "meeting", "calendar", "schedule"),
-    "relationships": ("my wife", "my husband", "my friend", "my family", "my mom", "my dad"),
-    "location": ("i live", "based in", "i am from", "i'm from", "located in"),
-    "health": ("allergy", "medical", "diet", "sleep", "exercise", "medication", "health"),
-    "habits": ("i usually", "i often", "i always", "i never", "routine", "habit"),
-}
 
 
 class MemorySummarizer:

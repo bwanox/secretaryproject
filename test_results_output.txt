@@ -1,12 +1,13 @@
-PASS: syntax app/automation/screen_state.py
-PASS: syntax app/automation/task_agent.py
-PASS: syntax secretary_service.py
-PASS: import screen_state
-PASS: import task_agent
-PASS: ScreenState (ctx len=105)
-PASS: is_complex_task
-PASS: dispatcher_translation => {'tool': 'desktop', 'action': 'move_to_text_target', 'params': {'text': '', 'click': True, 'corner': '', 'color': ''}}
-PASS: procedure_extraction => 3 steps
-PASS: secretary_service integration markers
-
-ALL 10 TESTS PASSED
+PASS syntax app/automation/screen_state.py
+PASS syntax app/automation/task_agent.py
+PASS syntax app/gui/secretary_service.py
+PASS import screen_state
+FAIL import task_agent: No module named 'pydantic'
+PASS ScreenState
+FAIL is_complex_task: name 'is_complex_task' is not defined
+PASS dedup
+PASS phrase_grouping
+FAIL dispatcher_translation: name 'TaskAgent' is not defined
+FAIL procedure_extraction: name 'TaskAgent' is not defined
+PASS live_capture app='Electron'
+TOTAL: 8 passed, 4 failed, 0 skipped

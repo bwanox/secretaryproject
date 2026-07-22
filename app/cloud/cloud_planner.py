@@ -15,6 +15,7 @@ from datetime import datetime, timedelta
 
 from app.llm_client import AssistantLLM
 from app.automation.capability_groups import CapabilityGroup, CapabilityGroupManager
+from app.automation.app_workflows import get_macos_knowledge, get_all_app_hints_for_goal
 
 
 class PlanningMode(Enum):
@@ -229,12 +230,20 @@ class CloudPlanner:
         placeholder_map.update(ctx_map or {})
         self._placeholder_maps[request_key] = placeholder_map
         
-        # Build planning prompt
+        # Phase 1: Research — ask cloud LLM for domain knowledge
+        research_knowledge = ""
+        try:
+            research_knowledge = self.research_task_steps(sanitized_goal, sanitized_context)
+        except Exception as e:
+            print(f"[CloudPlanner] Research phase error (non-fatal): {e}")
+        
+        # Phase 2: Build planning prompt with research knowledge
         prompt = self._build_planning_prompt(
             sanitized_goal, 
             sanitized_context, 
             capability_group,
-            planning_mode
+            planning_mode,
+            research_knowledge=research_knowledge,
         )
         
         try:
@@ -321,14 +330,64 @@ class CloudPlanner:
         sensitive_filtered = sanitized != text
         return sanitized, sensitive_filtered, mapping
     
+    def research_task_steps(self, goal: str, context: str = "") -> str:
+        """
+        Phase 1 of two-phase planning: Ask cloud LLM for domain knowledge.
+        
+        This asks an unconstrained "how-to" question to get step-by-step
+        instructions (including keyboard shortcuts, menu paths, etc.) that
+        a human would follow. The result is then fed into the action planner.
+        
+        Returns:
+            Natural-language step-by-step instructions, or empty string on failure.
+        """
+        if not self.can_use_cloud_planning(estimated_tokens=500):
+            return ""
+        
+        research_prompt = f"""You are a macOS power user. Give me the exact step-by-step instructions to accomplish this task on macOS.
+
+TASK: {goal}
+
+IMPORTANT:
+- Include the EXACT keyboard shortcuts (e.g., Cmd+Shift+P) for each step
+- Include the exact menu paths if applicable (e.g., File > New Window)
+- Include what text to type and where
+- Be specific about which buttons/links to click
+- If creating files/folders, specify the exact path and commands
+- Keep it concise: numbered steps only, no explanations
+
+Example format:
+1. Open VSCode (Cmd+Space, type "Visual Studio Code", press Return)
+2. Open new window (Cmd+Shift+N)
+3. Open Command Palette (Cmd+Shift+P)
+4. Type "Open Folder" and press Return
+5. Navigate to Desktop in the file dialog
+6. Click "New Folder", name it "myproject", press Return
+7. Select the folder and click "Open"
+
+Now give me the steps for: {goal}"""
+        
+        try:
+            response = self.cloud_client.generate_text(research_prompt)
+            if response:
+                estimated_tokens = len(response.split()) * 1.3
+                self.token_budget.add_usage(int(estimated_tokens))
+                print(f"[CloudPlanner] Research phase returned {len(response)} chars of domain knowledge")
+                return response.strip()
+        except Exception as e:
+            print(f"[CloudPlanner] Research phase failed: {e}")
+        
+        return ""
+
     def _build_planning_prompt(
         self,
         goal: str,
         context: str,
         capability_group: Optional[CapabilityGroup],
-        planning_mode: PlanningMode
+        planning_mode: PlanningMode,
+        research_knowledge: str = "",
     ) -> str:
-        """Build planning prompt for cloud LLM."""
+        """Build planning prompt for cloud LLM with macOS knowledge and app hints."""
         
         # Get available actions for the capability group
         available_actions = []
@@ -340,26 +399,42 @@ class CloudPlanner:
         # Build context about available tools
         tools_context = self._get_tools_context(capability_group, planning_mode)
         
-        prompt = f"""You are an intelligent planning assistant for a desktop automation system.
+        # Get macOS knowledge and app-specific hints
+        macos_knowledge = get_macos_knowledge()
+        app_hints = get_all_app_hints_for_goal(goal)
+        
+        # Build research knowledge section
+        research_section = ""
+        if research_knowledge:
+            research_section = f"""\n\nHOW A HUMAN WOULD DO THIS (use this as a guide for your plan):
+{research_knowledge}\n"""
+        
+        app_hints_section = ""
+        if app_hints:
+            app_hints_section = f"""\n\nAPP-SPECIFIC KNOWLEDGE:
+{app_hints}\n"""
+        
+        prompt = f"""You are an intelligent planning assistant for a macOS desktop automation system.
+You control the computer exactly like a human sitting at the keyboard and mouse.
 
 USER GOAL: {goal}
 
 CURRENT CONTEXT: {context}
-
-AVAILABLE TOOLS AND ACTIONS:
+{research_section}
+{macos_knowledge}
+{app_hints_section}
+AVAILABLE AUTOMATION ACTIONS (you MUST use only these):
 {tools_context}
 
 PLANNING MODE: {planning_mode.value}
 
-Your task is to create a detailed step-by-step plan to accomplish the user's goal.
-
-Requirements:
-1. Break down the goal into clear, actionable steps
-2. Each step should use one of the available actions
-3. Include specific parameters for each action
-4. Estimate time needed for each step
-5. Mark steps that might need user confirmation
-6. Keep the plan realistic and safe
+CRITICAL RULES:
+1. For apps with a command palette (VSCode, Cursor, Sublime), ALWAYS prefer "ui.search_command" over clicking menus.
+2. After opening an app, ALWAYS include a wait_for_app step before sending keyboard shortcuts.
+3. Always specify the "application" parameter for open_app, focus_app, close_app.
+4. Use keyboard shortcuts (press_hotkey) instead of clicking through menus when possible.
+5. Maximum 8 steps. End with a "done" action.
+6. If creating a folder/file, consider using Terminal with mkdir/touch commands.
 
 Respond with a JSON object containing:
 {{
@@ -391,36 +466,64 @@ Make sure all actions are from the available tools list and parameters are appro
                 tools = []
                 for action in group_def.actions:
                     tools.append(f"- {action.name}: {action.description}")
+                # Always include core actions that the group might miss
+                core_extras = [
+                    '- shell.run: Run shell command directly — PREFERRED for file/folder ops (e.g., {"action": "shell.run", "command": "mkdir -p ~/Desktop/proj"})',
+                    '- terminal.run: Run command in Terminal.app (e.g., {"action": "terminal.run", "command": "npm init"})',
+                    '- ui.search_command: Open app command palette/search and type a command (e.g., {"action": "ui.search_command", "query": "Open Folder"})',
+                    '- press_hotkey: Press keyboard shortcut (e.g., {"action": "press_hotkey", "keys": ["command", "shift", "p"]})',
+                    '- wait_for_app: Wait for app to become active (e.g., {"action": "wait_for_app", "app": "VSCode", "timeout": 5})',
+                    '- wait: Wait for a duration (e.g., {"action": "wait", "seconds": 2, "reason": "waiting for dialog"})',
+                    '- done: Task complete (e.g., {"action": "done", "summary": "what was accomplished"})',
+                ]
+                for extra in core_extras:
+                    action_name = extra.split(":")[0].strip("- ")
+                    if not any(action_name in t for t in tools):
+                        tools.append(extra)
                 return "\n".join(tools)
         
-        # Default tools based on planning mode
-        mode_tools = {
-            PlanningMode.AUTOMATION: [
-                "- click_text: Click on text on screen",
-                "- type_text: Type text into current field",
-                "- press_key: Press a keyboard key",
-                "- open_app: Open an application",
-                "- wait_for_text: Wait for text to appear"
-            ],
+        # Default tools based on planning mode — comprehensive list
+        common_actions = [
+            '- shell.run: Run a shell command directly — PREFERRED for file/folder operations (params: command, optional cwd). Examples: mkdir -p ~/Desktop/proj, code -n ~/Desktop/proj, touch file.txt, open ~/Desktop',
+            '- terminal.run: Run a command in Terminal.app (params: command)',
+            '- open_app: Open/launch an application (params: application)',
+            '- focus_app: Bring app to foreground (params: application)',
+            '- close_app: Close an application (params: application)',
+            '- click_text: Click on visible text on screen (params: text)',
+            '- click_icon: Click on a UI icon/element (params: name)',
+            '- click_at: Click at screen coordinates (params: x, y)',
+            '- type_text: Type text into the focused field (params: text)',
+            '- press_key: Press a single key like Return, Escape, Tab (params: key)',
+            '- press_hotkey: Press keyboard shortcut like Cmd+Shift+P (params: keys as array)',
+            '- ui.search_command: Open command palette/app search and type a command (params: query) — PREFERRED for apps like VSCode, Sublime, Cursor',
+            '- scroll: Scroll up or down (params: amount, negative=down)',
+            '- wait: Wait for a duration (params: seconds, reason)',
+            '- wait_for_app: Wait until an app is active (params: app, timeout)',
+            '- wait_for_text: Wait until text appears on screen (params: text, timeout)',
+            '- wait_for_change: Wait until screen changes (params: timeout)',
+            '- done: Mark task as complete (params: summary)',
+        ]
+        
+        mode_extras = {
+            PlanningMode.AUTOMATION: [],
             PlanningMode.BROWSER: [
-                "- open_url: Open a URL in browser",
-                "- browser.click_text: Click text in browser",
-                "- browser.fill_field: Fill form field in browser",
-                "- browser.wait_for_text: Wait for text in browser"
+                '- open_url: Open a URL in browser (params: url)',
+                '- browser.click_text: Click text in browser (params: text)',
+                '- browser.fill_field: Fill form field in browser (params: field, value)',
+                '- browser.press_key: Press key in browser (params: key)',
             ],
             PlanningMode.CHAT: [
-                "- send_email: Send an email",
-                "- post_message: Post a message",
-                "- teams.message: Send Teams message"
+                '- send_email: Send an email (params: to, subject, body)',
+                '- post_message: Post a message (params: app, channel, text)',
             ],
             PlanningMode.MEMORY: [
-                "- notes.create_note: Create a note",
-                "- calendar.create_event: Create calendar event",
-                "- contacts.search: Search contacts"
-            ]
+                '- notes.create_note: Create a note (params: text)',
+                '- calendar.create_event: Create calendar event (params: title, date, time)',
+            ],
         }
         
-        return "\n".join(mode_tools.get(planning_mode, mode_tools[PlanningMode.GENERAL]))
+        extras = mode_extras.get(planning_mode, [])
+        return "\n".join(common_actions + extras)
     
     def _parse_cloud_response(self, response: str, planning_mode: PlanningMode) -> Optional[CloudPlan]:
         """Parse cloud LLM response into CloudPlan."""
