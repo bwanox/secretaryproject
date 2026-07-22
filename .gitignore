@@ -56,6 +56,10 @@ pip-wheel-metadata/
 .DS_Store
 Thumbs.db
 
+# Local ad-hoc test/debug output (should never be committed)
+test_results_output.txt
+/tmp_test_output/
+
 # Project-specific local artifacts
 /.pycache/
 /browser_profile/

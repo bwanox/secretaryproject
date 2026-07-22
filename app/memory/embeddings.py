@@ -9,7 +9,7 @@ import hashlib
 import os
 import re
 import threading
-from typing import Any, Dict, List, Optional
+from typing import List, Optional
 
 try:
     import requests

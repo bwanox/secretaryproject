@@ -8,7 +8,6 @@ from datetime import datetime
 
 from app.automation.dispatcher import ActionDispatcher
 from app.automation.registry import clear_threshold_override, set_threshold_override
-from app.llm_client import AssistantLLM
 
 try:
     from app.automation.task_agent import TaskAgent, is_complex_task
@@ -451,7 +450,6 @@ class AutomationService:
                 if fallback.get("success") and isinstance(fallback.get("command"), dict):
                     next_cmd = fallback["command"]
                     next_result = self._get_dispatcher().dispatch(next_cmd)
-                    next_lowered = str(next_result or "").lower()
                     next_success = not self._result_indicates_failure(str(next_result or ""))
                     payload = {
                         "action_name": action_name,

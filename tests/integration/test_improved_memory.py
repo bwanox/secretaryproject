@@ -2,6 +2,10 @@
 """
 Test script for the improved, centralized memory system.
 """
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
 from app.memory.config import (
     is_preference_request,
     should_skip_fact_extraction,

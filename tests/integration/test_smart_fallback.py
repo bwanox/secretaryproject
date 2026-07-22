@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Quick test for smart fallback system."""
 import sys
-sys.path.insert(0, '.')
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 def test_imports():
     """Test that all modules import correctly."""

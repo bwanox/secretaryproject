@@ -12,7 +12,7 @@ import hashlib
 import os
 import threading
 from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, List, Optional, Tuple
 
 from qdrant_client.http import models as qmodels
 
@@ -344,8 +344,7 @@ class FactLane(BaseLane):
         )
         
         facts = []
-        now = datetime.utcnow()
-        
+
         for point in results:
             payload = dict(point.payload or {})
             fact = FactMemory.from_dict(payload)

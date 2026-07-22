@@ -6,7 +6,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional
 import uuid
 
 
@@ -208,7 +208,6 @@ class ConversationContext:
             request_summary = []
             for request in self.recent_requests[:3]:  # Top 3 requests
                 content = request.get("content", "")
-                timestamp = request.get("timestamp", "")
                 request_summary.append(f"- {content}")
             
             items.append(ContextItem(

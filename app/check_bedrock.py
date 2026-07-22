@@ -3,7 +3,6 @@
 Historical filename is kept for backward compatibility.
 """
 
-import sys
 
 from sqlalchemy import text
 

@@ -18,16 +18,14 @@ Responsibilities:
 """
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
 from app.context.models import (
     ContextSnapshot,
-    ContextItem,
     ContextType,
     ContextRelevance,
 )

@@ -11,7 +11,6 @@ The LLM acts as the PRIMARY intelligence layer, not a last resort.
 """
 from __future__ import annotations
 
-import os
 import platform
 import subprocess
 import time
@@ -720,8 +719,7 @@ Return only the JSON array, no other text."""
         """Determine which fallback strategies to try based on context."""
         strategies = []
         action = context.action.lower()
-        tool = context.tool.lower()
-        
+
         # Media-related actions
         if action in ("play_music", "stop_music", "pause_music", "next_track", "prev_track"):
             if self._is_macos:
@@ -1060,9 +1058,8 @@ Return only the JSON array, no other text."""
         if not self._is_macos:
             return FallbackResult(success=False, message="Spotlight only available on macOS")
         
-        action = context.action.lower()
         params = context.params
-        
+
         target = params.get("application", "") or params.get("path", "") or params.get("query", "")
         if not target:
             return FallbackResult(success=False, message="No target for Spotlight search")

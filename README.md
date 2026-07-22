@@ -1232,12 +1232,19 @@ On failure:
 
 **Unit Tests:**
 ```bash
-python -m pytest tests/
+pip install -r requirements.txt -r requirements-dev.txt
+python -m pytest
 ```
 
-**Integration Tests:**
+**Integration Scripts** (manual, not run by pytest/CI — see `tests/integration/README.md`):
 ```bash
+python tests/integration/test_phase1_phase2.py
 python tests/stress_test.py
+```
+
+**Debug Scripts** (manual dev tools — see `scripts/debug/README.md`):
+```bash
+python scripts/debug/verify_implementation.py
 ```
 
 **GUI Tests:**
@@ -1245,6 +1252,14 @@ python tests/stress_test.py
 cd desktop
 npm run build
 ```
+
+**Linting / Type-checking:**
+```bash
+ruff check app tests
+mypy app   # advisory for now; see pyproject.toml
+```
+
+CI (`.github/workflows/ci.yml`) runs `ruff` and `pytest` on every push/PR; `mypy` runs as an advisory, non-blocking job.
 
 ### Debugging
 

@@ -3,13 +3,10 @@ Context fetchers for collecting different types of contextual information.
 """
 from __future__ import annotations
 
-import os
 import time
-import glob
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-import platform
 try:
     import psutil  # type: ignore
 except Exception:

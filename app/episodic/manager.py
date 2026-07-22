@@ -1,6 +1,5 @@
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 from datetime import datetime
-from sqlalchemy.orm import Session
 from app.database import get_sync_session
 from app.database import EpisodicEpisode
 

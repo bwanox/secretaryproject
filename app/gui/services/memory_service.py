@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
 from app.database import AssistantMemory, get_sync_session
-from app.memory import MemoryLane, BeliefMemory, FactMemory, embed_texts
+from app.memory import MemoryLane, embed_texts
 
 
 class MemoryService:

@@ -26,14 +26,11 @@ import time
 try:
     from app.automation.wait_conditions import (
         wait_for_text,
-        wait_for_any_text,
         wait_for_app,
         wait_for_change,
         wait_for_element,
-        wait_for_regex,
         assert_text_visible,
         assert_app_active,
-        assert_text_not_visible,
         check_screen,
     )
     WAIT_CONDITIONS_AVAILABLE = True
@@ -483,7 +480,6 @@ class ActionDispatcher:
     def _search_live_web(self, query: str, max_results: int = 5, prefer_fresh: bool = False) -> Dict[str, Any]:
         clean_query = str(query or "").strip()
         limit = max(1, min(5, int(max_results or 5)))
-        providers: List[Dict[str, Any]] = []
         errors: List[str] = []
 
         for provider in (
@@ -1129,7 +1125,7 @@ class ActionDispatcher:
             )
             try:
                 outline = str(self._llm_generator(prompt, None) or "").strip()
-            except Exception as exc:
+            except Exception:
                 outline = ""
             if not outline:
                 outline = self._fallback_outline(topic, min_sections=min_sections, max_sections=max_sections)
@@ -1557,7 +1553,7 @@ class ActionDispatcher:
                     try:
                         # Use the dedicated _save_pdf method which is more robust
                         self._save_pdf(md, str(p))
-                    except Exception as exc:
+                    except Exception:
                         # Fallback: if PDF conversion fails, write as plain text but keep .pdf extension 
                         # (still better than broken RTF, though not ideal)
                         # Better yet: write as .txt and notify
@@ -2788,7 +2784,7 @@ function run() {
                     # If no scraper available, at least opened Safari
                     return None
                 self.browser = BrowserManager()
-            r1 = self._handle_browser("open_page", {"url": url})
+            self._handle_browser("open_page", {"url": url})
             data = self._handle_browser("scrape", {"fields": {"temp": "#wob_tm", "desc": "#wob_dc", "loc": "#wob_loc", "unit": "#wob_dts"}})
             if isinstance(data, str) and data.startswith("{"):
                 j = json.loads(data)

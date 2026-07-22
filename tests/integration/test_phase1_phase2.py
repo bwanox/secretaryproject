@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """
 Comprehensive integration tests for Phase 1 (Screen State) and Phase 2 (Task Agent).
-Run: python3 test_phase1_phase2.py
+Run: python3 tests/integration/test_phase1_phase2.py (from anywhere)
 Results written to /tmp/secretary_test_results.txt
 """
 import ast
 import sys
 import os
 import hashlib
+from pathlib import Path
 
-# Ensure project root is on path
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# Ensure project root is on path regardless of invocation cwd
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(PROJECT_ROOT))
 
 results = []
 
@@ -22,7 +24,7 @@ def record(status, name, detail=""):
 # ── Test 1 & 2: Syntax checks ──────────────────────────────────────────
 for f in ['app/automation/screen_state.py', 'app/automation/task_agent.py']:
     try:
-        with open(f) as fh:
+        with open(PROJECT_ROOT / f) as fh:
             ast.parse(fh.read())
         record("PASS", f"syntax({f})")
     except SyntaxError as e:
@@ -190,7 +192,7 @@ except Exception as e:
 # ── Test 13: SecretaryService has the new methods ─────────────────────
 try:
     # Just check that the source contains the methods — don't instantiate
-    with open('app/gui/secretary_service.py') as f:
+    with open(PROJECT_ROOT / 'app/gui/secretary_service.py') as f:
         src = f.read()
     assert '_run_task_agent' in src, "_run_task_agent not found"
     assert '_get_screen_state_context' in src, "_get_screen_state_context not found"
@@ -203,7 +205,7 @@ except Exception as e:
 
 # ── Test 14: SecretaryService syntax valid ────────────────────────────
 try:
-    with open('app/gui/secretary_service.py') as f:
+    with open(PROJECT_ROOT / 'app/gui/secretary_service.py') as f:
         ast.parse(f.read())
     record("PASS", "secretary_service.py syntax")
 except SyntaxError as e:

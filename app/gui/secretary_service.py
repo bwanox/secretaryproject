@@ -1,13 +1,12 @@
 from __future__ import annotations
 
 import json
-import queu
+import queue
 import os
 import random
 import re
 import shutil
 import subprocess
-import tempfile
 import threading
 import time
 import calendar
@@ -52,7 +51,7 @@ except Exception as exc:  # pragma: no cover - runtime environment dependent
 try:
     from app.persona.behavior_loop import BehaviorAnalyzer
     BEHAVIOR_ANALYZER_IMPORT_ERROR: Optional[Exception] = None
-except Exception as exc:  # pragma: no cover - runtime environment dependent
+except Exception:  # pragma: no cover - runtime environment dependent
     BehaviorAnalyzer = None  # type: ignore[assignment]
 from app.gui.services.assistant_service import AssistantService
 from app.gui.services.automation_service import AutomationService
@@ -99,14 +98,6 @@ except Exception:
     TASK_AGENT_AVAILABLE = False
 
 try:
-    from app.automation.wait_conditions import (
-        WaitResult,
-        wait_for_text,
-        wait_for_app,
-        wait_for_change,
-        assert_text_visible,
-        assert_app_active,
-    )
     WAIT_CONDITIONS_AVAILABLE = True
 except Exception:
     WAIT_CONDITIONS_AVAILABLE = False
@@ -6466,14 +6457,12 @@ class SecretaryService:
                 self._append_activity(f"Agent stopped: {msg[:120]}", level="warning")
             # Phase 4/5 — Procedure memory events
             elif event_type == "procedure_stored":
-                pid = data.get("procedure_id", "?")
                 sc = data.get("steps_count", "?")
                 self._append_activity(
                     f"Learned procedure ({sc} steps) for: {msg[:100]}",
                     level="success",
                 )
             elif event_type == "procedure_replay_started":
-                pid = data.get("procedure_id", "?")
                 sim = data.get("similarity", 0)
                 sc = data.get("steps_count", "?")
                 self._append_activity(
@@ -6503,7 +6492,6 @@ class SecretaryService:
                     level="warning",
                 )
             elif event_type == "procedure_replay_fallback":
-                pid = data.get("procedure_id", "?")
                 failed_at = data.get("failed_at", "?")
                 self._append_activity(
                     f"Procedure replay failed at step {failed_at}, falling back to full agent loop",

@@ -130,6 +130,11 @@ class SecretaryControlPanel(tk.Tk):
 
         self.show_domain("overview")
         self.set_status("idle", "Ready")
+        self._append_activity("Operator console initialized.")
+
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.after(self.POLL_INTERVAL_MS, self._drain_ui_queue)
+        self.after(self.STATS_INTERVAL_MS, self._refresh_runtime_stats)
 
     def _pick_assistant_llm(self, prompt: str) -> AssistantLLM:
         """Pick the appropriate LLM based on prompt sensitivity and configuration."""
@@ -200,11 +205,6 @@ class SecretaryControlPanel(tk.Tk):
             "trend",
         )
         return any(term in prompt for term in cloud_terms)
-        self._append_activity("Operator console initialized.")
-
-        self.protocol("WM_DELETE_WINDOW", self._on_close)
-        self.after(self.POLL_INTERVAL_MS, self._drain_ui_queue)
-        self.after(self.STATS_INTERVAL_MS, self._refresh_runtime_stats)
 
     def _init_palette(self) -> None:
         self.palette = {

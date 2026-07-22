@@ -12,17 +12,10 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.memory.models import (
-    BeliefMemory,
-    FactMemory,
-    RawMemory,
     RetrievalBudget,
-    SummaryMemory,
-    SummaryType,
-    UserState,
 )
 from app.memory.lanes import BeliefLane, FactLane, RawLane, StateLane, SummaryLane
 from app.core.token_manager import count_tokens
@@ -483,12 +476,5 @@ class ContextBuilder:
         while total > max_tokens and len(recent) > 1:
             removed = recent.pop(0)
             total -= count_tokens(removed.get("content", ""))
-            
-        return recent
-        
-        # Trim from oldest if needed
-        while recent and total > max_chars:
-            removed = recent.pop(0)
-            total -= len(removed.get("content", ""))
-        
+
         return recent

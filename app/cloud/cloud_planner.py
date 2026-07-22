@@ -6,12 +6,10 @@ with token budget tracking, security filtering, and fallback to local planning.
 """
 
 import os
-import json
-import time
 from typing import Dict, List, Optional, Any, Tuple
 from dataclasses import dataclass, field
 from enum import Enum
-from datetime import datetime, timedelta
+from datetime import datetime
 
 from app.llm_client import AssistantLLM
 from app.automation.capability_groups import CapabilityGroup, CapabilityGroupManager
@@ -388,13 +386,6 @@ Now give me the steps for: {goal}"""
         research_knowledge: str = "",
     ) -> str:
         """Build planning prompt for cloud LLM with macOS knowledge and app hints."""
-        
-        # Get available actions for the capability group
-        available_actions = []
-        if capability_group:
-            group_def = self.capability_manager.get_group(capability_group)
-            if group_def:
-                available_actions = [action.name for action in group_def.actions]
         
         # Build context about available tools
         tools_context = self._get_tools_context(capability_group, planning_mode)

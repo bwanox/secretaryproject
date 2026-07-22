@@ -589,7 +589,6 @@ class DesktopController:
 
     def _ensure_numpy(self) -> Optional[str]:
         try:
-            import numpy  # type: ignore
             return None
         except Exception:
             error = self._install_packages(["numpy"])
@@ -604,7 +603,6 @@ class DesktopController:
 
     def _ensure_cv2(self) -> Optional[str]:
         try:
-            import cv2  # type: ignore
             return None
         except Exception:
             error = self._install_packages(["opencv-python-headless"])
@@ -965,7 +963,6 @@ class DesktopController:
 
     def _ensure_pytesseract(self) -> Optional[str]:
         try:
-            import pytesseract  # type: ignore
             return None
         except Exception:
             error = self._install_packages(["pytesseract"])
@@ -2191,7 +2188,7 @@ class DesktopController:
                 return f"{'Clicked' if click else 'Moved'} to Apple menu icon at ({x},{y})."
             # macOS date/time heuristic
             if platform.system() == "Darwin" and any(k in clean for k in ("date", "time", "clock", "calendar")):
-                tess_error = self._ensure_pytesseract()
+                self._ensure_pytesseract()
                 shot = pyautogui.screenshot().convert("RGB")
                 w, h = shot.size
                 rx0, ry0, rx1, ry1 = w // 2, 0, w, max(20, int(h * 0.12))

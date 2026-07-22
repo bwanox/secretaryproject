@@ -59,10 +59,8 @@ except Exception:
 
 from app.automation.actions import AutomationAction
 from app.automation.screen_state import ScreenState, ScreenStateCapture
-from app.automation.semantic_actions import is_semantic_action, expand_semantic_action
 from app.automation.capability_groups import (
     CapabilityGroup,
-    CapabilityGroupManager,
     capability_manager
 )
 from app.cloud import CloudPlanner, PlanningMode, get_cloud_planner
@@ -70,32 +68,18 @@ from app.routing import IntentRouter, IntentType, get_intent_router
 
 try:
     from app.automation.wait_conditions import (
-        WaitResult,
         wait_for_text,
-        wait_for_any_text,
         wait_for_app,
         wait_for_change,
-        wait_for_element,
-        wait_for_regex,
         assert_text_visible,
         assert_app_active,
-        assert_text_not_visible,
         retry_action,
-        check_screen,
-        _text_matches,
     )
     WAIT_CONDITIONS_AVAILABLE = True
 except Exception:
     WAIT_CONDITIONS_AVAILABLE = False
 
 try:
-    from app.automation.procedure_memory import (
-        ProcedureMemory,
-        RecallResult,
-        ReplayResult,
-        adapt_procedure,
-        extract_template,
-    )
     PROCEDURE_MEMORY_AVAILABLE = True
 except Exception:
     PROCEDURE_MEMORY_AVAILABLE = False
@@ -1706,8 +1690,6 @@ class TaskAgent:
         self._emit_event("task_agent_started", {"goal": goal})
 
         planner_agent = PlannerAgent(self)
-        exec_agent = ExecutionAgent(self)
-        verifier_agent = VerifierAgent(self)
         self._driver_router = DriverRouter(self)
         self._current_goal = goal
 
@@ -1817,7 +1799,8 @@ Return ONLY the group name: chat, automation, browser, or memory"""
         for action in available_actions:
             params_desc = ", ".join([f"{k}: {v}" for k, v in action.parameters.items()])
             action_descriptions.append(f"- {action.name}: {action.description} ({params_desc})")
-        
+        action_descriptions_text = "\n".join(action_descriptions)
+
         action_prompt = f"""You are working within the {group_def.name} capability group.
 
 Goal: {goal}
@@ -1825,7 +1808,7 @@ Current screen: {screen_state}
 History: {history}
 
 Available {group_def.name} actions:
-{"\n".join(action_descriptions)}
+{action_descriptions_text}
 
 Choose the single best action to accomplish the next step toward the goal.
 Return ONLY a JSON object with the action and required parameters.
@@ -4455,7 +4438,6 @@ Examples:
     ) -> AgentResult:
         """Modular execution loop (used by modular sub-agents)."""
         limit = self._max_iterations
-        history: List[Dict[str, Any]] = []
         steps: List[AgentStep] = []
         start_ts = time.time()
         current_state = initial_state

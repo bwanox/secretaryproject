@@ -1,0 +1,24 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+norecursedirs = ["tests/integration", "desktop", "node_modules", ".venv", "*.egg-info"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+exclude = ["desktop", "scripts/debug", "tests/integration"]
+
+[tool.ruff.lint]
+# Kept intentionally small: this codebase has no prior lint history, so we
+# start with the rules that catch real bugs (syntax errors, undefined names,
+# dead imports/variables) rather than a full style ruleset that would bury
+# those signals under thousands of stylistic findings.
+select = ["E9", "F401", "F811", "F821", "F841"]
+
+[tool.mypy]
+python_version = "3.10"
+ignore_missing_imports = true
+follow_imports = "silent"
+exclude = ["desktop/", "scripts/debug/", "tests/integration/"]
+# Advisory only for now — the codebase has no prior type-checking history,
+# so this isn't wired to fail CI yet (see .github/workflows/ci.yml).
+check_untyped_defs = false

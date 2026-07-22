@@ -2,6 +2,10 @@
 """
 Debug script to investigate why the language preference wasn't remembered.
 """
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
 from app.gui.secretary_service import SecretaryService
 
 

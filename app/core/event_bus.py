@@ -1,6 +1,6 @@
 import threading
 import queue
-from typing import Any, Callable, Dict, List
+from typing import Callable, Dict, List
 
 from app.database import log_event
 

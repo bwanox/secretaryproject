@@ -32,7 +32,6 @@ class BehaviorAnalyzer(threading.Thread):
     def _analyze_window_events(self):
         # Example: If user spends >2h in VS Code/Terminal, increase technical_focus and conciseness
         app_times = {}
-        now = time.time()
         for event in self.window_events:
             app = event.get("app_name")
             ts = event.get("timestamp")

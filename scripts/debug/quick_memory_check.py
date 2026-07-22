@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Simple test for memory components."""
+"""Simple check for memory components."""
 import sys
-sys.path.insert(0, '.')
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 OUTPUT = "/tmp/memory_quick_test.txt"
 

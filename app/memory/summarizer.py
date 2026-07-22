@@ -10,20 +10,16 @@ Uses LLM to generate summaries and extract facts from conversations.
 """
 from __future__ import annotations
 
-import os
 import re
 import threading
 from datetime import datetime, timedelta
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional
 import uuid
 
 from app.memory.config import (
     CATEGORY_KEYWORDS,
-    MEMORY_CATEGORY_ORDER,
-    get_categories_for_text,
 )
 from app.memory.models import (
-    FactMemory,
     RawMemory,
     SummaryMemory,
     SummaryType,

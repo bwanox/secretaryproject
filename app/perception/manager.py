@@ -1,5 +1,5 @@
 import queue
-from typing import Dict, Optional
+from typing import Dict
 
 from .audio import DragonEar
 from .screen import ScreenEye

@@ -6,7 +6,7 @@ into four main capability groups: chat, automation, browser, and memory.
 Each group contains related actions and provides a two-step selection process.
 """
 
-from typing import Dict, List, Optional, Set, Any
+from typing import Dict, List, Optional
 from enum import Enum
 from dataclasses import dataclass
 

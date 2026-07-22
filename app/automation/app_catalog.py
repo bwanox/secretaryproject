@@ -4,7 +4,7 @@ import difflib
 import os
 import re
 from functools import lru_cache
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Tuple
 
 
 def _normalize_key(value: str) -> str:

@@ -373,8 +373,8 @@ class AssistantHandler:
         # If vision is requested, try to attach it
         if vision_b64 and decision.use_cloud and self._cloud_llm is not None:
             try:
-                payload = self.build_vision_payload(prompt, vision_b64, vision_mime)
-                # Delegate to service with vision payload injected into prompt context
+                # NOTE: vision payload is not yet threaded through to ask_secretary;
+                # this currently sends a text-only stub, not the actual image.
                 augmented_prompt = (
                     f"[Vision query — see attached image]\n{prompt}"
                 )
