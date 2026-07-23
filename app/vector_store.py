@@ -24,7 +24,8 @@ def get_qdrant_client(
     # Default to localhost for host-machine execution; Docker can override via env.
     qdrant_host = host or os.getenv("QDRANT_HOST", "localhost")
     qdrant_port = int(port or os.getenv("QDRANT_PORT", "6333"))
-    return QdrantClient(host=qdrant_host, port=qdrant_port)
+    qdrant_timeout = float(os.getenv("QDRANT_TIMEOUT_SECONDS", "5"))
+    return QdrantClient(host=qdrant_host, port=qdrant_port, timeout=qdrant_timeout)
 
 
 def ensure_user_memory_collection(

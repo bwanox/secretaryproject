@@ -10,6 +10,7 @@ Ensures memory context stays within budget while maximizing relevance.
 """
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
@@ -19,6 +20,8 @@ from app.memory.models import (
 )
 from app.memory.lanes import BeliefLane, FactLane, RawLane, StateLane, SummaryLane
 from app.core.token_manager import count_tokens
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -143,38 +146,49 @@ class BudgetedRetriever:
         """
         budget = budget_override or self.budget
         total_tokens = 0
-        
-        # 0. Retrieve user state
-        user_state_obj = self.state_lane.get_current(user_key)
-        user_state = user_state_obj.to_dict() if user_state_obj else None
-        
-        # 1. Retrieve identity/profile memories
-        identity_memories, identity_tokens = self._retrieve_identity(
-            user_key, budget.identity_profile, budget.max_total_tokens
-        )
-        total_tokens += identity_tokens
-        remaining_tokens = budget.max_total_tokens - total_tokens
-        
-        # 2. Retrieve core beliefs
-        beliefs, belief_tokens = self._retrieve_beliefs(
-            user_key, query, budget.beliefs, remaining_tokens
-        )
-        total_tokens += belief_tokens
-        remaining_tokens = budget.max_total_tokens - total_tokens
-        
-        # 3. Retrieve task/context-relevant facts
-        task_facts, facts_tokens = self._retrieve_task_facts(
-            user_key, query, budget.task_context_facts, remaining_tokens
-        )
-        total_tokens += facts_tokens
-        remaining_tokens = budget.max_total_tokens - total_tokens
-        
-        # 4. Retrieve recent conversation
-        recent_conversation, conv_tokens = self._retrieve_recent_conversation(
-            user_key, budget.recent_conversation, remaining_tokens
-        )
-        total_tokens += conv_tokens
-        
+
+        try:
+            # 0. Retrieve user state
+            user_state_obj = self.state_lane.get_current(user_key)
+            user_state = user_state_obj.to_dict() if user_state_obj else None
+
+            # 1. Retrieve identity/profile memories
+            identity_memories, identity_tokens = self._retrieve_identity(
+                user_key, budget.identity_profile, budget.max_total_tokens
+            )
+            total_tokens += identity_tokens
+            remaining_tokens = budget.max_total_tokens - total_tokens
+
+            # 2. Retrieve core beliefs
+            beliefs, belief_tokens = self._retrieve_beliefs(
+                user_key, query, budget.beliefs, remaining_tokens
+            )
+            total_tokens += belief_tokens
+            remaining_tokens = budget.max_total_tokens - total_tokens
+
+            # 3. Retrieve task/context-relevant facts
+            task_facts, facts_tokens = self._retrieve_task_facts(
+                user_key, query, budget.task_context_facts, remaining_tokens
+            )
+            total_tokens += facts_tokens
+            remaining_tokens = budget.max_total_tokens - total_tokens
+
+            # 4. Retrieve recent conversation
+            recent_conversation, conv_tokens = self._retrieve_recent_conversation(
+                user_key, budget.recent_conversation, remaining_tokens
+            )
+            total_tokens += conv_tokens
+        except Exception:
+            logger.warning("Memory retrieval failed (Qdrant unavailable?); returning empty context", exc_info=True)
+            return RetrievedContext(
+                user_state=None,
+                identity_memories=[],
+                task_facts=[],
+                beliefs=[],
+                recent_conversation=[],
+                total_tokens=0,
+            )
+
         return RetrievedContext(
             user_state=user_state,
             identity_memories=identity_memories,

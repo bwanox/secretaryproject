@@ -9,6 +9,7 @@ Uses Qdrant for vector storage with separate collections per lane.
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import threading
 from datetime import datetime, timedelta
@@ -28,6 +29,8 @@ from app.memory.models import (
 from app.memory.embeddings import get_embedding_provider
 from app.vector_store import get_qdrant_client
 
+logger = logging.getLogger(__name__)
+
 
 class BaseLane:
     """Base class for memory lanes with common Qdrant operations."""
@@ -43,7 +46,9 @@ class BaseLane:
         self.lane_type = lane_type
         self._collection_name = collection_name
         self._client = None
-        self._lock = threading.Lock()
+        # RLock: _ensure_collection() holds this lock while calling _get_client(),
+        # which also acquires it on first use — a plain Lock would self-deadlock.
+        self._lock = threading.RLock()
         self._collection_ensured = False
         self._embedding_provider = get_embedding_provider()
     
@@ -150,15 +155,18 @@ class RawLane(BaseLane):
     
     def store(self, memory: RawMemory) -> str:
         """Store a raw memory entry. Returns the memory ID."""
-        self._ensure_collection()
-        
-        vector = self._embed(memory.content)
-        payload = memory.to_dict()
-        point_id = self._point_id(memory.user_key, memory.id)
-        
-        point = qmodels.PointStruct(id=point_id, vector=vector, payload=payload)
-        self._get_client().upsert(collection_name=self.collection_name, points=[point])
-        
+        try:
+            self._ensure_collection()
+
+            vector = self._embed(memory.content)
+            payload = memory.to_dict()
+            point_id = self._point_id(memory.user_key, memory.id)
+
+            point = qmodels.PointStruct(id=point_id, vector=vector, payload=payload)
+            self._get_client().upsert(collection_name=self.collection_name, points=[point])
+        except Exception:
+            logger.warning("RawLane.store failed (Qdrant unavailable?); message not persisted", exc_info=True)
+
         return memory.id
     
     def get_session_entries(
