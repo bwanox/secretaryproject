@@ -1,6 +1,10 @@
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 norecursedirs = ["tests/integration", "desktop", "node_modules", ".venv", "*.egg-info"]
+# Ensures `app` is importable regardless of how pytest is invoked (plain
+# `pytest`, `python -m pytest`, from CI, etc.) — without this, only
+# `python -m pytest` happens to work because `-m` adds cwd to sys.path.
+pythonpath = ["."]
 
 [tool.ruff]
 line-length = 120

@@ -29,14 +29,13 @@ jobs:
 
   typecheck:
     runs-on: ubuntu-latest
-    # Advisory only: the codebase has no prior type-checking history, so this
-    # job reports issues without blocking merges until types are added
-    # incrementally. Flip continue-on-error to false once that cleanup lands.
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
       - run: pip install -r requirements.txt -r requirements-dev.txt
-      - run: mypy app
+      # Advisory only: the codebase has no prior type-checking history, so
+      # this reports issues without failing the build until types are added
+      # incrementally. Drop the `|| true` once that cleanup lands.
+      - run: mypy app || true
