@@ -60,8 +60,7 @@ except Exception:
 from app.automation.actions import AutomationAction
 from app.automation.screen_state import ScreenState, ScreenStateCapture
 from app.automation.capability_groups import (
-    CapabilityGroup,
-    capability_manager
+    CapabilityGroup
 )
 from app.cloud import CloudPlanner, PlanningMode, get_cloud_planner
 from app.routing import IntentRouter, IntentType, get_intent_router
@@ -73,7 +72,6 @@ try:
         wait_for_change,
         assert_text_visible,
         assert_app_active,
-        retry_action,
     )
     WAIT_CONDITIONS_AVAILABLE = True
 except Exception:
@@ -1428,69 +1426,6 @@ class DriverRouter:
             return self._p._execute(cmd)
         return self._p._handle_agent_action(action)
 
-class ExecutionAgent:
-    def __init__(self, parent: "TaskAgent") -> None:
-        self._p = parent
-    def execute(self, parsed: Dict[str, Any]) -> Tuple[str, Optional[Dict[str, Any]]]:
-        goal = getattr(self._p, "_current_goal", "")
-        lock = getattr(self._p, "_target_app_lock", "")
-        if self._p._driver_router.supports(parsed, goal, lock):
-            res = self._p._driver_router.execute(parsed, goal, lock)
-            return res, None
-        cmd = self._p._translate_to_dispatcher_command(parsed)
-        if cmd is not None:
-            res = self._p._execute(cmd)
-            return res, cmd
-        res = self._p._handle_agent_action(parsed)
-        return res, None
-    def run(
-        self,
-        goal: str,
-        initial_state: Optional[ScreenState],
-        planner_agent: Optional["PlannerAgent"],
-        verifier_agent: Optional["VerifierAgent"] = None,
-    ) -> "AgentResult":
-        if verifier_agent is None:
-            verifier_agent = VerifierAgent(self._p)
-        return self._p._execute_loop(
-            goal=goal,
-            initial_state=initial_state,
-            planner_agent=planner_agent,
-            exec_agent=self,
-            verifier_agent=verifier_agent,
-        )
-
-class VerifierAgent:
-    def __init__(self, parent: "TaskAgent") -> None:
-        self._p = parent
-    def verify(self, prev_state: ScreenState, parsed: Dict[str, Any], action_result: str, dispatcher_cmd: Optional[Dict[str, Any]]) -> Tuple[bool, str, Optional[ScreenState], float]:
-        try:
-            new_state = self._p._screen_capture.capture_lightweight()
-        except Exception:
-            new_state = None
-        if new_state is None:
-            return False, action_result, None, 0.0
-        delta = self._p._screen_change_confidence(prev_state, new_state)
-        conf = self._p._compute_action_confidence(prev_state, new_state, parsed, action_result, delta)
-        if conf < 0.5:
-            if WAIT_CONDITIONS_AVAILABLE and dispatcher_cmd is not None:
-                try:
-                    retry_res = retry_action(lambda: self._p._execute(dispatcher_cmd), attempts=1, delay=0.6)
-                except Exception:
-                    retry_res = action_result
-                try:
-                    new_state2 = self._p._screen_capture.capture_lightweight()
-                    delta2 = self._p._screen_change_confidence(prev_state, new_state2)
-                    conf2 = self._p._compute_action_confidence(prev_state, new_state2, parsed, str(retry_res), delta2)
-                    if conf2 >= 0.5:
-                        self._p._update_ui_cache_from_state(parsed, new_state2)
-                        return True, str(retry_res), new_state2, conf2
-                except Exception:
-                    pass
-            return False, f"{action_result} (Low confidence={conf:.2f})", new_state, conf
-        self._p._update_ui_cache_from_state(parsed, new_state)
-        return True, action_result, new_state, conf
-
 class TaskAgent:
     """
     Observe-Act agent loop for complex multi-step desktop automation.
@@ -1567,10 +1502,6 @@ class TaskAgent:
         self._last_action_time: float = 0.0
         self._assumed_active_app: str = ""
         self._assumed_active_until: float = 0.0
-        # Track capability group usage for analytics
-        self._capability_group_usage: Dict[CapabilityGroup, int] = {}
-        # Track current capability group for logging
-        self._current_capability_group: Optional[CapabilityGroup] = None
         self._cloud_planner: CloudPlanner = get_cloud_planner()
         self._intent_router: IntentRouter = get_intent_router()
 
@@ -1742,104 +1673,6 @@ class TaskAgent:
         except TypeError:
             response = self._llm(prompt, None)
         return str(response or "").strip()
-
-    def _select_capability_group(self, goal: str, screen_state: str, history: str) -> CapabilityGroup:
-        """
-        Two-step action selection: Step 1 - Choose capability group.
-        
-        Uses capability group manager to suggest the most appropriate group
-        based on the goal, or falls back to LLM-based selection.
-        """
-        # First try to get suggestion from capability manager
-        suggested_group = capability_manager.get_group_for_goal(goal)
-        if suggested_group:
-            return suggested_group
-        
-        # Fallback to LLM-based selection
-        group_prompt = f"""Choose the most appropriate capability group for this task:
-
-Goal: {goal}
-Current screen: {screen_state}
-History: {history}
-
-Available capability groups:
-- chat: Communication and messaging actions (email, chat, messages)
-- automation: Desktop automation and application control (clicks, typing, app control)
-- browser: Web browser specific actions (URLs, browser interactions)
-- memory: Memory and learning actions (notes, calendar, contacts)
-
-Return ONLY the group name: chat, automation, browser, or memory"""
-        
-        try:
-            response = self._call_llm(group_prompt).strip().lower()
-            # Map response to capability group
-            if 'chat' in response:
-                return CapabilityGroup.CHAT
-            elif 'browser' in response:
-                return CapabilityGroup.BROWSER
-            elif 'memory' in response:
-                return CapabilityGroup.MEMORY
-            else:
-                return CapabilityGroup.AUTOMATION  # Default
-        except Exception:
-            return CapabilityGroup.AUTOMATION  # Default fallback
-
-    def _select_action_from_group(self, group: CapabilityGroup, goal: str, screen_state: str, history: str) -> Dict[str, Any]:
-        """
-        Two-step action selection: Step 2 - Choose specific action from group.
-        
-        Generates a targeted prompt based on the selected capability group
-        to choose the most appropriate specific action.
-        """
-        group_def = capability_manager.get_group(group)
-        available_actions = capability_manager.list_actions_in_group(group)
-        
-        # Build action descriptions for the prompt
-        action_descriptions = []
-        for action in available_actions:
-            params_desc = ", ".join([f"{k}: {v}" for k, v in action.parameters.items()])
-            action_descriptions.append(f"- {action.name}: {action.description} ({params_desc})")
-        action_descriptions_text = "\n".join(action_descriptions)
-
-        action_prompt = f"""You are working within the {group_def.name} capability group.
-
-Goal: {goal}
-Current screen: {screen_state}
-History: {history}
-
-Available {group_def.name} actions:
-{action_descriptions_text}
-
-Choose the single best action to accomplish the next step toward the goal.
-Return ONLY a JSON object with the action and required parameters.
-
-Examples:
-{self._get_action_examples_for_group(group)}
-"""
-        
-        try:
-            response = self._call_llm(action_prompt)
-            return self._parse_action(response) or {"action": "stuck", "reason": "Could not parse action from group"}
-        except Exception as exc:
-            return {"action": "stuck", "reason": f"Error selecting action from group: {exc}"}
-
-    def _get_action_examples_for_group(self, group: CapabilityGroup) -> str:
-        """Get relevant action examples for a specific capability group."""
-        examples = {
-            CapabilityGroup.CHAT: '''{"action": "send_email", "to": "user@example.com", "subject": "Meeting", "body": "Let's meet tomorrow"}''',
-            CapabilityGroup.AUTOMATION: '''{"action": "click_text", "text": "Sign In"}''',
-            CapabilityGroup.BROWSER: '''{"action": "open_url", "url": "https://google.com"}''',
-            CapabilityGroup.MEMORY: '''{"action": "notes.create_note", "text": "Important reminder"}'''
-        }
-        return f"Example: {examples.get(group, 'See system prompt for examples')}"
-
-    def get_capability_group_stats(self) -> Dict[str, int]:
-        """Get usage statistics for each capability group."""
-        return {group.value: count for group, count in self._capability_group_usage.items()}
-
-    def get_current_capability_group(self) -> Optional[str]:
-        """Get the currently selected capability group."""
-        return self._current_capability_group.value if self._current_capability_group else None
 
     # ------------------------------------------------------------------
     # Action parsing
@@ -4427,68 +4260,6 @@ Examples:
                 # Fallback to full agent loop
                 return None
         return None
-
-    def _execute_loop(
-        self,
-        goal: str,
-        initial_state: Optional[ScreenState],
-        planner_agent: "PlannerAgent",
-        exec_agent: "ExecutionAgent",
-        verifier_agent: "VerifierAgent",
-    ) -> AgentResult:
-        """Modular execution loop (used by modular sub-agents)."""
-        limit = self._max_iterations
-        steps: List[AgentStep] = []
-        start_ts = time.time()
-        current_state = initial_state
-
-        for iteration in range(1, limit + 1):
-            if self._cancel_event and self._cancel_event.is_set():
-                return AgentResult(False, "Canceled", steps, iteration-1, (time.time()-start_ts)*1000, goal)
-
-            # 1. Plan (or get next step from plan)
-            try:
-                state_ctx = current_state.to_prompt_context() if current_state else ""
-                plan = planner_agent.generate_plan(goal, state_ctx)
-                if not plan:
-                    return AgentResult(False, "No plan generated", steps, iteration, (time.time()-start_ts)*1000, goal)
-                next_action = plan[0]
-            except Exception as exc:
-                return AgentResult(False, f"Planning error: {exc}", steps, iteration, (time.time()-start_ts)*1000, goal)
-
-            # 2. Execute
-            iter_start = time.time()
-            try:
-                result_str, dispatcher_cmd = exec_agent.execute(next_action)
-            except Exception as exc:
-                result_str, dispatcher_cmd = f"Error: {exc}", None
-
-            # 3. Verify
-            success, final_res, new_state, conf = verifier_agent.verify(
-                current_state or ScreenState(time.time()),
-                next_action,
-                result_str,
-                dispatcher_cmd
-            )
-
-            step = AgentStep(
-                iteration=iteration,
-                screen_state_summary=current_state.to_agent_context()[:200] if current_state else "none",
-                llm_response=json.dumps(next_action),
-                parsed_action=next_action,
-                action_result=final_res,
-                success=success,
-                duration_ms=(time.time() - iter_start) * 1000,
-            )
-            steps.append(step)
-            current_state = new_state
-
-            if success and next_action.get("action") == "done":
-                return AgentResult(True, next_action.get("summary", "Done"), steps, iteration, (time.time()-start_ts)*1000, goal)
-
-            time.sleep(self._step_delay)
-
-        return AgentResult(False, "Iteration limit reached", steps, limit, (time.time()-start_ts)*1000, goal)
 
     # -----------------------------------------------------------------------
     # ReAct structured execution loop
