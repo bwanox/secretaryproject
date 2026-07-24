@@ -5,10 +5,21 @@ import math
 import re
 import time
 from datetime import datetime, timedelta
+from enum import Enum
 from typing import Any, Dict, List, Optional
 
 from app.database import AssistantMemory, get_sync_session
-from app.memory import MemoryLane, embed_texts
+from app.embeddings import embed_texts
+
+
+class MemoryLane(str, Enum):
+    """Memory "kind" taxonomy used to normalize UI-facing filters (chat/fact/summary/belief)
+    into the internal kind values stored on AssistantMemory rows."""
+    MOMENT = "moment"
+    TRAIT = "trait"
+    PATTERN = "pattern"
+    BELIEF = "belief"
+    STATE = "state"
 
 
 class MemoryService:
@@ -278,20 +289,9 @@ class MemoryService:
             return {"dialogue": "I'm sensing some internal tension, but I can't quite put it into words yet. How are you feeling?"}
 
     def update_user_state(self, mentally: str, emotionally: str, physically: str) -> Dict[str, Any]:
-        h = self._host
-        # In this implementation, we store state in the lane
-        from app.memory.models import UserState
-        state = UserState(
-            user_key=h._assistant_memory_user,
-            mentally=mentally,
-            emotionally=emotionally,
-            physically=physically,
-            updated_at=datetime.utcnow()
-        )
-        # Assuming MemoryManager is accessible via h.memory_manager
-        if hasattr(h, 'memory_manager') and h.memory_manager:
-            h.memory_manager.state_lane.store(state)
-            return {"success": True, "state": state.to_dict()}
+        # NOTE: no live state store is wired up for this yet -- the host never
+        # has a `memory_manager` attribute with a `state_lane`, so this always
+        # returned this error even before the dead-code path was removed.
         return {"success": False, "error": "Memory manager not initialized"}
 
     def reinforce_memory(self, memory_id: str) -> Dict[str, Any]:

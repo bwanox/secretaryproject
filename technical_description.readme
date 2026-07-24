@@ -25,7 +25,7 @@ The Secretary Project is a **local-first AI desktop agent** with:
   - LLM-based **intent understanding** and **routing**.
   - **Desktop automation** (mouse, keyboard, apps, media, camera).
   - **Browser automation** (navigation, scraping, form fill).
-  - A **3-lane memory system** with semantic retrieval via Qdrant.
+  - A **Postgres-backed memory system** with optional Qdrant semantic-retrieval augmentation.
   - A **persona engine** based on Big Five traits and conversation modes.
   - **Safety governance**, policy checks, and smart fallback strategies.
 
@@ -70,7 +70,7 @@ Primary external services (usually via `docker-compose`):
 
 3. **Context building**
    - Before invoking an LLM or automation:
-     - The **memory system** is queried (3-lane architecture) to construct a **budgeted context**: identity facts, task-relevant facts, summaries.
+     - The **memory system** (`MemoryService`, Postgres-backed) is queried and trimmed to a token budget by `prompt_composer.py`.
      - The **persona engine** generates active **system instructions** (Big Five traits + mode overlays).
      - For automation, **screen state** (`app/automation/screen_state.py`) is captured:
        - Active app + title (AppKit/Quartz on macOS, etc.).
@@ -202,66 +202,26 @@ Capabilities:
 - Fallback to **OpenAI/Gemini** when configured (cloud LLM).
 - Exposes a uniform API to the rest of the system (chat, classification, planning, embeddings, vision).
 
-### 5.2 3-Lane Memory Architecture
+### 5.2 Memory Architecture
 
-Location: `app/memory/`
+The live memory store is **Postgres**, not a set of physically separate per-category stores.
 
-- `models.py` – `RawMemory`, `FactMemory`, `SummaryMemory`, `RetrievalBudget`, etc.
-- `embeddings.py` – Ollama embedding provider; can fallback to hash-based vectors if embedding models are unavailable.
-- `lanes.py` – lane managers:
-  - **RawLane** – immutable chat events.
-  - **FactLane** – canonical facts with confidence, expiry, categories.
-  - **SummaryLane** – condensed summaries.
-- `retrieval.py` – `BudgetedRetriever`, `ContextBuilder`.
-- `summarizer.py` – `MemorySummarizer`, `SummarizationScheduler`.
-- Top-level interface: `MemorySystem` (exported from `app/memory/__init__.py`).
+- **Primary store**: `AssistantMemory` (table in `app/database.py`), read/written through `MemoryService` (`app/gui/services/memory_service.py`). Entries carry a `kind`/lane value (`moment`, `trait`, `pattern`, `belief`, `state` — see the local `MemoryLane` enum in `memory_service.py`), plus `confidence`, `categories`, `source_refs`, with lifecycle methods `reinforce_memory`/`weaken_memory`/`mark_outdated`/`apply_decay`.
+- **Episodes**: `EpisodicEpisode` (`app/database.py`), via `app/episodic/manager.py` — tracked separately from the rolling memory store.
+- **Category/preference detection**: `app/memory_config.py` (`CATEGORY_KEYWORDS`, `is_preference_request`, `should_skip_fact_extraction`, `get_categories_for_text`) — keyword-based classification used when deciding what to remember.
+- **Embeddings**: `app/embeddings.py` — `EmbeddingProvider`, real vectors via Ollama with a hash-based fallback. `embed_text`/`embed_texts` convenience functions.
+- **Optional semantic-search augmentation**: `MemoryManager` (`app/memory_manager.py`), Qdrant-backed, opt-in via `ASSISTANT_SEMANTIC_MEMORY_ENABLED`. Indexes memory content for similarity search on top of the primary Postgres store; not itself the primary store.
+- **Context budgeting**: retrieved context is trimmed to a token budget before reaching the LLM by `app/orchestrator/prompt_composer.py` (`_summarize_to_token_budget`), not by a separate per-lane character-budget retriever.
 
-#### 5.2.1 Lane semantics
+#### 5.2.1 History: the removed 3-lane `app/memory/` package
 
-- **Raw Lane**
-  - Stores raw chat/interaction events (short retention, e.g. 7 days).
-  - Immutable, session-grouped, with source tracking.
-  - After summarization, raw entries can be pruned.
+An earlier iteration of this project built a separate, fully independent 3-lane (Raw/Fact/Summary, later extended with Belief/State/Task) memory architecture in `app/memory/`, complete with its own Qdrant-backed lane managers, a `MemorySystem` facade, and a `BudgetedRetriever`. Auditing the codebase for duplicate/dead systems found it was **never actually wired into the live request-handling path** — `MemorySystem` was never instantiated anywhere outside its own docstring. Only a handful of standalone helpers were ever cherry-picked out of it into the real code (the embedding provider, the category-keyword config, two tokenizer functions). The package has been removed; those few live helpers were relocated to `app/embeddings.py` and `app/memory_config.py` as described above.
 
-- **Fact Lane**
-  - Stores structured, canonical facts about the user and world:
-    - `confidence` (0–1).
-    - `last_seen` (timestamp).
-    - `source_refs` (IDs of raw memories).
-    - `expires_at` (optional, for time-limited truths).
-    - `categories` (identity, preferences, work, goals, etc.).
+One thing worth recording: verifying the dead package's Qdrant path live (before removal) surfaced a real bug — `BaseLane._ensure_collection()` held a plain, non-reentrant `threading.Lock` while calling `_get_client()`, which acquired the same lock again on first use, an unconditional self-deadlock independent of whether Qdrant was even reachable. It was fixed in place (`RLock`) at the time; since the whole package is now gone, the fix went with it, but the underlying lesson — check for this exact double-acquire pattern anywhere a "lazy-init under a lock" idiom is reused — still applies to any future Qdrant-backed code (e.g. `app/memory_manager.py`'s own client access, `app/vector_store.py`).
 
-- **Summary Lane**
-  - Stores **session summaries**, **daily digests**, and **profile summaries**.
-  - Used as compact context for long-running relationships with the user.
+#### 5.2.2 Reliability: Timeouts
 
-#### 5.2.2 Retrieval & budgeting
-
-Memory retrieval is deliberately **budgeted**:
-- Identity/profile: ~1–2 snippets.
-- Task-relevant facts: ~2–3.
-- Conversation: ~1 recent snippet.
-- Total: <= `MEMORY_BUDGET_MAX_CHARS` characters.
-
-The `BudgetedRetriever` enforces this by:
-- Ranking candidate memories via Qdrant (semantic similarity).
-- Applying per-lane budgets.
-- Producing a concise, semantically rich **memory context** for LLM prompts.
-
-Configurable via environment variables, e.g.:
-- `MEMORY_BUDGET_IDENTITY`
-- `MEMORY_BUDGET_FACTS`
-- `MEMORY_BUDGET_CONVERSATION`
-- `MEMORY_BUDGET_TASKS`
-- `MEMORY_BUDGET_MAX_CHARS`
-
-#### 5.2.3 Task Lane
-
-A sixth `MemoryLane` value (`TASK`), added alongside Raw/Fact/Summary/Belief/State: tracks open tasks/goals/follow-ups across sessions, something the other lanes have no notion of. `TaskLane(BaseLane)` in `lanes.py` follows the `FactLane`/`StateLane` template (`store`, `list_open`, `mark_done`, `mark_cancelled`); `TaskMemory` in `models.py` follows `FactMemory`'s shape (content, status, priority, due_at, completed_at, source_refs). Retrieved into `RetrievedContext.open_tasks` by `BudgetedRetriever._retrieve_tasks`, budgeted the same way as the other lanes (`RetrievalBudget.open_tasks`, default 3). `MemorySystem` exposes `add_task`/`complete_task`/`list_open_tasks`.
-
-#### 5.2.4 Reliability: Timeouts and Graceful Degradation
-
-`get_qdrant_client()` (`vector_store.py`) and `create_db_engine()` (`database.py`) previously had no timeout configured at all — unlike the Ollama HTTP calls, which set one everywhere. Verifying this live surfaced something more serious than a missing timeout: `BaseLane._ensure_collection()` held `self._lock` (a plain, non-reentrant `threading.Lock`) while calling `_get_client()`, which also acquired the same lock on first use — an unconditional self-deadlock on the very first call to *any* lane, independent of whether Qdrant was even reachable. Fixed by switching to `RLock`. With that fixed, `QDRANT_TIMEOUT_SECONDS`/`POSTGRES_CONNECT_TIMEOUT_SECONDS` (both default 5) bound how long a dead backing service can block a request, and `RawLane.store`, `TaskLane`'s methods, and `BudgetedRetriever.retrieve` catch connection failures and degrade (log + return empty/skip) rather than propagating into the caller.
+`get_qdrant_client()` (`vector_store.py`) and `create_db_engine()` (`database.py`) — both still used by the live `MemoryManager` semantic-search path and the Postgres connection pool respectively — use bounded timeouts (`QDRANT_TIMEOUT_SECONDS`, `POSTGRES_CONNECT_TIMEOUT_SECONDS`, both default 5) instead of blocking indefinitely when a backing service is unreachable.
 
 
 6. Persona Engine
@@ -761,13 +721,16 @@ Key environment variables (see `.env.example` & `README.md`):
   - Audio & screen perception (wake word, STT, screen capture).
 - `app/persona/`
   - Persona engine and behavior adaptation.
-- `app/memory/`
-  - 3-lane memory system + Qdrant integration.
+- `app/gui/services/memory_service.py`
+  - Primary Postgres-backed memory store.
+- `app/embeddings.py`, `app/memory_config.py`
+  - Embedding provider and category/preference-detection config.
 - `app/privacy/`
   - Identity and sensitivity management.
 - `app/core/`
   - `event_bus.py` – async event bus system.
-- `app/llm_client.py`, `app/vector_store.py`, `app/memory_manager.py` (legacy).
+  - `notifications.py` – rate-limited proactive-notification primitive (not yet wired to any trigger).
+- `app/llm_client.py`, `app/vector_store.py`, `app/memory_manager.py` (optional Qdrant semantic-search augmentation).
 - `desktop/`
   - Electron main/preload, React UI, domains, hooks, utils.
 - `db/`

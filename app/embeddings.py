@@ -1,5 +1,5 @@
 """
-Embedding provider for memory system.
+Embedding provider used for memory/semantic-search features.
 Uses Ollama's embedding API for real vector embeddings instead of hash-based fakes.
 Falls back to hash-based embeddings if Ollama is unavailable.
 """

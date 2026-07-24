@@ -23,7 +23,7 @@ from app.check_bedrock import check_database, check_llm, check_vector_store
 from app.core.event_bus import EventBus
 from app.database import AssistantMemory, AssistantSetting, AssistantBelief, TemporalPattern, Log, get_sync_session, log_event
 from app.llm_client import AssistantLLM, GenerationInterrupted, OllamaClient, ToolCallResponse
-from app.memory.config import (
+from app.memory_config import (
     CATEGORY_KEYWORDS,
     MEMORY_CATEGORY_ORDER,
     get_categories_for_text,
@@ -136,6 +136,20 @@ except Exception:
 from dataclasses import dataclass, field
 
 EventEmitter = Callable[[str, Dict[str, Any]], None]
+
+
+def _tokenise(text: str) -> "set[str]":
+    """Lowercase word-split tokeniser (used for a simple similarity check below)."""
+    return set(re.findall(r"[a-z0-9]+", (text or "").lower()))
+
+
+def _jaccard_similarity(a: "set[str]", b: "set[str]") -> float:
+    """Return Jaccard similarity between two token sets."""
+    if not a or not b:
+        return 0.0
+    intersection = len(a & b)
+    union = len(a | b)
+    return float(intersection / union) if union else 0.0
 
 
 class SecretaryService:
@@ -7589,7 +7603,6 @@ class AgentManager:
         stability_score = 1.0
         if prev_result:
             # Check how much it changed from the previous attempt
-            from app.memory.semantic_index import _tokenise, _jaccard_similarity
             sim = _jaccard_similarity(_tokenise(result_text), _tokenise(prev_result))
             stability_score = sim # High similarity = high stability
             
@@ -7699,7 +7712,7 @@ class AgentManager:
     def _get_semantic_cache_hit(self, agent_id: str, goal: str, context: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Checks cache using real embeddings for semantic similarity."""
         try:
-            from app.memory.embeddings import embed_text
+            from app.embeddings import embed_text
             import numpy as np
             
             # 1. Exact match check (fast)

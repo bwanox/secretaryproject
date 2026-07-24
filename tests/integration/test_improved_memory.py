@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """
-Test script for the improved, centralized memory system.
+Test script for the memory category/preference-detection config used by
+the live (Postgres-backed) memory system.
 """
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from app.memory.config import (
+from app.memory_config import (
     is_preference_request,
     should_skip_fact_extraction,
     get_categories_for_text,

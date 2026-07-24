@@ -1,6 +1,7 @@
 """
-Legacy MemoryManager - maintained for backward compatibility.
-For new code, use the 3-lane architecture in app.memory instead.
+MemoryManager: Qdrant-backed semantic-search index, used as an optional
+augmentation on top of the primary Postgres-backed memory store
+(AssistantMemory, via app.gui.services.memory_service.MemoryService).
 """
 import hashlib
 import os
@@ -11,9 +12,9 @@ from qdrant_client.http import models as qmodels
 
 from app.vector_store import DEFAULT_COLLECTION_NAME, DEFAULT_VECTOR_SIZE, ensure_user_memory_collection, get_qdrant_client
 
-# Try to use the new embedding provider, fall back to hash-based
+# Try to use the real embedding provider, fall back to hash-based
 try:
-    from app.memory.embeddings import get_embedding_provider
+    from app.embeddings import get_embedding_provider
     _EMBEDDING_PROVIDER = get_embedding_provider()
     _USE_REAL_EMBEDDINGS = True
 except Exception:

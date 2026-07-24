@@ -8,4 +8,4 @@ Run one directly when you need it:
 python3 tests/integration/test_phase1_phase2.py
 ```
 
-**Known status (as of this cleanup):** `test_improved_memory.py`, `test_memory_system.py`, and `test_phase1_phase2.py` each have pre-existing failing assertions unrelated to the reorg — they were already red before these files moved. Fixing the underlying logic is separate follow-up work; this pass only made the scripts importable from their new location.
+**Known status (as of this cleanup):** `test_improved_memory.py` and `test_phase1_phase2.py` each have pre-existing failing assertions unrelated to the reorg — they were already red before these files moved. Fixing the underlying logic is separate follow-up work; this pass only made the scripts importable from their new location.

@@ -16,7 +16,7 @@ A powerful, local-first AI executive assistant that lives on your desktop. The S
 - 📸 **Camera / Photo Booth** — "open photo booth and take a picture" with multi-strategy shutter trigger
 - 👁️ **Computer Vision** — YOLOv8 + Ollama vision (LLaVA) + OCR for on-screen element targeting
 - 🔁 **Smart Fallback Engine** — LLM-planned recovery when primary automation fails (AppleScript, URL schemes, hotkeys, vision)
-- 🧬 **3-Lane Memory System** — Raw → Fact → Summary lanes with budgeted retrieval and Ollama embeddings
+- 🧬 **Persistent Memory** — Postgres-backed memory store with confidence/decay lifecycle, optional Qdrant semantic-search augmentation, and Ollama embeddings
 - 🎭 **Adaptive Persona** — Big Five personality model with conversation modes, event-driven learning, and drift protection
 - 🎯 **JSON-Mode Intelligence** — Enhanced LLM output reliability with enforced JSON formatting and Pydantic validation
 - 🔧 **Type-Safe Automation** — Robust action parsing using Pydantic models, eliminating regex dependency for improved reliability
@@ -180,15 +180,9 @@ ASSISTANT_MEMORY_SUMMARY_INTERVAL=8
 ASSISTANT_MEMORY_SUMMARY_MAX_CHARS=900
 ASSISTANT_SEMANTIC_MEMORY_ENABLED=true
 
-# 3-Lane Memory System
+# Embeddings (app/embeddings.py)
 OLLAMA_EMBED_MODEL=nomic-embed-text     # Embedding model (nomic-embed-text, mxbai-embed-large, all-minilm)
 OLLAMA_EMBED_SIZE=768                   # Embedding dimension (must match model)
-MEMORY_RAW_RETENTION_HOURS=168          # Raw lane retention (default: 7 days)
-MEMORY_BUDGET_IDENTITY=2                # Max identity/profile memories to retrieve
-MEMORY_BUDGET_FACTS=3                   # Max task-relevant facts to retrieve
-MEMORY_BUDGET_CONVERSATION=1            # Max recent conversation snippets
-MEMORY_BUDGET_TASKS=3                   # Max open tasks/goals to retrieve
-MEMORY_BUDGET_MAX_CHARS=2000            # Max total characters for memory context
 
 # Context Window
 ASSISTANT_CONTEXT_WINDOW=32             # Chat history window
@@ -279,12 +273,6 @@ secretaryproject/
 │   │   ├── modes.py             # Conversation mode definitions & overlays
 │   │   ├── behavior_loop.py     # Behavior generation
 │   │   └── integration_hook.py  # Event-driven persona signal hooks
-│   ├── memory/                  # 3-Lane Memory System
-│   │   ├── models.py            # Memory data models
-│   │   ├── embeddings.py        # Ollama embedding provider
-│   │   ├── lanes.py             # Raw/Fact/Summary lane managers
-│   │   ├── retrieval.py         # Budgeted memory retrieval
-│   │   └── summarizer.py        # Session/daily summarization
 │   ├── episodic/                # Episode tracking
 │   │   └── manager.py           # Episode management
 │   ├── privacy/                 # Privacy and security
@@ -292,10 +280,13 @@ secretaryproject/
 │   │   ├── sensitivity.py       # Data sensitivity analysis
 │   │   └── placeholder.py       # Data placeholder system
 │   ├── core/                    # Core utilities
-│   │   └── event_bus.py         # Event system
+│   │   ├── event_bus.py         # Event system
+│   │   └── notifications.py     # Rate-limited proactive-notification primitive
 │   ├── llm_client.py            # LLM client abstraction
-│   ├── memory_manager.py        # Legacy memory management
-│   └── vector_store.py          # Vector store interface
+│   ├── embeddings.py            # Ollama embedding provider (hash-based fallback)
+│   ├── memory_config.py         # Memory category/preference-detection keyword config
+│   ├── memory_manager.py        # Optional Qdrant semantic-search augmentation
+│   └── vector_store.py          # Qdrant client helper (used by memory_manager.py)
 ├── desktop/                     # Electron + React GUI
 │   ├── electron/               # Electron main process
 │   │   ├── main.cjs            # Main process entry
@@ -359,107 +350,18 @@ npm run dist       # Package for distribution
 - **Fallback**: Google Gemini for cloud processing
 - **Context Management**: Configurable window sizes and memory integration
 
-**3-Lane Memory Architecture:**
+**Memory Architecture:**
 
-The memory system uses a three-lane architecture for efficient context management:
+The live memory store is **Postgres-backed**, not a separate vector-database-per-category design:
 
-```
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                           MEMORY SYSTEM FLOW                                │
-├─────────────────────────────────────────────────────────────────────────────┤
-│                                                                             │
-│  User Input ──┬──────────────────────────────────────────────────────────┐  │
-│               │                                                          │  │
-│               ▼                                                          │  │
-│  ┌─────────────────────┐                                                 │  │
-│  │     RAW LANE        │  Immutable chat events                          │  │
-│  │  (7-day retention)  │  • Session-grouped                              │  │
-│  │                     │  • Source tracking                              │  │
-│  └──────────┬──────────┘                                                 │  │
-│             │                                                            │  │
-│             │ Summarization Triggers:                                    │  │
-│             │ • Session end / Inactivity (30 min)                        │  │
-│             │ • Daily digest (3 AM)                                      │  │
-│             ▼                                                            │  │
-│  ┌─────────────────────┐    ┌─────────────────────┐                      │  │
-│  │    FACT LANE        │    │   SUMMARY LANE      │                      │  │
-│  │   (Persistent)      │    │   (Persistent)      │                      │  │
-│  │                     │    │                     │                      │  │
-│  │ • confidence: 0-1   │    │ • Session summaries │                      │  │
-│  │ • last_seen         │    │ • Daily digests     │                      │  │
-│  │ • source_refs[]     │    │ • Profile summary   │                      │  │
-│  │ • expires_at        │    │                     │                      │  │
-│  │ • categories[]      │    │                     │                      │  │
-│  └──────────┬──────────┘    └──────────┬──────────┘                      │  │
-│             │                          │                                 │  │
-│             └────────────┬─────────────┘                                 │  │
-│                          │                                               │  │
-│                          ▼                                               │  │
-│             ┌─────────────────────────────┐                              │  │
-│             │    BUDGETED RETRIEVER       │                              │  │
-│             │                             │                              │  │
-│             │  Budget Allocation:         │                              │  │
-│             │  • 1-2 identity/profile     │                              │  │
-│             │  • 2-3 task-relevant facts  │                              │  │
-│             │  • 1 recent conversation    │                              │  │
-│             │  • Max 2000 chars total     │                              │  │
-│             └──────────────┬──────────────┘                              │  │
-│                            │                                             │  │
-│                            ▼                                             │  │
-│             ┌─────────────────────────────┐                              │  │
-│             │      LLM CONTEXT            │◄─────────────────────────────┘  │
-│             │   (System Prompt)           │                                 │
-│             └─────────────────────────────┘                                 │
-│                                                                             │
-└─────────────────────────────────────────────────────────────────────────────┘
-```
+- **`AssistantMemory`** (Postgres, via `MemoryService` in `app/gui/services/memory_service.py`) is the primary memory store — chat events, facts, summaries, and beliefs are all rows here, distinguished by a `kind` value (`moment`/`trait`/`pattern`/`belief`/`state` — see `MemoryLane` in `memory_service.py`). Confidence, categories, source references, and decay/reinforcement all live on this table; see `reinforce_memory`/`weaken_memory`/`mark_outdated`/`apply_decay` in `memory_service.py` and their exposure through `secretary_bridge.py`.
+- **`EpisodicEpisode`** (Postgres, via `app/episodic/manager.py`) tracks discrete episodes/events separately from the rolling memory store.
+- **Optional semantic-search augmentation**: `MemoryManager` (`app/memory_manager.py`) indexes memory content into Qdrant for similarity search, layered on top of the primary Postgres store rather than replacing it. Opt-in via `ASSISTANT_SEMANTIC_MEMORY_ENABLED`.
+- **Category/preference detection**: `app/memory_config.py` — keyword-based category matching (`CATEGORY_KEYWORDS`) and preference-request detection (`is_preference_request`) used when deciding what to remember.
+- **Embeddings**: `app/embeddings.py` — real vector embeddings via Ollama, with a hash-based fallback if Ollama's embedding endpoint is unavailable.
+- **Context budgeting for LLM prompts**: handled by `app/orchestrator/prompt_composer.py`, which summarizes/trims retrieved context down to a token budget before it reaches the LLM.
 
-| Lane | Purpose | Retention | Key Features |
-|------|---------|-----------|--------------|
-| **Raw** | Chat events | Short (7 days default) | Immutable, session-grouped, source tracking |
-| **Fact** | Canonical facts | Persistent | Confidence scores, expiry dates, source refs |
-| **Summary** | Condensed context | Persistent | Session/daily/profile summaries |
-
-**Lane Details:**
-
-- **Raw Lane**: Stores immutable chat events with short retention. Automatically cleaned up after summarization.
-- **Fact Lane**: Stores canonical facts with:
-  - `confidence`: 0.0-1.0 reliability score (boosted on reconfirmation)
-  - `last_seen`: Timestamp of last reference
-  - `source_refs`: List of raw memory IDs that contributed
-  - `expires_at`: Optional expiration for time-sensitive facts
-  - `categories`: Semantic categories (identity, preferences, goals, work, etc.)
-- **Summary Lane**: Stores three types of summaries:
-  - Session summaries (triggered on session end or inactivity)
-  - Daily digests (scheduled daily consolidation)
-  - Profile summaries (rolling user profile from identity facts)
-
-**Summarization Triggers:**
-- Session end (explicit or inactivity-based)
-- Topic shift / inactivity window (configurable, default 30 min)
-- Daily scheduled digest (configurable hour, default 3 AM)
-
-**Budgeted Retrieval Policy:**
-
-Memory retrieval follows a strict budget to keep context concise:
-
-```
-1-2 identity/profile memories (who is the user)
-2-3 task/context-relevant facts (relevant to current query)
-1   recent conversational snippet (continuity)
-```
-
-Configure via environment variables:
-```bash
-MEMORY_BUDGET_IDENTITY=2
-MEMORY_BUDGET_FACTS=3
-MEMORY_BUDGET_CONVERSATION=1
-MEMORY_BUDGET_MAX_CHARS=2000
-```
-
-**Ollama Embeddings:**
-
-The memory system uses real vector embeddings via Ollama (with hash-based fallback):
+**Summarization:** `SecretaryService._refresh_memory_summaries` re-summarizes after every `ASSISTANT_MEMORY_SUMMARY_INTERVAL` new user messages (default 8), rather than on a fixed time schedule.
 
 ### 🎯 JSON-Mode Intelligence & Type-Safe Automation
 
@@ -535,51 +437,18 @@ OLLAMA_EMBED_MODEL=nomic-embed-text  # Default, 768 dimensions
 # Alternatives: mxbai-embed-large (1024d), all-minilm (384d)
 ```
 
-**Usage Example:**
-```python
-from app.memory import MemorySystem
+**`MemoryService` (`app/gui/services/memory_service.py`) — key methods:**
+- `capture_memory_from_chat(prompt, persona_role)` — extracts and stores facts/preferences from a chat turn.
+- `list_assistant_memory(limit, search, role, source, memory_kind, category)` — query stored memory.
+- `reinforce_memory` / `weaken_memory` / `mark_outdated` / `apply_decay` — confidence lifecycle for a memory entry.
+- `reflect_on_memory` — generates higher-level insights from accumulated memory.
+- `delete_assistant_memory_entry` / `clear_assistant_memory` — removal.
 
-# Initialize
-memory = MemorySystem(user_key="user123")
-
-# Record chat messages (automatically session-grouped)
-memory.record_message(role="user", content="My name is Alice")
-memory.record_message(role="assistant", content="Nice to meet you, Alice!")
-
-# Add explicit facts
-memory.add_fact(
-    content="User prefers dark mode",
-    categories=["preferences"],
-    importance=5,
-)
-
-# Retrieve context for LLM prompt
-context = memory.get_context_for_prompt(
-    query="What theme should I use?",
-    system_instructions="You are a helpful assistant.",
-)
-# Returns: { system_context, history, memory_context }
-
-# End session (triggers summarization)
-memory.end_session()
-```
+`MemoryService` is constructed as `MemoryService(self)` inside `SecretaryService.__init__` (`self._memory_service = MemoryService(self)`) and always operates against that host's live state — it isn't a standalone facade you instantiate independently the way the old (now-removed) `MemorySystem` was.
 
 **Episodic Memory:**
-- **Vector Storage**: Qdrant for semantic search
-- **Memory Types**: Chat conversations, facts, summaries
-- **Privacy Controls**: Unrestricted mode for sensitive data
-- **Semantic Search**: Context-aware memory retrieval
-
-**Memory Module Structure:**
-```
-app/memory/
-├── __init__.py      # Exports MemorySystem high-level interface
-├── models.py        # Data models: RawMemory, FactMemory, SummaryMemory, RetrievalBudget
-├── embeddings.py    # Ollama embedding provider with hash-based fallback
-├── lanes.py         # Lane managers: RawLane, FactLane, SummaryLane
-├── retrieval.py     # BudgetedRetriever and ContextBuilder
-└── summarizer.py    # MemorySummarizer and SummarizationScheduler
-```
+- **Storage**: `EpisodicEpisode` (Postgres), via `app/episodic/manager.py`.
+- **Optional semantic layer**: Qdrant, via the opt-in legacy `MemoryManager` (`app/memory_manager.py`).
 
 **Persona Engine:**
 - **Big Five Model**: Openness, Conscientiousness, Extraversion, Agreeableness, Neuroticism
@@ -1191,21 +1060,9 @@ Calendar and Reminders already had AppleScript actions; the assistant can now al
 
 The Smart Fallback Engine's `terminal`, `applescript`, and `url_scheme` strategies execute commands generated by the LLM's own recovery plan — previously with no hazard check at all, unlike the primary automation path. Dangerous-pattern detection (`rm -rf`, `sudo`, `shutdown`, etc. — see `app/automation/safety.py`) now gates all three: a flagged command requires governor approval, and fails closed (blocked) if no governor is available. Static, non-LLM-controlled AppleScript templates (play/pause music, etc.) are unaffected.
 
-### ✅ Open Tasks (Memory)
-
-A fourth memory lane tracks open tasks/goals across sessions — a follow-up, a reminder, a multi-day thing in progress — alongside the existing raw/fact/summary/belief/state lanes:
-
-```python
-memory.add_task("Follow up with vendor about invoice", priority=5)
-memory.list_open_tasks()
-memory.complete_task(task_id)
-```
-
-Open tasks are retrieved into the LLM context budget (`MEMORY_BUDGET_TASKS`, default 3) alongside identity facts, beliefs, and recent conversation.
-
 ### 🩺 Reliability: Fail Fast, Don't Hang
 
-Memory writes/reads now use a bounded Qdrant timeout (`QDRANT_TIMEOUT_SECONDS`, default 5) and a Postgres connect timeout (`POSTGRES_CONNECT_TIMEOUT_SECONDS`, default 5), and degrade gracefully (log + return empty/skip) instead of raising into the caller when a backing service is unreachable. This also fixed a self-deadlock in the memory lane's first-use path that could hang indefinitely regardless of Qdrant's availability.
+The Qdrant client (`app/vector_store.py`, used by the optional semantic-search `MemoryManager`) and the Postgres engine (`app/database.py`) use bounded timeouts (`QDRANT_TIMEOUT_SECONDS`, `POSTGRES_CONNECT_TIMEOUT_SECONDS`, both default 5) instead of blocking indefinitely when a backing service is unreachable.
 
 ## 🛠️ Development Guide
 
@@ -1254,7 +1111,7 @@ Memory writes/reads now use a bounded Qdrant timeout (`QDRANT_TIMEOUT_SECONDS`, 
 - **Automation Layer**: `app/automation/` - Desktop and browser control
 - **Perception Layer**: `app/perception/` - Audio and visual processing
 - **Persona Layer**: `app/persona/` - Personality engine, conversation modes, event-driven adaptation
-- **Memory Layer**: `app/memory/` - 3-Lane memory system (Raw/Fact/Summary)
+- **Memory Layer**: `app/gui/services/memory_service.py` (primary, Postgres-backed) + `app/memory_manager.py` (optional Qdrant semantic-search augmentation)
 - **Episodic Layer**: `app/episodic/` - Episode tracking and semantic search
 - **Privacy Layer**: `app/privacy/` - Identity protection, sensitivity analysis, placeholder system
 
@@ -1585,19 +1442,15 @@ The routing layer (`app/gui/routing/`) is the brain's "triage" center. Every use
 
 ---
 
-## 🧠 2. 3-Lane Memory & Context Budgeting
-The memory system (`app/memory/`) implements a "Three-Lane" architecture to manage context window efficiency:
+## 🧠 2. Memory & Context Budgeting
+The primary memory store is **Postgres** (`AssistantMemory`, via `MemoryService` in `app/gui/services/memory_service.py`), not a set of separate vector-database lanes:
 
-*   **Raw Lane**: Short-term chat history (7-day default).
-*   **Fact Lane**: Persistent, canonical truths about the user (identity, preferences, work). Facts have confidence scores (0-1) that increase with reconfirmation.
-*   **Summary Lane**: Persistent consolidation of past sessions and daily digests.
+*   Entries are distinguished by a `kind`/lane value (`moment`, `trait`, `pattern`, `belief`, `state`) rather than living in physically separate stores.
+*   Facts have confidence scores (0-1) with reinforcement/decay (`reinforce_memory`, `weaken_memory`, `apply_decay` in `memory_service.py`).
+*   An optional Qdrant semantic-search layer (`app/memory_manager.py`, opt-in via `ASSISTANT_SEMANTIC_MEMORY_ENABLED`) augments retrieval on top of the primary store.
 
-### ⚖️ Budgeted Retrieval
-To prevent prompt bloat while maintaining relevance, the `BudgetedRetriever` enforces strict character limits:
-- **Identity/Profile**: 1-2 snippets (~400 chars).
-- **Task-Relevant Facts**: 2-3 snippets (~600 chars).
-- **Conversation Continuity**: 1 recent summary (~800 chars).
-- **Total Budget**: Default 2000 characters.
+### ⚖️ Context Budgeting
+Retrieved context is trimmed to a token budget before reaching the LLM by `app/orchestrator/prompt_composer.py` (`_summarize_to_token_budget`), rather than a fixed per-category character allocation.
 
 ---
 

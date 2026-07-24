@@ -49,53 +49,37 @@ def main():
         errors.append(f"DesktopAutomation: {e}")
         log(f"✗ DesktopController: {e}")
 
-    # 4. Memory models
+    # 4. Embedding provider
     try:
-        from app.memory.models import RawMemory, FactMemory, SummaryMemory
-        log("✓ Memory models: RawMemory, FactMemory, SummaryMemory")
-    except Exception as e:
-        errors.append(f"Memory models: {e}")
-        log(f"✗ Memory models: {e}")
-
-    # 5. Memory embeddings
-    try:
-        from app.memory.embeddings import get_embedding_provider
+        from app.embeddings import get_embedding_provider
         log("✓ Embedding provider available")
     except Exception as e:
         errors.append(f"Embeddings: {e}")
         log(f"✗ Embeddings: {e}")
 
-    # 6. Memory lanes
+    # 5. Memory config (category/preference detection)
     try:
-        from app.memory.lanes import RawLane, FactLane, SummaryLane
-        log("✓ Memory lanes: RawLane, FactLane, SummaryLane")
+        from app.memory_config import is_preference_request, get_categories_for_text
+        log("✓ Memory config: is_preference_request, get_categories_for_text")
     except Exception as e:
-        errors.append(f"Memory lanes: {e}")
-        log(f"✗ Memory lanes: {e}")
+        errors.append(f"Memory config: {e}")
+        log(f"✗ Memory config: {e}")
 
-    # 7. Memory retrieval
+    # 6. MemoryService (live Postgres-backed memory store)
     try:
-        from app.memory.retrieval import BudgetedRetriever, ContextBuilder
-        log("✓ Memory retrieval: BudgetedRetriever, ContextBuilder")
+        from app.gui.services.memory_service import MemoryService, MemoryLane
+        log(f"✓ MemoryService available, lanes={[l.value for l in MemoryLane]}")
     except Exception as e:
-        errors.append(f"Memory retrieval: {e}")
-        log(f"✗ Memory retrieval: {e}")
+        errors.append(f"MemoryService: {e}")
+        log(f"✗ MemoryService: {e}")
 
-    # 8. Memory summarizer
+    # 7. Legacy Qdrant semantic-search MemoryManager (optional augmentation)
     try:
-        from app.memory.summarizer import MemorySummarizer
-        log("✓ Memory summarizer available")
+        from app.memory_manager import MemoryManager
+        log("✓ MemoryManager (Qdrant semantic search) available")
     except Exception as e:
-        errors.append(f"Memory summarizer: {e}")
-        log(f"✗ Memory summarizer: {e}")
-
-    # 9. MemorySystem high-level interface
-    try:
-        from app.memory import MemorySystem
-        log("✓ MemorySystem interface available")
-    except Exception as e:
-        errors.append(f"MemorySystem: {e}")
-        log(f"✗ MemorySystem: {e}")
+        errors.append(f"MemoryManager: {e}")
+        log(f"✗ MemoryManager: {e}")
 
     # 10. Persona modes
     try:
