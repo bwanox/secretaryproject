@@ -726,6 +726,12 @@ class ActionDispatcher:
                 return "moderate", f"closing application '{app}'"
             if a == "focus_application":
                 return "none", ""
+            if a == "send_email":
+                to = str(params.get("to", "")).strip()
+                return "severe", f"sending an email to '{to}' (irreversible, externally visible)"
+            if a == "send_imessage":
+                to = str(params.get("to", "")).strip()
+                return "severe", f"sending an iMessage to '{to}' (irreversible, externally visible)"
         # browser generally safe
         return "none", ""
 
@@ -2481,6 +2487,14 @@ class ActionDispatcher:
                 if via_browser:
                     return via_browser
             return result
+        elif action == "create_note":
+            return self.desktop.create_note(params.get("title"), params.get("body", ""))
+        elif action == "create_email_draft":
+            return self.desktop.create_email_draft(params.get("to"), params.get("subject"), params.get("body", ""))
+        elif action == "send_email":
+            return self.desktop.send_email(params.get("to"), params.get("subject"), params.get("body", ""))
+        elif action == "send_imessage":
+            return self.desktop.send_imessage(params.get("to"), params.get("message"))
         # --- Phase 3: Wait / Assert primitives ---
         elif action == "wait_for_text" and WAIT_CONDITIONS_AVAILABLE:
             result = wait_for_text(

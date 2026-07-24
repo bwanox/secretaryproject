@@ -3131,6 +3131,125 @@ class DesktopController:
         except Exception as e:
             return f"Error starting timer: {e}"
 
+    def _run_applescript(self, script: str, timeout: int = 10) -> str:
+        """
+        Shared AppleScript executor. Returns stdout ("OK" if empty) on
+        success, or an "Error: ..." string on failure -- never raises.
+        """
+        try:
+            result = subprocess.run(
+                ["osascript", "-e", script],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+            if result.returncode == 0:
+                return result.stdout.strip() or "OK"
+            return f"Error: {(result.stderr or result.stdout or '').strip() or 'unknown error'}"
+        except subprocess.TimeoutExpired:
+            return "Error: AppleScript timed out"
+        except Exception as e:
+            return f"Error: {e}"
+
+    @staticmethod
+    def _applescript_escape(text: str) -> str:
+        return (text or "").replace("\\", "\\\\").replace('"', '\\"')
+
+    def create_note(self, title: Optional[str], body: Optional[str] = "") -> str:
+        """Create a note in Notes.app. Low risk: local content only, no external effect."""
+        if platform.system() != "Darwin":
+            return "Error: create_note is only supported on macOS."
+        t = self._applescript_escape((title or "").strip())
+        b = self._applescript_escape((body or "").strip())
+        if not t:
+            return "Error: note title is required."
+        script = f'tell application "Notes" to make new note with properties {{name:"{t}", body:"{b}"}}'
+        result = self._run_applescript(script)
+        if result.startswith("Error:"):
+            return f"Error creating note: {result[7:].strip()}"
+        return "Note created."
+
+    def create_email_draft(self, to: Optional[str], subject: Optional[str], body: Optional[str] = "") -> str:
+        """
+        Open Mail.app with a populated, unsent draft. Moderate risk: opens Mail
+        and fills in a recipient, but the user must still click Send themselves.
+        """
+        if platform.system() != "Darwin":
+            return "Error: create_email_draft is only supported on macOS."
+        recipient = self._applescript_escape((to or "").strip())
+        subj = self._applescript_escape((subject or "").strip())
+        content = self._applescript_escape((body or "").strip())
+        if not recipient:
+            return "Error: recipient email address is required."
+        script = (
+            'tell application "Mail"\n'
+            f'  set newMessage to make new outgoing message with properties {{subject:"{subj}", content:"{content}", visible:true}}\n'
+            "  tell newMessage\n"
+            f'    make new to recipient at end of to recipients with properties {{address:"{recipient}"}}\n'
+            "  end tell\n"
+            "  activate\n"
+            "end tell"
+        )
+        result = self._run_applescript(script)
+        if result.startswith("Error:"):
+            return f"Error creating email draft: {result[7:].strip()}"
+        return f"Email draft created for {to}."
+
+    def send_email(self, to: Optional[str], subject: Optional[str], body: Optional[str] = "") -> str:
+        """
+        Send an email via Mail.app. HIGH RISK: irreversible, externally visible.
+        Callers must route this through governor/hazard-check approval --
+        see dispatcher._hazard_check, which treats this action as severe
+        unconditionally.
+        """
+        if platform.system() != "Darwin":
+            return "Error: send_email is only supported on macOS."
+        recipient = self._applescript_escape((to or "").strip())
+        subj = self._applescript_escape((subject or "").strip())
+        content = self._applescript_escape((body or "").strip())
+        if not recipient:
+            return "Error: recipient email address is required."
+        script = (
+            'tell application "Mail"\n'
+            f'  set newMessage to make new outgoing message with properties {{subject:"{subj}", content:"{content}", visible:false}}\n'
+            "  tell newMessage\n"
+            f'    make new to recipient at end of to recipients with properties {{address:"{recipient}"}}\n'
+            "  end tell\n"
+            "  send newMessage\n"
+            "end tell"
+        )
+        result = self._run_applescript(script)
+        if result.startswith("Error:"):
+            return f"Error sending email: {result[7:].strip()}"
+        return f"Email sent to {to}."
+
+    def send_imessage(self, to: Optional[str], message: Optional[str]) -> str:
+        """
+        Send an iMessage via Messages.app. HIGH RISK: irreversible, externally
+        visible. Callers must route this through governor/hazard-check
+        approval -- see dispatcher._hazard_check, which treats this action
+        as severe unconditionally.
+        """
+        if platform.system() != "Darwin":
+            return "Error: send_imessage is only supported on macOS."
+        recipient = self._applescript_escape((to or "").strip())
+        text = self._applescript_escape((message or "").strip())
+        if not recipient:
+            return "Error: recipient is required."
+        if not text:
+            return "Error: message text is required."
+        script = (
+            'tell application "Messages"\n'
+            '  set targetService to 1st service whose service type = iMessage\n'
+            f'  set targetBuddy to buddy "{recipient}" of targetService\n'
+            f'  send "{text}" to targetBuddy\n'
+            "end tell"
+        )
+        result = self._run_applescript(script)
+        if result.startswith("Error:"):
+            return f"Error sending iMessage: {result[7:].strip()}"
+        return f"Message sent to {to}."
+
     def get_weather(self, location: Optional[str]) -> str:
         def _fallback_wttr(loc: str) -> str:
             try:

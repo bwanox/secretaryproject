@@ -37,6 +37,17 @@ _TOOLS: Dict[str, Dict[str, Any]] = {
             "create_calendar_event": {"risk": 0.5},
             "start_timer": {"risk": 0.45},
             "get_weather": {"risk": 0.4},
+            "create_note": {"risk": 0.35},
+            "create_email_draft": {"risk": 0.5},
+            # send_email/send_imessage are gated as unconditionally "severe" in
+            # ActionDispatcher._hazard_check (always requires ask_permission_strict).
+            # Risk stays below get_threshold()'s default (0.6) deliberately: the
+            # separate risk+sensitive_hits policy gate auto-denies with no
+            # approval path at all, which would make these actions permanently
+            # unusable rather than properly gated -- the hazard-check severe path
+            # is the real safety mechanism here.
+            "send_email": {"risk": 0.55},
+            "send_imessage": {"risk": 0.55},
         },
     },
     "open_app": {
