@@ -20,6 +20,7 @@ except Exception as exc:  # pragma: no cover - runtime environment dependent
 from app.automation.desktop import DesktopController
 from app.automation.governor import SafetyGovernor
 from app.automation.registry import evaluate, get_threshold
+from app.automation.safety import is_dangerous_text, path_allowed
 from app.automation.telemetry import record
 import time
 
@@ -81,6 +82,7 @@ class ActionDispatcher:
             try:
                 self._fallback_engine = get_fallback_engine()
                 self._fallback_engine.set_desktop_controller(self.desktop)
+                self._fallback_engine.set_governor(self.governor)
             except Exception:
                 self._fallback_engine = None
 
@@ -709,32 +711,6 @@ class ActionDispatcher:
         """
         t = (tool or "").strip()
         a = (action or "").strip()
-        # path constraints
-        def path_allowed(p: Optional[str]) -> bool:
-            if not p:
-                return False
-            try:
-                home = pathlib.Path(os.path.expanduser("~")).resolve()
-                path = pathlib.Path(p).expanduser().resolve()
-                # block system roots
-                blocked_prefixes = [pathlib.Path("/System"), pathlib.Path("/Library"), pathlib.Path("/usr"),
-                                    pathlib.Path("/etc"), pathlib.Path("/var"), pathlib.Path("/bin"),
-                                    pathlib.Path("/sbin"), pathlib.Path("/opt")]
-                if any(str(path).startswith(str(b)) for b in blocked_prefixes):
-                    return False
-                # allow only under home
-                return str(path).startswith(str(home))
-            except Exception:
-                return False
-
-        # dangerous text keywords
-        def text_hazard(text: str) -> bool:
-            lowered = (text or "").lower()
-            keywords = [
-                "rm -rf", "sudo", "killall", "shutdown", "reboot", "diskutil", "mkfs", "chmod -R /", "chown -R /",
-                "defaults write com.apple.finder", "csrutil", "launchctl remove", "launchctl unload"
-            ]
-            return any(k in lowered for k in keywords)
 
         if t in ("desktop", "open_app"):
             if a == "open_application":
@@ -743,7 +719,7 @@ class ActionDispatcher:
                 if not path_allowed(str(params.get("path", "")).strip()):
                     return "severe", "file path outside allowed home directories"
             if a == "type_text":
-                if text_hazard(str(params.get("text", "")).strip()):
+                if is_dangerous_text(str(params.get("text", "")).strip()):
                     return "severe", "dangerous command text detected"
             if a == "close_application":
                 app = str(params.get("application", "")).strip()

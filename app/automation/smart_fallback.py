@@ -20,6 +20,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from dataclasses import dataclass, field
 from enum import Enum
 
+from app.automation.safety import is_dangerous_text
+
 
 class FallbackStrategy(Enum):
     """Available fallback strategies."""
@@ -362,24 +364,53 @@ class SmartFallbackEngine:
         max_retries: int = 3,
         enable_ai_vision: bool = True,
         enable_llm_planning: bool = True,
+        governor: Any = None,
     ) -> None:
         self.desktop = desktop_controller
         self._llm_generator = llm_generator
         self.max_retries = max_retries
         self.enable_ai_vision = enable_ai_vision
         self.enable_llm_planning = enable_llm_planning
+        self.governor = governor
         self._system = platform.system()
         self._is_macos = self._system == "Darwin"
         # Cache for LLM-generated plans
         self._plan_cache: Dict[str, List[Dict[str, Any]]] = {}
-        
+
     def set_desktop_controller(self, controller: Any) -> None:
         """Set the desktop controller for vision/automation."""
         self.desktop = controller
-        
+
     def set_llm_generator(self, generator: Callable[[str, Optional[str]], str]) -> None:
         """Set the LLM generator for intelligent planning."""
         self._llm_generator = generator
+
+    def set_governor(self, governor: Any) -> None:
+        """Set the safety governor used to gate LLM-suggested shell/AppleScript/URL commands."""
+        self.governor = governor
+
+    def _check_hazard_gate(self, command: str, label: str) -> Optional["FallbackResult"]:
+        """
+        Guards LLM-generated commands before they reach subprocess/AppleScript.
+        Returns a failed FallbackResult if execution should be blocked, or None
+        to proceed. Fails closed: a flagged command with no governor available
+        is blocked rather than silently allowed.
+        """
+        if not is_dangerous_text(command):
+            return None
+        if self.governor is None:
+            return FallbackResult(
+                success=False,
+                message=f"Blocked potentially dangerous {label} command (no safety governor available): {command!r}",
+            )
+        if not self.governor.ask_permission_strict(
+            f"Run {label} command suggested by automated recovery plan: {command}"
+        ):
+            return FallbackResult(
+                success=False,
+                message=f"User denied potentially dangerous {label} command: {command!r}",
+            )
+        return None
     
     def execute_with_fallback(
         self,
@@ -555,6 +586,9 @@ Return only the JSON array, no other text."""
             if strategy == "applescript":
                 if not self._is_macos:
                     return FallbackResult(success=False, message="AppleScript only on macOS")
+                gate = self._check_hazard_gate(command, "AppleScript")
+                if gate is not None:
+                    return gate
                 result = self._run_applescript(command)
                 if "error" not in result.lower():
                     return FallbackResult(
@@ -566,6 +600,9 @@ Return only the JSON array, no other text."""
                 return FallbackResult(success=False, message=result)
             
             elif strategy == "url_scheme":
+                gate = self._check_hazard_gate(command, "URL scheme")
+                if gate is not None:
+                    return gate
                 try:
                     if self._is_macos:
                         subprocess.run(["open", command], check=True, capture_output=True, timeout=5)
@@ -634,6 +671,9 @@ Return only the JSON array, no other text."""
                     return FallbackResult(success=False, message=f"Spotlight failed: {e}")
             
             elif strategy == "terminal":
+                gate = self._check_hazard_gate(command, "terminal")
+                if gate is not None:
+                    return gate
                 try:
                     result = subprocess.run(
                         command,
@@ -1139,6 +1179,9 @@ Return a JSON object with:
                 command = suggestion.get("command", "")
                 
                 if approach_type == "applescript" and command and self._is_macos:
+                    gate = self._check_hazard_gate(command, "AppleScript")
+                    if gate is not None:
+                        return gate
                     result = self._run_applescript(command)
                     if "error" not in result.lower():
                         return FallbackResult(
@@ -1161,6 +1204,9 @@ Return a JSON object with:
                         pass
                 
                 elif approach_type == "url" and command:
+                    gate = self._check_hazard_gate(command, "URL scheme")
+                    if gate is not None:
+                        return gate
                     try:
                         subprocess.run(["open", command], check=True, capture_output=True)
                         return FallbackResult(
