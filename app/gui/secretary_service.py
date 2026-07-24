@@ -18,6 +18,7 @@ from xml.etree import ElementTree as ET
 
 from app.automation.dispatcher import ActionDispatcher
 from app.automation.registry import set_threshold_override, clear_threshold_override
+from app.automation.safety import is_dangerous_text
 from app.check_bedrock import check_database, check_llm, check_vector_store
 from app.core.event_bus import EventBus
 from app.database import AssistantMemory, AssistantSetting, AssistantBelief, TemporalPattern, Log, get_sync_session, log_event
@@ -7930,7 +7931,15 @@ class AgentManager:
 
     def _would_be_dangerous(self, prompt: str, tools: List[str]) -> bool:
         p = (prompt or "").lower()
-        if any(term in p for term in ["delete", "remove", "format", "rm -rf", "shutdown"]):
+        # Broad natural-language intent words (this checks a user-facing prompt,
+        # not a literal command, so it deliberately stays broader/fuzzier than
+        # is_dangerous_text's literal command-pattern matching below).
+        broad_hit = any(term in p for term in ["delete", "remove", "format"])
+        # Also catch literal dangerous command patterns if they appear verbatim
+        # in the prompt, using the same shared list as the command-execution
+        # hazard checks (dispatcher._hazard_check, SmartFallbackEngine).
+        literal_hit = is_dangerous_text(prompt)
+        if broad_hit or literal_hit:
             if "desktop" in tools or "file_system" in tools:
                 return True
         return False

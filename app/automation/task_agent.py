@@ -58,6 +58,7 @@ except Exception:
     get_all_app_hints_for_goal = None
 
 from app.automation.actions import AutomationAction
+from app.automation.safety import is_dangerous_text
 from app.automation.screen_state import ScreenState, ScreenStateCapture
 from app.automation.capability_groups import (
     CapabilityGroup
@@ -2170,12 +2171,9 @@ class TaskAgent:
             cmd_text = str(parsed.get("command") or "").strip()
             if not cmd_text:
                 return "Error: shell.run requires 'command' parameter."
-            # Safety: block dangerous commands
-            _dangerous = ("rm -rf /", "rm -rf ~", "mkfs", "dd if=", ":(){", "sudo rm")
-            cmd_lower = cmd_text.lower().strip()
-            for d in _dangerous:
-                if d in cmd_lower:
-                    return f"Error: shell.run blocked dangerous command: {cmd_text}"
+            # Safety: block dangerous commands (shared with dispatcher/smart_fallback)
+            if is_dangerous_text(cmd_text):
+                return f"Error: shell.run blocked dangerous command: {cmd_text}"
             try:
                 result = _sp.run(
                     cmd_text,

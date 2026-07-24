@@ -15,6 +15,7 @@ from typing import Optional
 DANGEROUS_KEYWORDS = [
     "rm -rf", "sudo", "killall", "shutdown", "reboot", "diskutil", "mkfs", "chmod -R /", "chown -R /",
     "defaults write com.apple.finder", "csrutil", "launchctl remove", "launchctl unload",
+    "dd if=", ":(){",  # dd disk-overwrite and shell fork-bomb patterns
 ]
 
 _BLOCKED_PATH_PREFIXES = [

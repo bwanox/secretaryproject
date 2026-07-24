@@ -2,6 +2,7 @@ from unittest.mock import MagicMock
 
 from app.automation.safety import DANGEROUS_KEYWORDS, is_dangerous_text, path_allowed
 from app.automation.smart_fallback import ActionContext, SmartFallbackEngine
+from app.automation.task_agent import TaskAgent
 
 
 def test_is_dangerous_text_flags_known_patterns():
@@ -123,3 +124,34 @@ def test_url_scheme_strategy_blocks_dangerous_command_with_no_governor(monkeypat
 
     assert result.success is False
     run_mock.assert_not_called()
+
+
+# --- Consolidation: task_agent.py's shell.run and secretary_service.py's
+# _would_be_dangerous() previously reimplemented their own keyword lists
+# instead of using the shared safety module. ---
+
+def test_task_agent_shell_run_blocks_dangerous_command():
+    agent = TaskAgent.__new__(TaskAgent)
+    result = agent._handle_agent_action({"action": "shell.run", "command": "sudo rm -rf /"})
+    assert "blocked dangerous command" in result
+
+
+def test_task_agent_shell_run_blocks_fork_bomb():
+    agent = TaskAgent.__new__(TaskAgent)
+    result = agent._handle_agent_action({"action": "shell.run", "command": ":(){ :|:& };:"})
+    assert "blocked dangerous command" in result
+
+
+def test_would_be_dangerous_catches_broad_intent_words():
+    from app.gui.secretary_service import AgentManager
+    mgr = AgentManager.__new__(AgentManager)
+    assert mgr._would_be_dangerous("please delete my downloads folder", tools=["desktop"]) is True
+    assert mgr._would_be_dangerous("please delete my downloads folder", tools=["browser"]) is False
+    assert mgr._would_be_dangerous("tell me a joke", tools=["desktop"]) is False
+
+
+def test_would_be_dangerous_also_catches_literal_dangerous_commands():
+    from app.gui.secretary_service import AgentManager
+    mgr = AgentManager.__new__(AgentManager)
+    # "sudo" alone isn't in the broad word list, but is_dangerous_text catches it.
+    assert mgr._would_be_dangerous("run sudo shutdown now", tools=["desktop"]) is True

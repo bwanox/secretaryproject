@@ -1514,16 +1514,21 @@ class ActionDispatcher:
                 if p.suffix.lower() != ext:
                     p = p.with_suffix(ext)
                 home = pathlib.Path(os.path.expanduser("~")).resolve()
-                allowed_roots = [home]
+                # Report-writing is intentionally more permissive than path_allowed()
+                # alone: cwd and /tmp are fine destinations for a freshly generated
+                # report even though they're not under home. The blocked-system-root
+                # check itself still goes through the shared path_allowed() so it
+                # can't silently drift from the rest of the hazard checks.
+                extra_roots = []
                 try:
-                    allowed_roots.append(pathlib.Path.cwd().resolve())
+                    extra_roots.append(pathlib.Path.cwd().resolve())
                 except Exception:
                     pass
                 try:
-                    allowed_roots.append(pathlib.Path("/tmp").resolve())
+                    extra_roots.append(pathlib.Path("/tmp").resolve())
                 except Exception:
                     pass
-                if not any(str(p).startswith(str(root)) for root in allowed_roots):
+                if not (path_allowed(str(p)) or any(str(p).startswith(str(root)) for root in extra_roots)):
                     p = home / "Documents" / p.name
                     if p.suffix.lower() != ext:
                         p = p.with_suffix(ext)
