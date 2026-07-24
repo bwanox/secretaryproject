@@ -20,6 +20,7 @@ class MemoryLane(str, Enum):
     PATTERN = "pattern"  # Formerly Summary
     BELIEF = "belief"  # New lane
     STATE = "state"    # New lane for current user state
+    TASK = "task"      # New lane for open tasks/goals
 
 
 class SummaryType(str, Enum):
@@ -27,6 +28,13 @@ class SummaryType(str, Enum):
     SESSION = "session"
     DAILY_DIGEST = "daily_digest"
     PROFILE = "profile"
+
+
+class TaskStatus(str, Enum):
+    """Status values for the task lane."""
+    OPEN = "open"
+    DONE = "done"
+    CANCELLED = "cancelled"
 
 
 @dataclass
@@ -319,6 +327,86 @@ class BeliefMemory:
 
 
 @dataclass
+class TaskMemory:
+    """
+    Task lane entry: a tracked, in-progress goal/reminder/follow-up.
+    - status: open, done, or cancelled
+    - due_at: optional deadline
+    - source_refs: list of raw/fact memory IDs that led to this task
+    """
+    id: str = field(default_factory=lambda: str(uuid.uuid4()))
+    user_key: str = "default"
+    content: str = ""
+    status: TaskStatus = TaskStatus.OPEN
+    priority: int = 0  # 0-10 scale
+    due_at: Optional[datetime] = None
+    created_at: datetime = field(default_factory=datetime.utcnow)
+    completed_at: Optional[datetime] = None
+    source_refs: List[str] = field(default_factory=list)
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+    def mark_done(self) -> None:
+        self.status = TaskStatus.DONE
+        self.completed_at = datetime.utcnow()
+
+    def mark_cancelled(self) -> None:
+        self.status = TaskStatus.CANCELLED
+        self.completed_at = datetime.utcnow()
+
+    @property
+    def is_open(self) -> bool:
+        return self.status == TaskStatus.OPEN
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "lane": MemoryLane.TASK.value,
+            "user_key": self.user_key,
+            "content": self.content,
+            "status": self.status.value,
+            "priority": self.priority,
+            "due_at": self.due_at.isoformat() if self.due_at else None,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "completed_at": self.completed_at.isoformat() if self.completed_at else None,
+            "source_refs": self.source_refs,
+            "metadata": self.metadata,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> TaskMemory:
+        def parse_dt(val: Any) -> Optional[datetime]:
+            if val is None:
+                return None
+            if isinstance(val, datetime):
+                return val
+            if isinstance(val, str):
+                try:
+                    return datetime.fromisoformat(val)
+                except Exception:
+                    return None
+            return None
+
+        status_val = data.get("status", "open")
+        try:
+            status = TaskStatus(status_val)
+        except ValueError:
+            status = TaskStatus.OPEN
+
+        return cls(
+            id=str(data.get("id") or uuid.uuid4()),
+            user_key=str(data.get("user_key", "default")),
+            content=str(data.get("content", "")),
+            status=status,
+            priority=int(data.get("priority", 0)),
+            due_at=parse_dt(data.get("due_at")),
+            created_at=parse_dt(data.get("created_at")) or datetime.utcnow(),
+            completed_at=parse_dt(data.get("completed_at")),
+            source_refs=list(data.get("source_refs") or []),
+            metadata=data.get("metadata") or {},
+        )
+
+
+@dataclass
 class SummaryMemory:
     """
     Summary lane entry: session summary, daily digest, or rolling profile.
@@ -387,6 +475,7 @@ class RetrievalBudget:
     task_context_facts: int = 3  # 2-3 task/context-relevant facts
     beliefs: int = 2  # 1-2 high-level beliefs
     recent_conversation: int = 1  # 1 recent conversational snippet
+    open_tasks: int = 3  # up to 3 open tasks/goals
     max_total_tokens: int = 500  # Maximum total tokens for context (approx 2000 chars)
 
     def to_dict(self) -> Dict[str, int]:
@@ -395,5 +484,6 @@ class RetrievalBudget:
             "task_context_facts": self.task_context_facts,
             "beliefs": self.beliefs,
             "recent_conversation": self.recent_conversation,
+            "open_tasks": self.open_tasks,
             "max_total_tokens": self.max_total_tokens,
         }

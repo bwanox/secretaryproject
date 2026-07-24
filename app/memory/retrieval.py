@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from app.memory.models import (
     RetrievalBudget,
 )
-from app.memory.lanes import BeliefLane, FactLane, RawLane, StateLane, SummaryLane
+from app.memory.lanes import BeliefLane, FactLane, RawLane, StateLane, SummaryLane, TaskLane
 from app.core.token_manager import count_tokens
 
 logger = logging.getLogger(__name__)
@@ -32,12 +32,13 @@ class RetrievedContext:
     task_facts: List[Dict[str, Any]]
     beliefs: List[Dict[str, Any]]
     recent_conversation: List[Dict[str, Any]]
+    open_tasks: List[Dict[str, Any]]
     total_tokens: int
-    
+
     def to_prompt_text(self) -> str:
         """Format retrieved context for LLM prompt."""
         parts = []
-        
+
         if self.user_state:
             parts.append("### Current User State")
             s = self.user_state
@@ -47,12 +48,12 @@ class RetrievedContext:
             parts.append("\n### User Profile")
             for mem in self.identity_memories:
                 parts.append(f"- {mem.get('content', '')}")
-        
+
         if self.beliefs:
             parts.append("\n### Core Beliefs (Interpreted)")
             for belief in self.beliefs:
                 parts.append(f"- {belief.get('content', '')}")
-        
+
         if self.task_facts:
             parts.append("\n### Relevant Context (Observed)")
             for fact in self.task_facts:
@@ -62,14 +63,21 @@ class RetrievedContext:
                     parts.append(f"- {content}")
                 else:
                     parts.append(f"- {content} (uncertain)")
-        
+
+        if self.open_tasks:
+            parts.append("\n### Open Tasks")
+            for task in self.open_tasks:
+                due = task.get("due_at")
+                content = task.get("content", "")
+                parts.append(f"- {content}" + (f" (due {due})" if due else ""))
+
         if self.recent_conversation:
             parts.append("\n### Recent Conversation")
             for conv in self.recent_conversation:
                 parts.append(conv.get("content", ""))
-        
+
         return "\n".join(parts)
-    
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "user_state": self.user_state,
@@ -77,6 +85,7 @@ class RetrievedContext:
             "task_facts": self.task_facts,
             "beliefs": self.beliefs,
             "recent_conversation": self.recent_conversation,
+            "open_tasks": self.open_tasks,
             "total_tokens": self.total_tokens,
         }
 
@@ -108,6 +117,7 @@ class BudgetedRetriever:
         summary_lane: SummaryLane,
         belief_lane: BeliefLane,
         state_lane: StateLane,
+        task_lane: Optional[TaskLane] = None,
         budget: Optional[RetrievalBudget] = None,
     ) -> None:
         self.raw_lane = raw_lane
@@ -115,8 +125,9 @@ class BudgetedRetriever:
         self.summary_lane = summary_lane
         self.belief_lane = belief_lane
         self.state_lane = state_lane
+        self.task_lane = task_lane
         self.budget = budget or self._load_budget_from_env()
-    
+
     def _load_budget_from_env(self) -> RetrievalBudget:
         """Load budget configuration from environment."""
         return RetrievalBudget(
@@ -124,6 +135,7 @@ class BudgetedRetriever:
             task_context_facts=int(os.getenv("MEMORY_BUDGET_FACTS", "3")),
             beliefs=int(os.getenv("MEMORY_BUDGET_BELIEFS", "2")),
             recent_conversation=int(os.getenv("MEMORY_BUDGET_CONVERSATION", "1")),
+            open_tasks=int(os.getenv("MEMORY_BUDGET_TASKS", "3")),
             max_total_tokens=int(os.getenv("MEMORY_BUDGET_MAX_TOKENS", "500")),
         )
     
@@ -178,6 +190,13 @@ class BudgetedRetriever:
                 user_key, budget.recent_conversation, remaining_tokens
             )
             total_tokens += conv_tokens
+            remaining_tokens = budget.max_total_tokens - total_tokens
+
+            # 5. Retrieve open tasks
+            open_tasks, task_tokens = self._retrieve_tasks(
+                user_key, budget.open_tasks, remaining_tokens
+            )
+            total_tokens += task_tokens
         except Exception:
             logger.warning("Memory retrieval failed (Qdrant unavailable?); returning empty context", exc_info=True)
             return RetrievedContext(
@@ -186,6 +205,7 @@ class BudgetedRetriever:
                 task_facts=[],
                 beliefs=[],
                 recent_conversation=[],
+                open_tasks=[],
                 total_tokens=0,
             )
 
@@ -195,8 +215,31 @@ class BudgetedRetriever:
             task_facts=task_facts,
             beliefs=beliefs,
             recent_conversation=recent_conversation,
+            open_tasks=open_tasks,
             total_tokens=total_tokens,
         )
+
+    def _retrieve_tasks(
+        self,
+        user_key: str,
+        limit: int,
+        max_chars: int,
+    ) -> Tuple[List[Dict[str, Any]], int]:
+        """Retrieve open tasks/goals, highest priority first, within budget."""
+        if self.task_lane is None or limit <= 0:
+            return [], 0
+
+        tasks = []
+        total_chars = 0
+        for task in self.task_lane.list_open(user_key, limit=limit):
+            if len(tasks) >= limit:
+                break
+            content = task.content.strip()
+            if not content or len(content) + total_chars > max_chars:
+                continue
+            tasks.append(task.to_dict())
+            total_chars += len(content)
+        return tasks, total_chars
 
     def _retrieve_beliefs(
         self,

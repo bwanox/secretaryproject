@@ -33,6 +33,8 @@ from app.memory.models import (
     RetrievalBudget,
     SummaryMemory,
     SummaryType,
+    TaskMemory,
+    TaskStatus,
     UserState,
 )
 from app.memory.embeddings import (
@@ -48,6 +50,7 @@ from app.memory.lanes import (
     RawLane,
     StateLane,
     SummaryLane,
+    TaskLane,
 )
 from app.memory.retrieval import (
     BudgetedRetriever,
@@ -78,6 +81,8 @@ __all__ = [
     "RetrievalBudget",
     "SummaryMemory",
     "SummaryType",
+    "TaskMemory",
+    "TaskStatus",
     "UserState",
     # Embeddings
     "EmbeddingProvider",
@@ -90,6 +95,7 @@ __all__ = [
     "FactLane",
     "RawLane",
     "SummaryLane",
+    "TaskLane",
     # Retrieval
     "BudgetedRetriever",
     "ContextBuilder",
@@ -132,7 +138,8 @@ class MemorySystem:
         self.summary_lane = SummaryLane()
         self.belief_lane = BeliefLane()
         self.state_lane = StateLane()
-        
+        self.task_lane = TaskLane()
+
         # Initialize retriever
         self.retriever = BudgetedRetriever(
             raw_lane=self.raw_lane,
@@ -140,6 +147,7 @@ class MemorySystem:
             summary_lane=self.summary_lane,
             belief_lane=self.belief_lane,
             state_lane=self.state_lane,
+            task_lane=self.task_lane,
             budget=budget,
         )
         
@@ -203,7 +211,31 @@ class MemorySystem:
             importance=importance,
             expires_at=expires_at,
         )
-    
+
+    def add_task(
+        self,
+        content: str,
+        due_at=None,
+        priority: int = 0,
+    ) -> TaskMemory:
+        """Add an open task/goal to the task lane."""
+        task = TaskMemory(
+            user_key=self.user_key,
+            content=content,
+            due_at=due_at,
+            priority=priority,
+        )
+        self.task_lane.store(task)
+        return task
+
+    def complete_task(self, task_id: str) -> bool:
+        """Mark a task done. Returns False if the task wasn't found."""
+        return self.task_lane.mark_done(self.user_key, task_id)
+
+    def list_open_tasks(self, limit: int = 20) -> list[TaskMemory]:
+        """List open tasks for this user."""
+        return self.task_lane.list_open(self.user_key, limit=limit)
+
     def get_context_for_prompt(
         self,
         query: str,

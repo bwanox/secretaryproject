@@ -24,6 +24,8 @@ from app.memory.models import (
     RawMemory,
     SummaryMemory,
     SummaryType,
+    TaskMemory,
+    TaskStatus,
     UserState,
 )
 from app.memory.embeddings import get_embedding_provider
@@ -840,3 +842,76 @@ class BeliefLane(BaseLane):
             beliefs.append(belief)
             
         return beliefs
+
+
+class TaskLane(BaseLane):
+    """
+    Task lane: stores tracked, in-progress goals/reminders/follow-ups.
+    """
+
+    def __init__(self, collection_name: Optional[str] = None) -> None:
+        super().__init__(MemoryLane.TASK, collection_name)
+
+    def store(self, task: TaskMemory) -> str:
+        """Store or update a task. Returns the task ID."""
+        try:
+            self._ensure_collection()
+            vector = self._embed(task.content)
+            payload = task.to_dict()
+            point_id = self._point_id(task.user_key, task.id)
+            point = qmodels.PointStruct(id=point_id, vector=vector, payload=payload)
+            self._get_client().upsert(collection_name=self.collection_name, points=[point])
+        except Exception:
+            logger.warning("TaskLane.store failed (Qdrant unavailable?); task not persisted", exc_info=True)
+        return task.id
+
+    def list_open(self, user_key: str, limit: int = 20) -> List[TaskMemory]:
+        """List open tasks for a user, highest priority and soonest due first."""
+        try:
+            self._ensure_collection()
+            filter_cond = qmodels.Filter(
+                must=[
+                    qmodels.FieldCondition(key="user_key", match=qmodels.MatchValue(value=user_key)),
+                    qmodels.FieldCondition(key="status", match=qmodels.MatchValue(value=TaskStatus.OPEN.value)),
+                ]
+            )
+            results = self._get_client().scroll(
+                collection_name=self.collection_name,
+                scroll_filter=filter_cond,
+                limit=limit,
+                with_payload=True,
+            )
+            tasks = [TaskMemory.from_dict(dict(point.payload or {})) for point in results[0]]
+            tasks.sort(key=lambda t: (-t.priority, t.due_at or datetime.max))
+            return tasks[:limit]
+        except Exception:
+            logger.warning("TaskLane.list_open failed (Qdrant unavailable?); returning no tasks", exc_info=True)
+            return []
+
+    def mark_done(self, user_key: str, task_id: str) -> bool:
+        """Mark a task done by ID. Returns False if the task wasn't found or couldn't be updated."""
+        return self._complete(user_key, task_id, cancelled=False)
+
+    def mark_cancelled(self, user_key: str, task_id: str) -> bool:
+        """Mark a task cancelled by ID. Returns False if the task wasn't found or couldn't be updated."""
+        return self._complete(user_key, task_id, cancelled=True)
+
+    def _complete(self, user_key: str, task_id: str, cancelled: bool) -> bool:
+        try:
+            self._ensure_collection()
+            point_id = self._point_id(user_key, task_id)
+            points = self._get_client().retrieve(
+                collection_name=self.collection_name, ids=[point_id], with_payload=True
+            )
+            if not points:
+                return False
+            task = TaskMemory.from_dict(dict(points[0].payload or {}))
+            if cancelled:
+                task.mark_cancelled()
+            else:
+                task.mark_done()
+            self.store(task)
+            return True
+        except Exception:
+            logger.warning("TaskLane._complete failed (Qdrant unavailable?)", exc_info=True)
+            return False
