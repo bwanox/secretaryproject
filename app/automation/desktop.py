@@ -170,7 +170,7 @@ class DesktopAppService:
             system_name = platform.system()
             if system_name == "Darwin":
                 script = f'tell application "{clean_app}" to quit'
-                subprocess.run(["osascript", "-e", script], check=True)
+                subprocess.run(["osascript", "-e", script], check=True, timeout=10)
             elif system_name == "Windows":
                 subprocess.run(["taskkill", "/IM", f"{clean_app}.exe", "/F"], check=True)
             else:
@@ -241,7 +241,7 @@ class DesktopFileService:
                     self.open_application("Safari")
                     time.sleep(0.5)
                     # Open new window if requested or just use current
-                    subprocess.run(["osascript", "-e", 'tell application "Safari" to make new document'], check=False)
+                    subprocess.run(["osascript", "-e", 'tell application "Safari" to make new document'], check=False, timeout=10)
                     self.open_url(url)
                     return f"Performed Safari search for: {clean_query}"
                 
@@ -439,6 +439,7 @@ class DesktopMediaService:
                     capture_output=True,
                     text=True,
                     check=True,
+                    timeout=10,
                 )
                 current = int(result.stdout.strip() or "50")
             except Exception:
@@ -456,7 +457,7 @@ class DesktopMediaService:
                     return "Error: level must be an integer."
             target = max(0, min(100, target))
             script = f"set volume output volume {target}"
-            subprocess.run(["osascript", "-e", script], check=True)
+            subprocess.run(["osascript", "-e", script], check=True, timeout=10)
             return f"Set volume to {target}"
         except Exception as e:
             return f"Error setting volume: {e}"
@@ -2968,7 +2969,7 @@ class DesktopController:
                 )
             else:
                 script = f'tell application "Reminders" to make new reminder with properties {{name:"{esc_name}"}}'
-            r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+            r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=10)
             if r.returncode == 0:
                 if recurring_daily or recurring_weekly:
                     return "Reminder created (non-recurring: Shortcuts unavailable)."
@@ -3063,7 +3064,7 @@ class DesktopController:
                         lines.append(f'tell theEvent to make new display alarm at end of display alarms with properties {{trigger interval:{alert_seconds}}}')
                     lines.append('end tell')
                     script = "\n".join(lines)
-                    r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+                    r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=10)
                     if r.returncode == 0:
                         created += 1
                     else:
@@ -3105,7 +3106,7 @@ class DesktopController:
                     f'make new event at end of events of cal with properties {{summary:"{esc_summary}", start date:(current date) + 900, end date:(current date) + 4500}}\n'
                     "end tell"
                 )
-            r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+            r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=10)
             if r.returncode == 0:
                 if recurring_daily or target_weekday is not None:
                     return "Calendar recurring event created."
