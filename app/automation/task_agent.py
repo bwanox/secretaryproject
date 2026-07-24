@@ -4862,7 +4862,7 @@ class TaskAgent:
             Raw LLM text response.
         """
         if screenshot_b64:
-            # Try multimodal call via AssistantHandler (if available at runtime)
+            # Try multimodal call via VisionPayloadBuilder (if available at runtime)
             try:
                 from app.core.vision_payload import VisionPayloadBuilder
                 _payload = VisionPayloadBuilder.from_b64(screenshot_b64, prompt, "image/png")
