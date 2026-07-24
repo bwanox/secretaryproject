@@ -19,7 +19,6 @@ Planner
 """
 
 from app.context.manager import ContextManager
-from app.context.controller import ContextController, ContextSection
 from app.context.fetchers import (
     TemporalContextFetcher,
     CalendarContextFetcher,
@@ -36,8 +35,6 @@ from app.context.models import (
 
 __all__ = [
     "ContextManager",
-    "ContextController",
-    "ContextSection",
     "TemporalContextFetcher",
     "CalendarContextFetcher", 
     "FileContextFetcher",
