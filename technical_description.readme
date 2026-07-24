@@ -154,8 +154,7 @@ The React app:
 
 - **Key files**:
   - `app/gui/secretary_service.py` – core service orchestration.
-  - `app/gui/secretary_bridge.py` – Electron–Python bridge, server / IPC adapter.
-  - `app/gui/secretary_control_panel.py` – backend control panel interface, settings orchestration.
+  - `app/gui/secretary_bridge.py` – Electron–Python bridge, server / IPC adapter, and the actual entry point the shipped Electron app launches (`spawn(..., ["-m", "app.gui.secretary_bridge"])` in `desktop/electron/main.cjs`).
 
 Responsibilities:
 - Provide **entry points** for GUI commands (e.g. “run this prompt”, “trigger this automation action”, “change persona mode”).
@@ -712,8 +711,7 @@ Key environment variables (see `.env.example` & `README.md`):
 
 - `app/gui/`
   - `secretary_service.py` – main service orchestrator.
-  - `secretary_bridge.py` – IPC bridge with Electron.
-  - `secretary_control_panel.py` – backend for UI control panel.
+  - `secretary_bridge.py` – IPC bridge with Electron; the live GUI entry point.
   - `routing/` – classifier, decision engine, capability engine.
 - `app/automation/`
   - Desktop/browser automation, TaskAgent, wait conditions, procedures, fallback, registry, governor, telemetry, screen_state.

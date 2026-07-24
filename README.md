@@ -257,8 +257,7 @@ secretaryproject/
 │   │   └── telemetry.py         # Usage tracking
 │   ├── gui/                     # GUI backend
 │   │   ├── secretary_service.py # Main service layer
-│   │   ├── secretary_bridge.py  # Electron bridge
-│   │   ├── secretary_control_panel.py # Control panel interface
+│   │   ├── secretary_bridge.py  # Electron bridge (the live GUI entry point)
 │   │   └── routing/            # Intent routing
 │   │       ├── classifier.py    # LLM intent classification
 │   │       ├── decision_engine.py # Route decisions
@@ -303,8 +302,6 @@ secretaryproject/
 │   └── migrations/             # Database migrations
 ├── docs/                        # Documentation
 │   ├── ELECTRON_GUI_README.md  # Electron GUI migration guide
-│   ├── GUI_DESIGN.md           # GUI design reference
-│   ├── GUI_README.md           # Legacy Tkinter GUI docs
 │   └── generate_report.py      # Report generation
 ├── tests/                       # Test files
 │   └── stress_test.py          # Performance testing
