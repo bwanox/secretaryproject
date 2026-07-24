@@ -252,7 +252,16 @@ Configurable via environment variables, e.g.:
 - `MEMORY_BUDGET_IDENTITY`
 - `MEMORY_BUDGET_FACTS`
 - `MEMORY_BUDGET_CONVERSATION`
+- `MEMORY_BUDGET_TASKS`
 - `MEMORY_BUDGET_MAX_CHARS`
+
+#### 5.2.3 Task Lane
+
+A sixth `MemoryLane` value (`TASK`), added alongside Raw/Fact/Summary/Belief/State: tracks open tasks/goals/follow-ups across sessions, something the other lanes have no notion of. `TaskLane(BaseLane)` in `lanes.py` follows the `FactLane`/`StateLane` template (`store`, `list_open`, `mark_done`, `mark_cancelled`); `TaskMemory` in `models.py` follows `FactMemory`'s shape (content, status, priority, due_at, completed_at, source_refs). Retrieved into `RetrievedContext.open_tasks` by `BudgetedRetriever._retrieve_tasks`, budgeted the same way as the other lanes (`RetrievalBudget.open_tasks`, default 3). `MemorySystem` exposes `add_task`/`complete_task`/`list_open_tasks`.
+
+#### 5.2.4 Reliability: Timeouts and Graceful Degradation
+
+`get_qdrant_client()` (`vector_store.py`) and `create_db_engine()` (`database.py`) previously had no timeout configured at all — unlike the Ollama HTTP calls, which set one everywhere. Verifying this live surfaced something more serious than a missing timeout: `BaseLane._ensure_collection()` held `self._lock` (a plain, non-reentrant `threading.Lock`) while calling `_get_client()`, which also acquired the same lock on first use — an unconditional self-deadlock on the very first call to *any* lane, independent of whether Qdrant was even reachable. Fixed by switching to `RLock`. With that fixed, `QDRANT_TIMEOUT_SECONDS`/`POSTGRES_CONNECT_TIMEOUT_SECONDS` (both default 5) bound how long a dead backing service can block a request, and `RawLane.store`, `TaskLane`'s methods, and `BudgetedRetriever.retrieve` catch connection failures and degrade (log + return empty/skip) rather than propagating into the caller.
 
 
 6. Persona Engine
@@ -336,6 +345,15 @@ This context is passed to:
 - **Single-command planner** (legacy automation).
 - **Workaround planner** (smart fallback engine).
 - **TaskAgent observe–act loop** (rich agentic automation).
+
+### 7.3 Proactive Infrastructure (no trigger heuristics yet)
+
+`PerceptionManager.current_context` (`manager.py`) was continuously updated but had zero consumers — `get_live_context()` had no callers anywhere. Two primitives now exist, deliberately with no trigger logic wired to them:
+
+- `PerceptionManager` optionally takes an `event_bus` and publishes `PERCEPTION_CONTEXT_CHANGED` from `_on_screen`/`_on_audio` — but only when the context actually changes, not on every ~1s poll tick.
+- `app/core/notifications.py`: `Notifier.notify_user(message, channel, level)`, rate-limited via a simple cooldown, publishes `USER_NOTIFICATION` on the event bus so it reaches the GUI through the same generic event relay other event types already use.
+
+Nothing calls `notify_user()` yet. Deciding *when* to notify (a calendar-aware reminder, a flagged-app watcher, etc.) is future work — this only provides the rate-limited plumbing for whatever decides to use it.
 
 
 8. Automation Layer
@@ -627,6 +645,22 @@ When a primary automation action fails, the **Smart Fallback Engine**:
 Config:
 - `SMART_FALLBACK_ENABLED` – global enable/disable.
 - `SECRETARY_VISION_ENABLED` – must be true for AI vision-based strategies.
+
+### 10.1 Hazard Gating on LLM-Generated Recovery Commands
+
+- **File**: `app/automation/safety.py` (shared with `dispatcher.py`)
+
+Prior to this, `ActionDispatcher._hazard_check` scanned for dangerous text only on the *primary* action — before smart-fallback ever ran. The `terminal`, `applescript`, and `url_scheme` strategies in `SmartFallbackEngine` execute commands taken directly from the LLM's JSON recovery plan, with no hazard or governor check of their own.
+
+- `is_dangerous_text()` / `path_allowed()` in `safety.py` are the single source of truth for the keyword/path checks, used by both `dispatcher._hazard_check` and `SmartFallbackEngine._check_hazard_gate`.
+- `SmartFallbackEngine` takes an optional `governor` (set via `set_governor()`, same DI pattern as `set_desktop_controller`/`set_llm_generator`). Before executing an `applescript`/`url_scheme`/`terminal` step (in both `_execute_llm_plan_step` and `_try_llm_reasoning`), a flagged command requires `governor.ask_permission_strict()`; with no governor available, it fails closed (blocked, not allowed).
+- Static, non-LLM-controlled AppleScript templates (play/pause music, etc.) are intentionally left ungated — they're fixed strings, not attacker/LLM-influenceable text.
+
+### 10.2 New Native Actions: Notes, Mail, Messages
+
+- **File**: `app/automation/desktop.py` — `DesktopController._run_applescript()` (shared helper, mirrors the one in `smart_fallback.py`), `create_note`, `create_email_draft`, `send_email`, `send_imessage`.
+
+`send_email`/`send_imessage` are registered in `registry.py` at risk `0.55` — deliberately *below* `get_threshold()`'s default of `0.6`. There are two independent gates in `dispatcher.dispatch()`: `_hazard_check`'s severe/moderate path (which prompts the user and can be approved), and a separate risk-threshold policy check (`risk > threshold and sensitive_hits`) that auto-denies with **no approval path at all**. `_hazard_check` treats `send_email`/`send_imessage` as unconditionally severe, so every call requires `ask_permission_strict()` — that's the real, working gate. Registering them above the risk threshold would have hit the second, unconditional auto-deny instead, making the actions permanently unusable rather than properly gated.
 
 
 11. Privacy & Identity
