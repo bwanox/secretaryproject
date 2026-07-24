@@ -4864,7 +4864,7 @@ class TaskAgent:
         if screenshot_b64:
             # Try multimodal call via AssistantHandler (if available at runtime)
             try:
-                from app.core.assistant_handler import VisionPayloadBuilder
+                from app.core.vision_payload import VisionPayloadBuilder
                 _payload = VisionPayloadBuilder.from_b64(screenshot_b64, prompt, "image/png")
                 # _payload is available for cloud LLM injection; for now we annotate the prompt
                 augmented = f"[Vision context attached — screenshot embedded]\n{prompt}"
