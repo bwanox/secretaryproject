@@ -6688,15 +6688,31 @@ class SecretaryService:
         _release_task_agent_goal(payload)
         return payload
 
+    _VERBOSITY_DOWN_PHRASES = (
+        "be concise", "short answer", "brief", "keep it short", "keep it brief",
+        "make it short", "short and to the point", "less verbose", "to the point",
+        "quick answer", "cut to the chase", "in a nutshell", "shorter", "no fluff",
+        "just the summary", "tl;dr", "one sentence", "in a sentence",
+    )
+    _VERBOSITY_UP_PHRASES = (
+        "explain", "detailed", "elaborate", "why", "in depth", "more detail",
+        "more details", "go deeper", "thorough", "walk me through", "step by step",
+        "in detail", "expand on",
+    )
+    _RISK_TOLERANCE_DOWN_PHRASES = (
+        "careful", "confirm", "ask before", "double check", "double-check",
+        "make sure", "check with me first", "don't do anything risky",
+    )
+
     def _adapt_persona_from_prompt(self, prompt: str, response: str, source: str) -> None:
         lowered = (prompt or "").lower()
-        if any(k in lowered for k in ("be concise", "short answer", "brief")):
+        if any(k in lowered for k in self._VERBOSITY_DOWN_PHRASES):
             self._apply_persona_signal("verbosity", -0.05, confidence=0.95)
-        if any(k in lowered for k in ("explain", "detailed", "elaborate", "why")):
+        if any(k in lowered for k in self._VERBOSITY_UP_PHRASES):
             self._apply_persona_signal("verbosity", +0.05, confidence=0.95)
         if source == "voice":
             self._apply_persona_signal("tone", +0.02, confidence=0.8)
-        if any(k in lowered for k in ("careful", "confirm", "ask before")):
+        if any(k in lowered for k in self._RISK_TOLERANCE_DOWN_PHRASES):
             self._apply_persona_signal("risk_tolerance", -0.05, confidence=0.95)
 
     @staticmethod

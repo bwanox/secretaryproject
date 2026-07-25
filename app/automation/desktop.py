@@ -87,6 +87,38 @@ class DesktopInputService:
             return f"Error pressing hotkey {keys}: {e}"
 
 
+_BROWSER_KEYS = ("arc", "chrome", "google chrome", "firefox", "brave", "brave browser", "safari", "edge", "microsoft edge", "opera")
+_BROWSER_FALLBACK_ORDER = ("safari", "google chrome", "firefox", "brave browser", "microsoft edge", "opera", "arc")
+
+
+def _is_app_installed(application: str) -> bool:
+    try:
+        result = subprocess.run(["open", "-Ra", application], capture_output=True, timeout=5)
+        return result.returncode == 0
+    except Exception:
+        return False
+
+
+def _fallback_installed_browser(requested: str) -> Optional[str]:
+    # Called only once the requested browser has already failed to resolve
+    # (see open_application below), so an installed-browser substitute keeps
+    # a "search the web" / "open a browser" request working instead of
+    # failing outright or triggering a slow LLM re-plan/retry loop.
+    try:
+        from app.automation.app_catalog import installed_apps_map
+
+        apps = installed_apps_map()
+    except Exception:
+        apps = {}
+    requested_key = re.sub(r"[^a-z0-9]+", " ", (requested or "").strip().lower()).strip()
+    for key in _BROWSER_FALLBACK_ORDER:
+        if key == requested_key:
+            continue
+        if key in apps:
+            return apps[key]
+    return None
+
+
 class DesktopAppService:
     def __init__(self, host: Any) -> None:
         self._host = host
@@ -97,7 +129,14 @@ class DesktopAppService:
         try:
             system_name = platform.system()
             if system_name == "Darwin":
-                subprocess.run(["open", "-a", application], check=True)
+                target = application
+                normalized = re.sub(r"[^a-z0-9]+", " ", application.strip().lower()).strip()
+                if normalized in _BROWSER_KEYS and not _is_app_installed(target):
+                    fallback = _fallback_installed_browser(target)
+                    if fallback:
+                        target = fallback
+                subprocess.run(["open", "-a", target], check=True)
+                application = target
                 try:
                     activate_script = f'tell application "{application}" to activate'
                     subprocess.run(

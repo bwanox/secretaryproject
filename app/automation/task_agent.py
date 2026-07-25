@@ -45,6 +45,12 @@ except Exception:
     resolve_app_name = None
 
 try:
+    from app.automation.desktop import _is_app_installed, _fallback_installed_browser
+except Exception:
+    _is_app_installed = None
+    _fallback_installed_browser = None
+
+try:
     from app.automation.app_workflows import (
         lookup_workflow,
         get_macos_knowledge,
@@ -3152,18 +3158,40 @@ class TaskAgent:
             "youtube": "YouTube",
         }
 
+        canonical = None
         if normalized in alias_map:
-            return alias_map[normalized]
+            canonical = alias_map[normalized]
+        else:
+            for token, mapped in alias_map.items():
+                if token in normalized:
+                    canonical = mapped
+                    break
+            if canonical is None:
+                close = difflib.get_close_matches(normalized, list(alias_map.keys()), n=1, cutoff=0.72)
+                if close:
+                    canonical = alias_map[close[0]]
 
-        for token, canonical in alias_map.items():
-            if token in normalized:
-                return canonical
+        if canonical is None:
+            return raw
 
-        close = difflib.get_close_matches(normalized, list(alias_map.keys()), n=1, cutoff=0.72)
-        if close:
-            return alias_map[close[0]]
+        # Substitute an installed browser here (rather than only at execution
+        # time) so _app_names_equivalent's actual-vs-expected comparison below
+        # canonicalizes both sides to the SAME substituted name. Otherwise a
+        # plan step targeting an uninstalled browser (e.g. "Arc" when only
+        # Safari/Chrome are present) keeps "succeeding" at open time but
+        # failing verification against the original name, and the agent loop
+        # retries the identical step until it exhausts its iteration budget.
+        _BROWSER_CANONICAL_NAMES = ("Safari", "Google Chrome", "Firefox", "Arc", "Brave Browser")
+        if (
+            canonical in _BROWSER_CANONICAL_NAMES
+            and _is_app_installed is not None
+            and not _is_app_installed(canonical)
+        ):
+            fallback = _fallback_installed_browser(canonical) if _fallback_installed_browser else None
+            if fallback:
+                return fallback
 
-        return raw
+        return canonical
 
     @classmethod
     def _app_names_equivalent(cls, actual: str, expected: str) -> bool:
