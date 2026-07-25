@@ -376,7 +376,7 @@ CRITICAL RULES — READ CAREFULLY:
 6. ONLY use open_url or safari.open_url if you are already inside a browser and need to navigate to a SPECIFIC website URL mentioned by the user.
 7. If the user says "open safari" or "start chrome", use open_app.
 8. LOOK at the screen state carefully — what app is active? What text is visible?
-9. Prefer deterministic browser anchors/selectors over fuzzy labels. Use browser.click_selector when a stable selector is available; otherwise use click_text with exact visible text.
+9. browser.* actions (browser.click_selector, browser.click_text, browser.fill_field, browser.press_key, open_page) control a SEPARATE, hidden, Chrome-only automation browser window — NOT the real Safari/Chrome window you opened with open_app and that the user actually sees. They will silently do nothing useful there, and cannot work at all in Safari. To interact with the real, visible browser window (the normal case — including any goal that just says "search the web" or "open a browser"), use the visual/keyboard actions instead: click_text, click_at, type_text, press_hotkey, press_key, scroll. Only use browser.* when the goal explicitly asks for background/headless scraping (browser.scrape, skill.research_web, skill.web_search) rather than interacting with what's on screen.
 10. After every action, the next iteration shows you the updated screen — READ IT.
 11. If the screen didn't change after an action, try a DIFFERENT approach — DO NOT repeat the same action with the same parameters.
 12. If the goal is already achieved (based on screen state), return done immediately.
@@ -3107,7 +3107,7 @@ class TaskAgent:
             if before_context:
                 g = before_context
 
-        for marker in ("### temporal", "### conversation", "### file"):
+        for marker in ("### temporal", "### conversation", "### file", "### hard constraints"):
             idx = g.lower().find(marker)
             if idx > 0:
                 g = g[:idx].strip()
@@ -3785,6 +3785,33 @@ class TaskAgent:
             out.pop(k, None)
         return out
 
+    def _clamp_action_to_address_bar_goal(self, parsed: Dict[str, Any], goal: str) -> Dict[str, Any]:
+        """
+        When the goal is clearly "focus/click the browser address bar", force
+        the real OS shortcut (Cmd+L) instead of trusting the model's own tool
+        choice. browser.click_selector/browser.click_text operate on a
+        separate, hidden, Chrome-only Playwright browser -- never the real
+        Safari/Chrome window the user sees -- and click_at/click_icon/
+        click_text guesses at the address bar's on-screen position are
+        unreliable. This makes the goal work identically on Safari and
+        Chrome since it's a real keyboard shortcut on the visible window.
+        """
+        goal_stem = self._goal_stem_for_lock(goal).lower()
+        if not any(k in goal_stem for k in ("address bar", "search bar", "url bar", "location bar")):
+            return parsed
+        action = str(parsed.get("action", "")).strip().lower()
+        if action == "press_hotkey":
+            keys = [str(k).strip().lower() for k in (parsed.get("keys") or [])]
+            if "command" in keys and "l" in keys:
+                return parsed
+        wrong_tools = (
+            "browser.click_selector", "browser.click_text", "browser.fill_field",
+            "click_at", "click_icon", "click_text",
+        )
+        if action in wrong_tools:
+            return {"action": "press_hotkey", "keys": ["command", "l"]}
+        return parsed
+
     @staticmethod
     def _screen_change_confidence(prev: ScreenState, new: ScreenState) -> float:
         prev_set = set(prev.visible_text or [])
@@ -4454,6 +4481,7 @@ class TaskAgent:
             except Exception:
                 pass
             parsed_action = self._clamp_action_to_app_lock(parsed_action, goal)
+            parsed_action = self._clamp_action_to_address_bar_goal(parsed_action, goal)
             if self._is_low_signal_click_target(parsed_action, state):
                 reconsidered = self._request_reconsideration(
                     "The proposed click target is a generic placeholder and is not visible. Pick a concrete, visible target.",
@@ -4479,7 +4507,17 @@ class TaskAgent:
                         for k in ("open ", "launch ", "start ", "locate ", "find ", "switch to ")
                     )
                     current_app = (state.app_name or "").strip()
-                    if (
+                    if any(
+                        k in goal_stem
+                        for k in ("address bar", "search bar", "url bar", "location bar")
+                    ):
+                        # Deterministic recovery for browser-navigation goals:
+                        # works on Safari and Chrome alike since it's a real OS
+                        # keyboard shortcut on the visible window, not a
+                        # browser.* (Playwright/Chrome-only, separate hidden
+                        # browser) action.
+                        parsed_action = {"action": "press_hotkey", "keys": ["command", "l"]}
+                    elif (
                         wants_open_app
                         and self._target_app_lock
                         and current_app
