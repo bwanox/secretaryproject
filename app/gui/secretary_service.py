@@ -1237,7 +1237,9 @@ class SecretaryService:
             response = ""
             for chunk in self.local_llm.generate_response(extract_prompt, system_context="You are a trait extraction engine. Be concise and canonical.", format="json"):
                 response += chunk
-            
+                if len(response) > 1500:
+                    break
+
             json_match = re.search(r"\[.*\]", response, re.DOTALL)
             if json_match:
                 data = json.loads(json_match.group(0))
@@ -3270,7 +3272,9 @@ class SecretaryService:
                 system_context=system_prompt,
             ):
                 analysis_json += chunk
-            
+                if len(analysis_json) > 1500:
+                    break
+
             # 3. Parse and store
             json_match = re.search(r"\{.*\}", analysis_json, re.DOTALL)
             if json_match:
@@ -4010,7 +4014,9 @@ class SecretaryService:
                 system_context=system_prompt,
             ):
                 frame_json += chunk
-            
+                if len(frame_json) > 1500:
+                    break
+
             json_match = re.search(r"\{.*\}", frame_json, re.DOTALL)
             if json_match:
                 frame = json.loads(json_match.group(0))
@@ -5660,11 +5666,13 @@ class SecretaryService:
         prompt: str,
         agent: Optional[Dict[str, Any]] = None,
         approved_plan_actions: Optional[List[Dict[str, Any]]] = None,
+        allow_decomposition: bool = True,
     ) -> Dict[str, Any]:
         return self._automation_service.run_automation_from_prompt(
             prompt=prompt,
             agent=agent,
             approved_plan_actions=approved_plan_actions,
+            allow_decomposition=allow_decomposition,
         )
 
     def set_automation_policy(self, approval_mode: Optional[str] = None, risk_threshold: Optional[float] = None) -> Dict[str, Any]:
@@ -7453,11 +7461,18 @@ class AgentManager:
         if cancel_event is not None:
             agent_payload["__cancel_event"] = cancel_event
             
-        # Execute automation
+        # Execute automation. A subtask produced by goal decomposition
+        # (origin == "decomposition") must not be decomposed again: its own
+        # description often reads as "complex" by is_complex_task, and this
+        # call always appends fresh guardrails text that makes it look even
+        # more complex — so without allow_decomposition=False here, each
+        # subtask recursively re-decomposes into smaller, increasingly
+        # incoherent subtasks with no depth limit instead of ever executing.
         result = self._service.run_automation_from_prompt(
             prompt=full_prompt,
             agent=agent_payload,
             approved_plan_actions=approved_plan_actions,
+            allow_decomposition=(origin != "decomposition"),
         )
         
         # 4. Advanced Evaluation Metrics + Confidence
@@ -7470,8 +7485,15 @@ class AgentManager:
 
         try:
             with self._lock:
-                # RE-FETCH actual agent to merge results safely
-                actual_agent = self.get(agent_id)
+                # RE-FETCH actual agent to merge results safely. Must read
+                # self._agents directly, not via self.get() -- that method
+                # acquires this same non-reentrant lock itself, which would
+                # deadlock this thread against itself on every single
+                # run_agent call (this was the real root cause behind the
+                # apparent agent_run_pipeline hang/cascading lockup found
+                # earlier: every completed run_agent call, sync or async,
+                # permanently locked out all other AgentManager operations).
+                actual_agent = self._agents.get(str(agent_id))
                 if not actual_agent: return result
                 
                 # Merge logic: Append to console and memories safely
@@ -7656,9 +7678,17 @@ class AgentManager:
         llm_metrics = {"quality_score": 0.7, "coherence": 0.7, "completeness": 0.7, "confidence_score": 0.7}
         try:
             eval_response = ""
+            # Ollama's client timeout is a per-read timeout, not a total
+            # request cap, so a slow/rambling generation can stream tokens
+            # indefinitely without ever tripping it. Every other
+            # generate_response() call site in this codebase caps the
+            # accumulated length; this one didn't, which let a single
+            # post-subtask quality evaluation stall a whole automation run.
             for chunk in self._service.ollama.generate_response(eval_prompt):
                 eval_response += chunk
-            
+                if len(eval_response) > 800:
+                    break
+
             match = re.search(r"\{.*\}", eval_response, re.DOTALL)
             if match:
                 llm_metrics = json.loads(match.group(0))
@@ -7721,7 +7751,9 @@ class AgentManager:
             synth_response = ""
             for chunk in self._service.ollama.generate_response(synth_prompt):
                 synth_response += chunk
-                
+                if len(synth_response) > 3000:
+                    break
+
             match = re.search(r"\{.*\}", synth_response, re.DOTALL)
             if match:
                 data = json.loads(match.group(0))

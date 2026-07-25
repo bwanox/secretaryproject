@@ -503,6 +503,7 @@ class AutomationService:
         prompt: str,
         agent: Optional[Dict[str, Any]] = None,
         approved_plan_actions: Optional[List[Dict[str, Any]]] = None,
+        allow_decomposition: bool = True,
     ) -> Dict[str, Any]:
         h = self._host
         _complex = bool(TASK_AGENT_AVAILABLE and (agent is not None or (is_complex_task(prompt) if is_complex_task is not None else False)))
@@ -551,7 +552,7 @@ class AutomationService:
                     "source": "procedure_replay",
                 }
                 return payload
-        if _complex:
+        if _complex and allow_decomposition:
             try:
                 steps = h._decompose_goal_to_subtasks(prompt)
             except Exception:
