@@ -5185,6 +5185,13 @@ class SecretaryService:
     def _get_dispatcher(self) -> ActionDispatcher:
         return self._automation_service._get_dispatcher()
 
+    @property
+    def _svc(self) -> "SecretaryService":
+        # Mirrors AgentManager._svc so methods shared between the two classes
+        # via _SECRETARY_AGENTMANAGER_COMPAT_METHODS resolve SecretaryService
+        # state correctly no matter which class's instance calls them.
+        return self
+
     def run_automation(self, action_name: str, command: Dict[str, Any], agent: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         return self._automation_service.run_automation(action_name=action_name, command=command, agent=agent)
 
@@ -7304,6 +7311,17 @@ class AgentManager:
         home = os.path.expanduser("~")
         self._store_path = os.path.join(home, ".secretary_agents.json")
 
+    @property
+    def _svc(self) -> "SecretaryService":
+        # Several methods below are shared between AgentManager and
+        # SecretaryService via _SECRETARY_AGENTMANAGER_COMPAT_METHODS at the
+        # bottom of this module, so they must resolve SecretaryService-only
+        # state (LLM clients, privacy/routing settings, etc.) through this
+        # indirection rather than a hardcoded self._service, since the same
+        # function body also runs with self bound to a SecretaryService
+        # instance (see SecretaryService._svc below).
+        return self._service
+
     def list(self) -> List[RuntimeAgent]:
         with self._lock:
             return list(self._agents.values())
@@ -8373,13 +8391,13 @@ class AgentManager:
             llm = self._pick_assistant_llm(goal, system_context=system_context)
             prompt_text = goal
             llm_system_context = system_context
-            if llm is self.cloud_llm:
+            if llm is self._svc.cloud_llm:
                 cloud_payload = self._prepare_cloud_payload(goal, system_context, None)
                 if cloud_payload:
                     prompt_text = str(cloud_payload.get("prompt") or "").strip() or goal
                     llm_system_context = cloud_payload.get("system_context")
                 else:
-                    llm = self.local_llm
+                    llm = self._svc.local_llm
             response_text = llm.generate_text(prompt=prompt_text, system_context=llm_system_context)
             
             # Use existing parser to find JSON in response
@@ -8404,7 +8422,7 @@ class AgentManager:
     def _analyze_past_performance(self, goal: str) -> Optional[str]:
         """Analyzes past runs to find patterns of failure or success for similar goals."""
         insights = []
-        agents = self._agent_manager.list()
+        agents = self.list()
         for a in agents:
             # Check short-term memory for low-quality scores on similar goals
             failures = [m for m in a.short_term_memory if m.get("metrics", {}).get("quality_score", 1.0) < 0.5]
@@ -8414,7 +8432,7 @@ class AgentManager:
         return " | ".join(insights) if insights else None
 
     def _smart_builder_system_context(self) -> str:
-        agents = [a.to_dict() for a in self._agent_manager.list()]
+        agents = [a.to_dict() for a in self.list()]
         agent_info = "\n".join([f"- ID: {a['id']}, Name: {a['name']}, Goal: {a['goal']}" for a in agents])
         return (
             "You are a workflow architect for an AI agent system.\n"
@@ -8507,7 +8525,7 @@ class AgentManager:
                 elif cond == "llm_eval":
                     # Smart LLM-based evaluation of the result
                     eval_prompt = f"Evaluate if the following text satisfies this condition: '{val}'\nText: {last_result}\nRespond with ONLY 'YES' or 'NO'."
-                    eval_res = self.ollama.generate_response(eval_prompt)
+                    eval_res = self._svc.ollama.generate_response(eval_prompt)
                     if "YES" in eval_res.upper():
                         next_node_id = edge.get("to")
                         break
@@ -8519,7 +8537,92 @@ class AgentManager:
                 
         return {"success": True, "result": last_result, "executed_count": execution_count}
 
-    def run_pipeline(self, coordinator_id: str, agent_ids: List[str], goal: str, steps_config: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+    def run_pipeline(
+        self,
+        coordinator_id: str,
+        agent_ids: List[str],
+        goal: str,
+        steps_config: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        # Runs the (potentially multi-minute, multi-step) pipeline on a
+        # background thread and returns a run_id immediately, mirroring
+        # start_agent_run's async pattern above. A pipeline step calls
+        # run_agent synchronously per step, so without this wrapper the
+        # bridge request thread blocks for the full pipeline duration with
+        # no run_id to poll or cancel in the meantime.
+        run_id = uuid.uuid4().hex
+        cancel_event = threading.Event()
+
+        def worker() -> None:
+            try:
+                seq = self.next_event_seq(run_id)
+                self._svc._emit(
+                    "agent_pipeline_started",
+                    {
+                        "run_id": run_id,
+                        "coordinator_id": coordinator_id,
+                        "agent_ids": list(agent_ids or []),
+                        "goal": goal,
+                        "event_seq": seq,
+                        "event_type": "agent_pipeline_started",
+                    },
+                )
+            except Exception:
+                pass
+            try:
+                result = self._run_pipeline_sync(coordinator_id, agent_ids, goal, steps_config=steps_config)
+                canceled = bool(cancel_event.is_set())
+                try:
+                    seq = self.next_event_seq(run_id)
+                    self._svc._emit(
+                        "agent_pipeline_canceled" if canceled else "agent_pipeline_done",
+                        {
+                            "run_id": run_id,
+                            "coordinator_id": coordinator_id,
+                            "success": bool(result.get("success")) and (not canceled),
+                            "result": result.get("result"),
+                            "context": result.get("context"),
+                            "event_seq": seq,
+                            "event_type": "agent_pipeline_canceled" if canceled else "agent_pipeline_done",
+                        },
+                    )
+                except Exception:
+                    pass
+            except Exception as exc:
+                try:
+                    seq = self.next_event_seq(run_id)
+                    self._svc._emit(
+                        "agent_pipeline_done",
+                        {
+                            "run_id": run_id,
+                            "coordinator_id": coordinator_id,
+                            "success": False,
+                            "error": str(exc),
+                            "event_seq": seq,
+                            "event_type": "agent_pipeline_done",
+                        },
+                    )
+                except Exception:
+                    pass
+            finally:
+                with self._lock:
+                    self._active_runs.pop(run_id, None)
+                    self._run_threads.pop(run_id, None)
+
+        with self._lock:
+            self._active_runs[run_id] = {
+                "agent_id": coordinator_id,
+                "cancel_event": cancel_event,
+                "origin": "pipeline",
+                "event_seq": 0,
+            }
+        th = threading.Thread(target=worker, daemon=True)
+        th.start()
+        with self._lock:
+            self._run_threads[run_id] = th
+        return {"success": True, "run_id": run_id}
+
+    def _run_pipeline_sync(self, coordinator_id: str, agent_ids: List[str], goal: str, steps_config: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
         pipeline_context = {
             "overall_goal": goal,
             "steps": [],
@@ -8675,7 +8778,7 @@ class AgentManager:
         if not SCREEN_STATE_AVAILABLE or ScreenStateCapture is None:
             return ""
         try:
-            dispatcher = self._get_dispatcher()
+            dispatcher = self._svc._get_dispatcher()
             desktop_controller = getattr(dispatcher, "desktop", None)
             capture = ScreenStateCapture(
                 desktop_controller=desktop_controller,
@@ -8692,7 +8795,7 @@ class AgentManager:
             return ""
 
     def generate_automation_command(self, prompt: str) -> Dict[str, Any]:
-        return self._automation_service.generate_automation_command(prompt=prompt)
+        return self._svc._automation_service.generate_automation_command(prompt=prompt)
 
     def _generate_automation_workaround_sequence(self, prompt: str) -> Dict[str, Any]:
         clean_prompt = (prompt or "").strip()
@@ -8721,7 +8824,7 @@ class AgentManager:
             base_error = str(exc)
 
         try:
-            cloud_llm = self.cloud_llm
+            cloud_llm = self._svc.cloud_llm
             if cloud_llm.is_configured():
                 source = "cloud_workaround"
                 response_text = self._generate_workaround_sequence_from_cloud(cloud_llm, clean_prompt)
@@ -8775,12 +8878,12 @@ class AgentManager:
         template = {"pattern": pattern, "tool": tool, "action": action, "app_group": "app"}
         if tool == "open_app":
             template["application"] = ""
-        self.add_automation_template(template)
+        self._svc.add_automation_template(template)
 
     def _generate_automation_from_ollama(self, prompt: str) -> str:
         system_context = self._automation_llm_system_context()
         chunks: List[str] = []
-        for chunk in self.ollama.generate_response(prompt, system_context=system_context):
+        for chunk in self._svc.ollama.generate_response(prompt, system_context=system_context):
             chunks.append(chunk)
             if len("".join(chunks)) > 1200:
                 break
@@ -8789,7 +8892,7 @@ class AgentManager:
     def _generate_workaround_sequence_from_ollama(self, prompt: str) -> str:
         system_context = self._automation_workaround_system_context()
         chunks: List[str] = []
-        for chunk in self.ollama.generate_response(prompt, system_context=system_context):
+        for chunk in self._svc.ollama.generate_response(prompt, system_context=system_context):
             chunks.append(chunk)
             if len("".join(chunks)) > 2600:
                 break
@@ -8797,7 +8900,7 @@ class AgentManager:
 
     def _generate_workaround_sequence_from_cloud(self, client: AssistantLLM, prompt: str) -> str:
         system_context = self._automation_workaround_system_context()
-        if self._assistant_privacy_mode == "strict":
+        if self._svc._assistant_privacy_mode == "strict":
             return ""
         cloud_payload = self._prepare_cloud_payload(prompt, system_context, None)
         if not cloud_payload:
@@ -8872,7 +8975,7 @@ class AgentManager:
                 valid_commands.append(command)
                 continue
 
-            recovered = self._ai_workaround_for_command(command)
+            recovered = self._svc._ai_workaround_for_command(command)
             recovered_command = recovered.get("command") if isinstance(recovered, dict) else None
             if isinstance(recovered, dict) and recovered.get("success") and isinstance(recovered_command, dict):
                 ok2, _ = self._validate_automation_command(recovered_command)
@@ -8891,33 +8994,34 @@ class AgentManager:
     def _adapt_persona_from_prompt(self, prompt: str, response: str, source: str) -> None:
         lowered = (prompt or "").lower()
         if any(k in lowered for k in ("be concise", "short answer", "brief")):
-            self._apply_persona_signal("verbosity", -0.05, confidence=0.95)
+            self._svc._apply_persona_signal("verbosity", -0.05, confidence=0.95)
         if any(k in lowered for k in ("explain", "detailed", "elaborate", "why")):
-            self._apply_persona_signal("verbosity", +0.05, confidence=0.95)
+            self._svc._apply_persona_signal("verbosity", +0.05, confidence=0.95)
         if source == "voice":
-            self._apply_persona_signal("tone", +0.02, confidence=0.8)
+            self._svc._apply_persona_signal("tone", +0.02, confidence=0.8)
         if any(k in lowered for k in ("careful", "confirm", "ask before")):
-            self._apply_persona_signal("risk_tolerance", -0.05, confidence=0.95)
+            self._svc._apply_persona_signal("risk_tolerance", -0.05, confidence=0.95)
 
     def _adapt_persona_from_automation_payload(self, payload: Dict[str, Any]) -> None:
         result = str(payload.get("result", "")).lower()
         if "denied" in result:
-            self._apply_persona_signal("risk_tolerance", -0.05, confidence=1.0)
+            self._svc._apply_persona_signal("risk_tolerance", -0.05, confidence=1.0)
         elif payload.get("success"):
-            self._apply_persona_signal("risk_tolerance", +0.02, confidence=0.7)
+            self._svc._apply_persona_signal("risk_tolerance", +0.02, confidence=0.7)
+
     def _assistant_llm_label(self) -> str:
-        if self._assistant_llm_mode == "hybrid":
-            return f"hybrid(local={self.local_llm.base_url},cloud={self.cloud_llm.base_url})"
-        if self._assistant_llm_mode == "cloud":
-            return self.cloud_llm.base_url
-        return self.local_llm.base_url
+        if self._svc._assistant_llm_mode == "hybrid":
+            return f"hybrid(local={self._svc.local_llm.base_url},cloud={self._svc.cloud_llm.base_url})"
+        if self._svc._assistant_llm_mode == "cloud":
+            return self._svc.cloud_llm.base_url
+        return self._svc.local_llm.base_url
 
     def _assistant_model_label(self) -> str:
-        if self._assistant_llm_mode == "hybrid":
-            return f"local={self.local_llm.model},cloud={self.cloud_llm.model}"
-        if self._assistant_llm_mode == "cloud":
-            return self.cloud_llm.model
-        return self.local_llm.model
+        if self._svc._assistant_llm_mode == "hybrid":
+            return f"local={self._svc.local_llm.model},cloud={self._svc.cloud_llm.model}"
+        if self._svc._assistant_llm_mode == "cloud":
+            return self._svc.cloud_llm.model
+        return self._svc.local_llm.model
 
     def _assistant_execution_info(
         self,
@@ -8928,9 +9032,9 @@ class AgentManager:
     ) -> Dict[str, str]:
         resolved_kind = str(kind or "").strip().lower()
         if not resolved_kind:
-            if selected_llm is self.cloud_llm:
+            if selected_llm is self._svc.cloud_llm:
                 resolved_kind = "cloud"
-            elif selected_llm is self.local_llm:
+            elif selected_llm is self._svc.local_llm:
                 resolved_kind = "local"
             else:
                 resolved_kind = "local"
@@ -8970,28 +9074,30 @@ class AgentManager:
         system_context: Optional[str] = None,
         history: Optional[List[Dict[str, str]]] = None,
     ) -> AssistantLLM:
-        mode = self._assistant_llm_mode
+        mode = self._svc._assistant_llm_mode
+        cloud_llm = self._svc.cloud_llm
+        local_llm = self._svc.local_llm
         if mode == "cloud":
-            return self.cloud_llm if self.cloud_llm.is_configured() else self.local_llm
+            return cloud_llm if cloud_llm.is_configured() else local_llm
         if mode == "local":
-            return self.local_llm
-        if self._assistant_privacy_mode == "strict":
-            return self.local_llm
+            return local_llm
+        if self._svc._assistant_privacy_mode == "strict":
+            return local_llm
         prompt_text = (prompt or "").lower()
-        if not self.cloud_llm.is_configured():
-            return self.local_llm
+        if not cloud_llm.is_configured():
+            return local_llm
         if self._is_cloud_preferred_prompt(prompt_text):
-            return self.cloud_llm
+            return cloud_llm
         if self._is_complex_task(prompt_text):
-            return self.cloud_llm
+            return cloud_llm
         if self._should_route_to_cloud(prompt, system_context=system_context, history=history):
-            return self.cloud_llm
-        return self.local_llm
+            return cloud_llm
+        return local_llm
 
     def _is_sensitive_prompt(self, prompt: str) -> bool:
         if not prompt:
             return False
-        for group in self.MEMORY_CATEGORY_KEYWORDS.values():
+        for group in self._svc.MEMORY_CATEGORY_KEYWORDS.values():
             if any(key in prompt for key in group):
                 return True
         sensitive_terms = (
@@ -9091,7 +9197,7 @@ class AgentManager:
             return False
         complexity = self._complexity_score(prompt)
         context_pressure = self._context_pressure(prompt, system_context=system_context, history=history)
-        mcs = float(self._system_profile.get("capability_level", 0))
+        mcs = float(self._svc._system_profile.get("capability_level", 0))
         lfs = (mcs * 0.4) - (context_pressure * 0.3) - (complexity * 0.3)
         threshold = 0.3 - (mcs * 0.05)
         return lfs < threshold
@@ -9253,14 +9359,14 @@ class AgentManager:
         prompt: str,
         store: Optional[IdentityStore] = None,
     ) -> Tuple[str, bool, List[str], Dict[str, str]]:
-        store = store or IdentityStore(username=self._assistant_memory_user)
+        store = store or IdentityStore(username=self._svc._assistant_memory_user)
         try:
             base_redacted, replacements = map_placeholders(prompt, store)
         except Exception:
             base_redacted, replacements = str(prompt or ""), {}
         privacy = compute_privacy(prompt)
         risk_labels = sorted({m.get("label") for m in privacy.get("matched", []) if m.get("label")})
-        allow_cloud = self._assistant_privacy_mode != "strict"
+        allow_cloud = self._svc._assistant_privacy_mode != "strict"
         if re.search(r"\b(do not|don't|never)\s+(share|send|upload)\b.*\b(cloud|external|remote)\b", (prompt or "").lower()):
             allow_cloud = False
         system_context = (
@@ -9273,7 +9379,7 @@ class AgentManager:
         )
         try:
             chunks: List[str] = []
-            for chunk in self.local_llm.generate_response(
+            for chunk in self._svc.local_llm.generate_response(
                 base_redacted,
                 system_context=system_context,
                 history=None,
@@ -9317,7 +9423,7 @@ class AgentManager:
         system_context: Optional[str],
         history: Optional[List[Dict[str, str]]],
     ) -> Optional[Dict[str, Any]]:
-        store = IdentityStore(username=self._assistant_memory_user)
+        store = IdentityStore(username=self._svc._assistant_memory_user)
         redacted_prompt, allow_cloud, risk_labels, replacements = self._local_privacy_translate(prompt, store)
         if not allow_cloud or not redacted_prompt:
             return None
@@ -9341,7 +9447,7 @@ class AgentManager:
         payload = f"Question: {prompt}\nAnswer: {response}\nConfidence:"
         try:
             chunks: List[str] = []
-            for chunk in self.local_llm.generate_response(
+            for chunk in self._svc.local_llm.generate_response(
                 payload,
                 system_context=system_context,
                 history=None,
@@ -9359,7 +9465,7 @@ class AgentManager:
     def _build_system_profile(self) -> Dict[str, Any]:
         ram_gb = self._detect_ram_gb()
         gpu_vram = self._detect_gpu_vram_gb()
-        model_size = self._parse_model_size_b(self.local_llm.model)
+        model_size = self._parse_model_size_b(self._svc.local_llm.model)
         tokens_per_sec = self._parse_env_float("OLLAMA_TOKENS_PER_SEC")
         mcs = 0
         if ram_gb >= 32:
@@ -9433,7 +9539,7 @@ class AgentManager:
 
     def _generate_automation_from_cloud(self, client: AssistantLLM, prompt: str) -> str:
         system_context = self._automation_llm_system_context()
-        if self._assistant_privacy_mode == "strict":
+        if self._svc._assistant_privacy_mode == "strict":
             return ""
         cloud_payload = self._prepare_cloud_payload(prompt, system_context, None)
         if not cloud_payload:
@@ -9460,7 +9566,7 @@ class AgentManager:
             return None
         
         # Use local LLM to parse the command
-        if not hasattr(self, "local_llm") or self.local_llm is None:
+        if self._svc.local_llm is None:
             return None
         
         parse_prompt = f'''Parse this music command and extract the action and parameters.
@@ -9485,7 +9591,7 @@ Return ONLY the JSON, no explanation.'''
 
         try:
             chunks = []
-            for chunk in self.local_llm.generate_response(
+            for chunk in self._svc.local_llm.generate_response(
                 parse_prompt,
                 system_context="You are a JSON parser. Return only valid JSON, no markdown or explanation.",
                 history=None,
@@ -9546,7 +9652,7 @@ Return ONLY the JSON, no explanation.'''
         imperative instruction suitable for quick-path parsing.
         """
         try:
-            if not hasattr(self, "local_llm") or self.local_llm is None:
+            if self._svc.local_llm is None:
                 return ""
             system_context = (
                 "Rewrite the user's command into a concise, imperative desktop-automation instruction.\n"
@@ -9556,7 +9662,7 @@ Return ONLY the JSON, no explanation.'''
                 "- Output a single sentence without explanations"
             )
             chunks: List[str] = []
-            for chunk in self.local_llm.generate_response(
+            for chunk in self._svc.local_llm.generate_response(
                 prompt,
                 system_context=system_context,
                 history=None,
@@ -9780,7 +9886,7 @@ Return ONLY the JSON, no explanation.'''
         except Exception:
             _norm = ""
         if _norm and _norm != effective_raw:
-            self._append_activity(
+            self._svc._append_activity(
                 f"[routing] applying LLM normalization for quick parsing: {_norm[:120]!r}",
                 level="info",
             )
@@ -9967,7 +10073,7 @@ Return ONLY the JSON, no explanation.'''
         raw = (prompt or "").strip()
         if not raw:
             return None
-        tmpl = self._match_template(raw)
+        tmpl = self._svc._match_template(raw)
         if tmpl:
             if tmpl.get("tool") == "open_app":
                 app = str((tmpl.get("arguments") or {}).get("application", "")).strip()
@@ -10770,26 +10876,26 @@ Return ONLY the JSON, no explanation.'''
                 "source": "web_search",
             }
         command = {"tool": "browser", "action": "search", "params": {"query": query}}
-        result = self.run_automation(action_name="Web search", command=command)
+        result = self._svc.run_automation(action_name="Web search", command=command)
         result["source"] = "web_search"
         return result
 
     def _run_system_control(self, prompt: str) -> Dict[str, Any]:
         quick_cmd = self._quick_automation_command(prompt)
         if quick_cmd:
-            result = self.run_automation(action_name="System control", command=quick_cmd)
+            result = self._svc.run_automation(action_name="System control", command=quick_cmd)
             result["source"] = "system_control"
             return result
         quick_seq = self._quick_automation_sequence(prompt)
         if quick_seq:
-            result = self._execute_automation_sequence(
+            result = self._svc._execute_automation_sequence(
                 action_name="System control sequence",
                 commands=quick_seq,
                 source="system_control_sequence",
             )
             result["source"] = "system_control"
             return result
-        fallback = self.run_automation_from_prompt(prompt)
+        fallback = self._svc.run_automation_from_prompt(prompt)
         fallback["source"] = "system_control"
         return fallback
 
@@ -10808,7 +10914,7 @@ Return ONLY the JSON, no explanation.'''
         for raw in file_refs or []:
             if not str(raw or "").lower().endswith(".pdf"):
                 continue
-            resolved = self._resolve_context_path(str(raw))
+            resolved = self._svc._resolve_context_path(str(raw))
             if resolved and not resolved[1]:
                 path = resolved[0]
                 if path not in seen:
@@ -10816,7 +10922,7 @@ Return ONLY the JSON, no explanation.'''
                     seen.add(path)
 
         for match in re.findall(r"([\\w\\-./~]+\\.pdf)", prompt or ""):
-            resolved = self._resolve_context_path(match)
+            resolved = self._svc._resolve_context_path(match)
             if resolved and not resolved[1]:
                 path = resolved[0]
                 if path not in seen:
@@ -10831,18 +10937,18 @@ Return ONLY the JSON, no explanation.'''
                 "source": "document_analysis",
             }
 
-        max_files = self._env_int("DOCUMENT_ANALYSIS_MAX_FILES", 3, 1, 20)
+        max_files = self._svc._env_int("DOCUMENT_ANALYSIS_MAX_FILES", 3, 1, 20)
         candidates = candidates[:max_files]
-        max_pages = self._env_int("DOCUMENT_ANALYSIS_MAX_PAGES", 6, 1, 50)
-        max_chars = self._env_int("DOCUMENT_ANALYSIS_MAX_CHARS", 12000, 1000, 50000)
-        max_sentences = self._env_int("DOCUMENT_ANALYSIS_MAX_SENTENCES", 6, 2, 20)
-        max_highlights = self._env_int("DOCUMENT_ANALYSIS_MAX_HIGHLIGHTS", 6, 2, 20)
-        max_keywords = self._env_int("DOCUMENT_ANALYSIS_MAX_KEYWORDS", 10, 3, 30)
-        max_output = self._env_int("DOCUMENT_ANALYSIS_MAX_OUTPUT_CHARS", 6000, 1000, 20000)
-        ocr_enabled = self._env_bool("DOCUMENT_ANALYSIS_OCR_ENABLED", False)
-        ocr_max_pages = self._env_int("DOCUMENT_ANALYSIS_OCR_MAX_PAGES", 2, 1, 20)
-        ocr_max_images = self._env_int("DOCUMENT_ANALYSIS_OCR_MAX_IMAGES", 2, 1, 20)
-        ocr_min_chars = self._env_int("DOCUMENT_ANALYSIS_OCR_MIN_TEXT_CHARS", 200, 0, 5000)
+        max_pages = self._svc._env_int("DOCUMENT_ANALYSIS_MAX_PAGES", 6, 1, 50)
+        max_chars = self._svc._env_int("DOCUMENT_ANALYSIS_MAX_CHARS", 12000, 1000, 50000)
+        max_sentences = self._svc._env_int("DOCUMENT_ANALYSIS_MAX_SENTENCES", 6, 2, 20)
+        max_highlights = self._svc._env_int("DOCUMENT_ANALYSIS_MAX_HIGHLIGHTS", 6, 2, 20)
+        max_keywords = self._svc._env_int("DOCUMENT_ANALYSIS_MAX_KEYWORDS", 10, 3, 30)
+        max_output = self._svc._env_int("DOCUMENT_ANALYSIS_MAX_OUTPUT_CHARS", 6000, 1000, 20000)
+        ocr_enabled = self._svc._env_bool("DOCUMENT_ANALYSIS_OCR_ENABLED", False)
+        ocr_max_pages = self._svc._env_int("DOCUMENT_ANALYSIS_OCR_MAX_PAGES", 2, 1, 20)
+        ocr_max_images = self._svc._env_int("DOCUMENT_ANALYSIS_OCR_MAX_IMAGES", 2, 1, 20)
+        ocr_min_chars = self._svc._env_int("DOCUMENT_ANALYSIS_OCR_MIN_TEXT_CHARS", 200, 0, 5000)
 
         results, errors = analyze_pdfs(
             candidates,
@@ -10868,8 +10974,8 @@ Return ONLY the JSON, no explanation.'''
         lines: List[str] = []
         for res in results:
             file_path = str(res.get("file", "") or "")
-            if file_path.startswith(self._project_root):
-                file_path = os.path.relpath(file_path, self._project_root)
+            if file_path.startswith(self._svc._project_root):
+                file_path = os.path.relpath(file_path, self._svc._project_root)
             lines.append(f"File: {file_path}")
             summary_text = str(res.get("summary", "") or "").strip()
             if summary_text:
@@ -10923,9 +11029,9 @@ Return ONLY the JSON, no explanation.'''
     # Persona
     # ------------------------------------------------------------------
     def get_persona_values(self, username: str) -> Dict[str, float]:
-        manager = self._get_persona_manager(username=username)
+        manager = self._svc._get_persona_manager(username=username)
         values: Dict[str, float] = {}
-        for traits in self.TRAIT_GROUPS.values():
+        for traits in self._svc.TRAIT_GROUPS.values():
             for trait in traits:
                 values[trait] = float(getattr(manager.profile, trait))
         return values
@@ -10941,7 +11047,7 @@ Return ONLY the JSON, no explanation.'''
 
     def preview_persona(self, values: Dict[str, Any]) -> Dict[str, Any]:
         normalized: Dict[str, float] = {}
-        defaults = self.default_persona_values()
+        defaults = self._svc.default_persona_values()
         for trait, default_value in defaults.items():
             raw = values.get(trait, default_value)
             try:
@@ -10954,13 +11060,13 @@ Return ONLY the JSON, no explanation.'''
 
     def load_persona(self, username: str) -> Dict[str, Any]:
         values = self.get_persona_values(username=username)
-        manager = self._get_persona_manager(username=username)
+        manager = self._svc._get_persona_manager(username=username)
         instruction = manager.get_system_instruction()
-        self._append_activity("Persona profile loaded.", level="success")
+        self._svc._append_activity("Persona profile loaded.", level="success")
         return {"username": manager.username, "values": values, "instruction": instruction}
 
     def save_persona(self, username: str, values: Dict[str, Any]) -> Dict[str, Any]:
-        manager = self._get_persona_manager(username=username)
+        manager = self._svc._get_persona_manager(username=username)
         preview = self.preview_persona(values)
         normalized_values = preview["values"]
 
@@ -10971,7 +11077,7 @@ Return ONLY the JSON, no explanation.'''
                 manager.update_trait(trait, delta)
 
         instruction = manager.get_system_instruction()
-        self._append_activity("Persona profile saved.", level="success")
+        self._svc._append_activity("Persona profile saved.", level="success")
         return {
             "username": manager.username,
             "values": normalized_values,
@@ -11004,34 +11110,35 @@ Return ONLY the JSON, no explanation.'''
         finally:
             session.close()
 
-        self._append_activity("Log refresh complete.")
+        self._svc._append_activity("Log refresh complete.")
         return {"rows": rendered, "count": len(rendered)}
 
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
     def shutdown(self) -> Dict[str, Any]:
-        if self._closing:
+        if self._svc._closing:
             return {"closed": True}
-        self._closing = True
+        self._svc._closing = True
 
         try:
-            self.stop_voice_interaction()
+            self._svc.stop_voice_interaction()
         except Exception:
             pass
 
         try:
-            self.stop_event_bus()
+            self._svc.stop_event_bus()
         except Exception:
             pass
 
         try:
-            if self.dispatcher and self.dispatcher.browser:
-                self.dispatcher.browser.close()
+            dispatcher = self._svc._get_dispatcher()
+            if dispatcher and dispatcher.browser:
+                dispatcher.browser.close()
         except Exception:
             pass
 
-        self._append_activity("Electron bridge service shutdown complete.")
+        self._svc._append_activity("Electron bridge service shutdown complete.")
         return {"closed": True}
         
 

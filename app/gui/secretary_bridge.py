@@ -67,6 +67,8 @@ class SecretaryBridge:
             "automation_run_prompt": self._handle_automation_run_prompt,
             "automation_run": self._handle_automation_run,
             "set_automation_policy": self._handle_set_automation_policy,
+            "cache_stats": self._handle_cache_stats,
+            "cache_clear": self._handle_cache_clear,
             "voice_start": self._handle_voice_start,
             "voice_stop": self._handle_voice_stop,
             "voice_list_devices": self._handle_voice_list_devices,
@@ -422,7 +424,7 @@ class SecretaryBridge:
         prompt = str(params.get("prompt", "")).strip()
         if not prompt:
             raise ValueError("prompt is required")
-        return self.service.generate_automation_command(prompt=prompt)
+        return self.service._automation_service.generate_automation_command(prompt=prompt)
 
     def _handle_automation_run_prompt(self, params: Dict[str, Any]) -> Dict[str, Any]:
         prompt = str(params.get("prompt", "")).strip()
@@ -561,7 +563,7 @@ class SecretaryBridge:
         goal = str(params.get("goal", "")).strip()
         if not goal:
             raise ValueError("goal is required")
-        return self.service.generate_workflow_from_goal(goal)
+        return self.service._agent_manager.generate_workflow_from_goal(goal)
 
     def _handle_agent_run_graph(self, params: Dict[str, Any]) -> Dict[str, Any]:
         coordinator_id = str(params.get("coordinator_id", "")).strip()
@@ -571,7 +573,7 @@ class SecretaryBridge:
             raise ValueError("coordinator_id is required")
         if not graph_data:
             raise ValueError("graph_data is required")
-        return self.service.run_graph_workflow_intelligent(coordinator_id, graph_data, goal)
+        return self.service._agent_manager.run_graph_workflow_intelligent(coordinator_id, graph_data, goal)
 
     def _handle_agent_run_pipeline(self, params: Dict[str, Any]) -> Dict[str, Any]:
         coordinator_id = str(params.get("coordinator_id", "")).strip()
