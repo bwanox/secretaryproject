@@ -3234,6 +3234,17 @@ class TaskAgent:
                 matches = []
             if matches:
                 best = str(matches[0] or "").strip()
+        if not best and re.search(r"\bbrowser\b", g):
+            # The goal wants "a browser" without naming one (e.g. a decomposed
+            # subtask like "launch your preferred web browser"). Without this,
+            # _target_app_lock stays empty and the off-goal recovery path in
+            # _run_react_loop below has no concrete app to retry opening, so
+            # it falls back to an unproductive "wait" until the iteration cap
+            # is hit instead of ever launching a real browser.
+            if _fallback_installed_browser is not None:
+                fallback = _fallback_installed_browser("")
+                if fallback:
+                    best = fallback
         if not best:
             return ""
         return self._canonicalize_application_name(best)
@@ -4463,7 +4474,10 @@ class TaskAgent:
                     parsed_action = self._clamp_action_to_app_lock(reconsidered, goal)
                 else:
                     goal_stem = self._goal_stem_for_lock(goal).lower()
-                    wants_open_app = any(k in goal_stem for k in ("open ", "launch ", "start "))
+                    wants_open_app = any(
+                        k in goal_stem
+                        for k in ("open ", "launch ", "start ", "locate ", "find ", "switch to ")
+                    )
                     current_app = (state.app_name or "").strip()
                     if (
                         wants_open_app
