@@ -31,6 +31,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 import difflib
 
 from pydantic import ValidationError
@@ -755,6 +756,8 @@ _SAFARI_JS_SUBMIT_FOCUSED_FORM = """
 """
 
 _SAFARI_JS_EXTRACT_TEXT = "document.body.innerText.slice(0, 4000);"
+
+_SAFARI_JS_CURRENT_URL = "document.URL;"
 
 # Indexed-element interaction, the same technique the most successful
 # open-source browser agents (e.g. browser-use) use instead of asking the
@@ -3392,7 +3395,10 @@ class TaskAgent:
             if before_context:
                 g = before_context
 
-        for marker in ("### temporal", "### conversation", "### file", "### hard constraints"):
+        for marker in (
+            "### temporal", "### conversation", "### file", "### hard constraints",
+            "(this step is part of the overall task",
+        ):
             idx = g.lower().find(marker)
             if idx > 0:
                 g = g[:idx].strip()
@@ -3988,6 +3994,21 @@ class TaskAgent:
             return {"action": "focus_app", "application": self._target_app_lock}
         return None
 
+    @staticmethod
+    def _url_host(url: str) -> str:
+        """Extract a lowercased, www-stripped host from a URL for loose matching."""
+        try:
+            candidate = str(url or "").strip()
+            if not candidate:
+                return ""
+            u = candidate if "://" in candidate else f"http://{candidate}"
+            host = (urlparse(u).netloc or "").lower()
+            if host.startswith("www."):
+                host = host[4:]
+            return host
+        except Exception:
+            return ""
+
     def _goal_completed(self, goal: str, state: Optional[ScreenState]) -> Tuple[bool, str]:
         if state is None:
             return False, "no_state"
@@ -3999,8 +4020,39 @@ class TaskAgent:
         dom_url = str(dom.get("url", "") or "").lower()
         visible_joined = " ".join([str(t or "").lower() for t in (state.visible_text or [])[:30]])
 
+        # Explicit "navigate to this URL" goals: if the goal names a concrete
+        # target URL and the browser is now actually there, the navigation is
+        # done -- don't leave this to the model to notice on its own (observed
+        # live: it doesn't reliably notice, and keeps re-proposing the same
+        # open_url action instead of finishing). state.dom is populated by the
+        # legacy Playwright BrowserManager path, which never runs for
+        # SafariDriver-driven flows, so dom_url is normally empty here --
+        # query the real, visible Safari window directly instead, via the
+        # same doJavaScript mechanism SafariDriver itself uses.
+        target_url_match = re.search(r"https?://[^\s\"'<>)]+", goal)
+        if target_url_match and "search" not in goal_l and "click" not in goal_l:
+            # Strip trailing sentence punctuation ("...go to https://x.com."
+            # -- that final period is not part of the URL).
+            target_host = self._url_host(target_url_match.group(0).rstrip(".,;:!?)\"'"))
+            if target_host:
+                current_url = dom_url
+                if not current_url and "safari" in app:
+                    try:
+                        ok, out = _safari_run_js(_SAFARI_JS_CURRENT_URL)
+                    except Exception:
+                        ok, out = False, ""
+                    if ok and out and out.strip().lower() not in ("null", "undefined", "__no_document__"):
+                        current_url = out.strip().lower()
+                current_host = self._url_host(current_url)
+                if current_host and (current_host == target_host or current_host.endswith("." + target_host)):
+                    return True, "target_url_loaded"
+
         if "open " in goal_l and self._target_app_lock and self._target_app_lock.lower() in app:
-            if "search" not in goal_l and "click" not in goal_l:
+            # If the goal names a specific target URL, merely having the app
+            # open/focused isn't completion -- that's what the stricter
+            # target_url_loaded check above is for. Only take this looser
+            # "app is open" shortcut when there's no specific URL to verify.
+            if "search" not in goal_l and "click" not in goal_l and not target_url_match:
                 return True, "target_app_opened"
 
         needs_first_result_click = (
