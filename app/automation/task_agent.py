@@ -319,6 +319,9 @@ DRIVER ACTIONS (preferred for known apps):
 - Safari New Tab: {{"action": "safari.new_tab", "url": "https://www.google.com"}}
 - Safari click first search result (real DOM click, use this instead of guessing a selector): {{"action": "safari.click_first_result"}}
 - Safari read the current page's visible text (use to answer questions about search results without OCR): {{"action": "safari.extract_text"}}
+- Safari list numbered clickable/fillable elements on the current page (call this FIRST whenever you need to click or fill something in Safari that isn't the first search result -- never invent a CSS selector): {{"action": "safari.snapshot_elements"}}
+- Safari click a numbered element from the last safari.snapshot_elements list: {{"action": "safari.click_element", "index": 3}}
+- Safari fill a numbered input from the last safari.snapshot_elements list: {{"action": "safari.fill_element", "index": 0, "value": "some text"}}
 - Chrome: {{"action": "chrome.search", "query": "something"}}
 - Chrome New Tab: {{"action": "chrome.new_tab", "url": "https://www.google.com"}}
 - Finder: {{"action": "finder.open_path", "path": "~/Downloads"}}
@@ -379,7 +382,7 @@ CRITICAL RULES — READ CAREFULLY:
 6. ONLY use open_url or safari.open_url if you are already inside a browser and need to navigate to a SPECIFIC website URL mentioned by the user.
 7. If the user says "open safari" or "start chrome", use open_app.
 8. LOOK at the screen state carefully — what app is active? What text is visible?
-9. When Safari is the active/target browser, browser.click_selector, browser.click_text, browser.fill_field, browser.press_key, and browser.click_first_href_containing run for real against the visible Safari window's actual page DOM (via the Safari driver) — prefer these over guessing coordinates or OCR text for anything with a real CSS selector or exact label. In every OTHER context (no specific browser open, or a goal that explicitly asks for background/headless scraping via browser.scrape, skill.research_web, skill.web_search), browser.* instead controls a separate, hidden, Chrome-only automation browser window that is NOT what the user sees and will not affect the real screen. When in doubt, or for apps other than Safari, use the visual/keyboard actions: click_text, click_at, type_text, press_hotkey, press_key, scroll.
+9. When Safari is the active/target browser and you need to click or fill something that ISN'T just "the first search result," call safari.snapshot_elements FIRST, then act on a numbered index with safari.click_element / safari.fill_element. NEVER invent a CSS selector for browser.click_selector — if you don't have a selector visible on screen or from a snapshot, you cannot know a real one, and guessing produces "NOT_FOUND" or clicks the wrong thing. browser.click_text, browser.fill_field, browser.press_key, and browser.click_first_href_containing also run for real against the visible Safari window's actual page DOM (via the Safari driver) when Safari is the target. In every OTHER context (no specific browser open, or a goal that explicitly asks for background/headless scraping via browser.scrape, skill.research_web, skill.web_search), browser.* instead controls a separate, hidden, Chrome-only automation browser window that is NOT what the user sees and will not affect the real screen. When in doubt, or for apps other than Safari, use the visual/keyboard actions: click_text, click_at, type_text, press_hotkey, press_key, scroll.
 10. After every action, the next iteration shows you the updated screen — READ IT.
 11. If the screen didn't change after an action, try a DIFFERENT approach — DO NOT repeat the same action with the same parameters.
 12. If the goal is already achieved (based on screen state), return done immediately.
@@ -517,6 +520,9 @@ DRIVER ACTIONS (use when target app is known to reduce steps):
 - Safari New Tab: {"action": "safari.new_tab", "url": "https://www.google.com"}
 - Safari click first search result (real DOM click): {"action": "safari.click_first_result"}
 - Safari read current page text: {"action": "safari.extract_text"}
+- Safari list numbered clickable/fillable elements (call first before clicking/filling anything other than the first result -- never invent a CSS selector): {"action": "safari.snapshot_elements"}
+- Safari click a numbered element: {"action": "safari.click_element", "index": 3}
+- Safari fill a numbered input: {"action": "safari.fill_element", "index": 0, "value": "some text"}
 - Chrome: {"action": "chrome.search", "query": "something"}
 - Chrome New Tab: {"action": "chrome.new_tab", "url": "https://www.google.com"}
 - Finder: {"action": "finder.open_path", "path": "~/Downloads"}
@@ -750,6 +756,66 @@ _SAFARI_JS_SUBMIT_FOCUSED_FORM = """
 
 _SAFARI_JS_EXTRACT_TEXT = "document.body.innerText.slice(0, 4000);"
 
+# Indexed-element interaction, the same technique the most successful
+# open-source browser agents (e.g. browser-use) use instead of asking the
+# model to invent a CSS selector or guess pixel coordinates: scan the page
+# once for interactive elements, hand the model a numbered list of what's
+# actually there, and let it act by index. Elements are stashed on `window`
+# so a later click/fill call can look the same element back up by index
+# within the same page (a navigation naturally invalidates old indices,
+# same as browser-use's re-scan-per-turn behavior).
+_SAFARI_JS_SNAPSHOT_ELEMENTS = """
+(function() {
+    var selectors = 'a[href], button, input, textarea, select, summary, ' +
+        '[role="button"], [role="link"], [role="checkbox"], [role="textbox"], [onclick]';
+    var seen = new Set();
+    var elements = Array.from(document.querySelectorAll(selectors)).filter(function(el) {
+        if (seen.has(el)) return false;
+        seen.add(el);
+        var rect = el.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return false;
+        var style = window.getComputedStyle(el);
+        if (style.visibility === "hidden" || style.display === "none") return false;
+        return true;
+    }).slice(0, 60);
+    window.__secretary_elements__ = elements;
+    if (!elements.length) return "NO_INTERACTIVE_ELEMENTS";
+    var lines = elements.map(function(el, i) {
+        var tag = el.tagName.toLowerCase();
+        var role = el.getAttribute("role") || tag;
+        var text = (el.innerText || el.value || el.placeholder ||
+            el.getAttribute("aria-label") || el.getAttribute("title") || "")
+            .trim().replace(/\\s+/g, " ").slice(0, 70);
+        return "[" + i + "] <" + role + "> " + text;
+    });
+    return lines.join("\\n");
+})();
+"""
+
+_SAFARI_JS_CLICK_BY_INDEX = """
+(function(index) {
+    var els = window.__secretary_elements__;
+    if (!els || !els[index]) return "NOT_FOUND: run safari.snapshot_elements first, or index is stale after navigation.";
+    var el = els[index];
+    el.scrollIntoView({block: "center"});
+    el.click();
+    return "OK";
+})(%s);
+"""
+
+_SAFARI_JS_FILL_BY_INDEX = """
+(function(index, value) {
+    var els = window.__secretary_elements__;
+    if (!els || !els[index]) return "NOT_FOUND: run safari.snapshot_elements first, or index is stale after navigation.";
+    var el = els[index];
+    el.focus();
+    el.value = value;
+    el.dispatchEvent(new Event("input", {bubbles: true}));
+    el.dispatchEvent(new Event("change", {bubbles: true}));
+    return "OK";
+})(%s, %s);
+"""
+
 
 class SafariDriver(AppDriver):
     app_name = "Safari"
@@ -762,6 +828,9 @@ class SafariDriver(AppDriver):
             "safari.reload",
             "safari.click_first_result",
             "safari.extract_text",
+            "safari.snapshot_elements",
+            "safari.click_element",
+            "safari.fill_element",
             "browser.click_text",
             "browser.click_selector",
             "browser.click_first_href_containing",
@@ -921,6 +990,41 @@ class SafariDriver(AppDriver):
             if ok:
                 return out or "(empty page text)"
             return f"Error: could not extract Safari page text: {out}"
+
+        if a == "safari.snapshot_elements":
+            ok, out = _safari_run_js(_SAFARI_JS_SNAPSHOT_ELEMENTS)
+            if ok:
+                return out or "NO_INTERACTIVE_ELEMENTS"
+            return f"Error: could not snapshot Safari page elements: {out}"
+
+        if a == "safari.click_element":
+            index = action.get("index")
+            if index is None:
+                return "Error: click_element requires index (call safari.snapshot_elements first)."
+            try:
+                index = int(index)
+            except Exception:
+                return "Error: click_element index must be an integer."
+            ok, out = _safari_run_js(_SAFARI_JS_CLICK_BY_INDEX % json.dumps(index))
+            if ok and out == "OK":
+                return "Driver executed: Safari click_element (DOM)"
+            return f"Error: Safari click_element failed: {out}" if ok else f"Error: {out}"
+
+        if a == "safari.fill_element":
+            index = action.get("index")
+            value = str(action.get("value") or action.get("text") or "").strip()
+            if index is None:
+                return "Error: fill_element requires index (call safari.snapshot_elements first)."
+            if not value:
+                return "Error: fill_element requires value."
+            try:
+                index = int(index)
+            except Exception:
+                return "Error: fill_element index must be an integer."
+            ok, out = _safari_run_js(_SAFARI_JS_FILL_BY_INDEX % (json.dumps(index), json.dumps(value)))
+            if ok and out == "OK":
+                return "Driver executed: Safari fill_element (DOM)"
+            return f"Error: Safari fill_element failed: {out}" if ok else f"Error: {out}"
 
         if a.startswith("safari."):
             return f"Error: Unknown Safari action: {a}"
@@ -3111,14 +3215,26 @@ class TaskAgent:
             success = entry.get("success", False)
             
             action_desc = "unknown"
+            action_name = ""
             if action and isinstance(action, dict):
+                action_name = str(action.get("action", "")).strip().lower()
                 action_desc = action.get("action", "unknown")
                 params = {k: v for k, v in action.items() if k != "action" and v}
                 if params:
                     action_desc += f" {json.dumps(params)}"
-            
+
             status = "✓" if success else "✗"
-            result_short = str(result or "")[:200]
+            # Actions whose whole purpose is returning information the model
+            # needs to read (an indexed element list, extracted page text)
+            # get a much larger budget -- a flat 200-char cap would clip a
+            # snapshot down to 2-3 elements or a page excerpt down to a
+            # single sentence, defeating the point of calling them.
+            info_actions = (
+                "safari.snapshot_elements", "safari.extract_text",
+                "browser.extract_content", "skill.ocr_image",
+            )
+            result_cap = 1800 if action_name in info_actions else 200
+            result_short = str(result or "")[:result_cap]
             lines.append(
                 f"  Step {iteration}: [Thought: {thought}] [{status}] {action_desc} → {result_short}"
             )
@@ -3488,8 +3604,22 @@ class TaskAgent:
                 pass
         return None
 
+    # Meta/navigational actions whose whole point is discovering or acting on
+    # whatever is actually on screen -- they carry no topical keywords of
+    # their own (e.g. {"action": "safari.click_element", "index": 3}), so
+    # the keyword-overlap relevance score below always scores them near 0
+    # and incorrectly rejects them as "off-goal" no matter what the goal is.
+    _RELEVANCE_EXEMPT_ACTIONS = frozenset({
+        "safari.snapshot_elements", "safari.click_element", "safari.fill_element",
+        "wait", "done", "stuck", "screenshot",
+        "wait_for_change", "wait_for_text", "wait_for_app",
+    })
+
     def _is_action_semantically_relevant(self, goal: str, parsed: Dict[str, Any]) -> bool:
         try:
+            action_name_check = str(parsed.get("action", "")).strip().lower()
+            if action_name_check in self._RELEVANCE_EXEMPT_ACTIONS:
+                return True
             score = self._relevance_score(goal, parsed)
             # Basic app mismatch heuristic
             g = self._goal_stem_for_lock(goal).lower()
