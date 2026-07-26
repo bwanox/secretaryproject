@@ -292,7 +292,7 @@ AVAILABLE ACTIONS:
 - Browser fill a field: {{"action": "browser.fill_field", "field": "Email", "value": "me@example.com"}}
 - Browser press a key: {{"action": "browser.press_key", "key": "Enter"}}
 - Browser upload a file: {{"action": "browser.set_file_input", "path": "/path/file.pdf", "field": "Upload"}}
-- Browser scrape a page: {{"action": "browser.scrape", "url": "https://example.com", "item_selector": ".result", "fields": {{"title": "h2", "link": "a"}}, "max_items": 10}}
+- Browser scrape a page (headless-only, NOT the visible Safari/Chrome window -- if Safari or Chrome is the app you're actually working in, use safari.extract_text / safari.snapshot_elements instead, or browser.* for Chrome): {{"action": "browser.scrape", "url": "https://example.com", "item_selector": ".result", "fields": {{"title": "h2", "link": "a"}}, "max_items": 10}}
 - Search the live web and collect sources: {{"action": "skill.research_web", "query": "latest AI coding agents", "max_results": 3}}
 - Run a web search and return result URLs: {{"action": "skill.web_search", "query": "OpenAI latest announcements"}}
 - Summarize provided content: {{"action": "skill.summarize", "text": "content to summarize"}}
@@ -351,7 +351,7 @@ TOOLS REGISTRY:
 - browser.click_selector(selector) → click a CSS selector in the browser DOM
 - browser.fill_field(field, value) → fill a browser input by label/placeholder
 - browser.press_key(key) → press a key in the browser
- - browser.set_file_input(path, field|selector) → upload a file via input[type=file]
+ - browser.set_file_input(path, field|selector) → upload a file via input[type=file] (headless-only browser, NOT the visible Safari/Chrome window)
 - skill.research_web(query, max_results) → search the web, scrape top sources, and return cited research notes
 - skill.web_search(query) → search the web and return result URLs
 - skill.summarize(text) → summarize provided content with sources preserved when present
@@ -500,7 +500,7 @@ ALLOWED ACTIONS:
 - Browser fill field: {"action": "browser.fill_field", "field": "Email", "value": "me@example.com"}
 - Browser press key: {"action": "browser.press_key", "key": "Enter"}
 - Browser upload file: {"action": "browser.set_file_input", "path": "/path/file.pdf", "field": "Upload"}
-- Browser scrape page: {"action": "browser.scrape", "url": "https://example.com", "item_selector": ".result", "fields": {"title": "h2", "link": "a"},"max_items": 10}
+- Browser scrape page (headless-only, NOT the visible Safari/Chrome window -- if Safari or Chrome is the app you're actually working in, use safari.extract_text / safari.snapshot_elements instead, or browser.* for Chrome): {"action": "browser.scrape", "url": "https://example.com", "item_selector": ".result", "fields": {"title": "h2", "link": "a"},"max_items": 10}
 - Get weather: {"action": "get_weather", "location": "current location"}
 - Wait for app: {"action": "wait_for_app", "app": "Spotify", "timeout": 5}
 - Wait for text: {"action": "wait_for_text", "text": "Search", "timeout": 8}
@@ -857,6 +857,8 @@ class SafariDriver(AppDriver):
                 "browser.fill_field",
                 "browser.press_key",
                 "browser.extract_content",
+                "browser.scrape",
+                "browser.set_file_input",
             )
         if "safari" in g or lock == "safari":
             return a in (
@@ -870,12 +872,34 @@ class SafariDriver(AppDriver):
                 "browser.fill_field",
                 "browser.press_key",
                 "browser.extract_content",
+                "browser.scrape",
+                "browser.set_file_input",
             )
         return False
 
     def execute(self, action: Dict[str, Any]) -> str:
         a = str(action.get("action", "")).strip().lower()
         self._ensure_app("Safari")
+        if a in ("browser.scrape", "browser.set_file_input"):
+            # These two ALLOWED_ACTIONS have no real-Safari implementation at
+            # all -- they only ever run against a separate, hidden, headless
+            # browser instance (the legacy BrowserManager/Playwright
+            # dispatcher path), completely disconnected from the real,
+            # visible Safari window this driver controls. Observed live: the
+            # model picked browser.scrape mid-task while working in real
+            # Safari, silently got a result from a page it never actually
+            # navigated to, and the task failed with no clear signal why.
+            # Intercepting here (SafariDriver is checked before the router
+            # ever falls through to that dispatcher path) turns a silent
+            # wrong-backend failure into an explicit redirect instead.
+            return (
+                f"Error: '{a}' operates on a separate, hidden, headless browser -- "
+                "NOT the real, visible Safari window you are working in. It cannot "
+                "see anything you've navigated to here and will not affect this "
+                "page. Use safari.extract_text to read the current page's text, or "
+                "safari.snapshot_elements followed by safari.click_element / "
+                "safari.fill_element to interact with it, instead."
+            )
         if a in ("press_hotkey", "type_text", "press_key", "scroll", "click_text", "click_icon", "click_at"):
             return self._do({k: v for k, v in action.items()})
 
@@ -1097,6 +1121,8 @@ class ChromeDriver(AppDriver):
                 "browser.click_first_href_containing",
                 "browser.fill_field",
                 "browser.press_key",
+                "browser.scrape",
+                "browser.set_file_input",
             )
         if "chrome" in g or lock in ("chrome", "google chrome"):
             return a in (
@@ -1109,11 +1135,26 @@ class ChromeDriver(AppDriver):
                 "browser.click_first_href_containing",
                 "browser.fill_field",
                 "browser.press_key",
+                "browser.scrape",
+                "browser.set_file_input",
             )
         return False
     def execute(self, action: Dict[str, Any]) -> str:
         a = str(action.get("action", "")).strip().lower()
         self._ensure_app("Google Chrome")
+        if a in ("browser.scrape", "browser.set_file_input"):
+            # Same reasoning as SafariDriver: these two ALLOWED_ACTIONS only
+            # ever run against a separate, hidden, headless browser instance
+            # completely disconnected from the real, visible Chrome window
+            # this driver controls -- intercept and redirect instead of
+            # silently falling through to that dispatcher path.
+            return (
+                f"Error: '{a}' operates on a separate, hidden, headless browser -- "
+                "NOT the real, visible Chrome window you are working in. It cannot "
+                "see anything you've navigated to here and will not affect this "
+                "page. Use browser.click_text / browser.click_selector / "
+                "browser.fill_field to interact with the real page instead."
+            )
         if a in ("press_hotkey", "type_text", "press_key", "scroll", "click_text", "click_icon", "click_at"):
             return self._do({k: v for k, v in action.items()})
         if a == "open_url":
