@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
@@ -316,6 +317,8 @@ DRIVER ACTIONS (preferred for known apps):
 - Safari: {{"action": "safari.open_url", "url": "https://www.google.com"}}
 - Safari Search: {{"action": "safari.search", "query": "something"}}
 - Safari New Tab: {{"action": "safari.new_tab", "url": "https://www.google.com"}}
+- Safari click first search result (real DOM click, use this instead of guessing a selector): {{"action": "safari.click_first_result"}}
+- Safari read the current page's visible text (use to answer questions about search results without OCR): {{"action": "safari.extract_text"}}
 - Chrome: {{"action": "chrome.search", "query": "something"}}
 - Chrome New Tab: {{"action": "chrome.new_tab", "url": "https://www.google.com"}}
 - Finder: {{"action": "finder.open_path", "path": "~/Downloads"}}
@@ -376,7 +379,7 @@ CRITICAL RULES — READ CAREFULLY:
 6. ONLY use open_url or safari.open_url if you are already inside a browser and need to navigate to a SPECIFIC website URL mentioned by the user.
 7. If the user says "open safari" or "start chrome", use open_app.
 8. LOOK at the screen state carefully — what app is active? What text is visible?
-9. browser.* actions (browser.click_selector, browser.click_text, browser.fill_field, browser.press_key, open_page) control a SEPARATE, hidden, Chrome-only automation browser window — NOT the real Safari/Chrome window you opened with open_app and that the user actually sees. They will silently do nothing useful there, and cannot work at all in Safari. To interact with the real, visible browser window (the normal case — including any goal that just says "search the web" or "open a browser"), use the visual/keyboard actions instead: click_text, click_at, type_text, press_hotkey, press_key, scroll. Only use browser.* when the goal explicitly asks for background/headless scraping (browser.scrape, skill.research_web, skill.web_search) rather than interacting with what's on screen.
+9. When Safari is the active/target browser, browser.click_selector, browser.click_text, browser.fill_field, browser.press_key, and browser.click_first_href_containing run for real against the visible Safari window's actual page DOM (via the Safari driver) — prefer these over guessing coordinates or OCR text for anything with a real CSS selector or exact label. In every OTHER context (no specific browser open, or a goal that explicitly asks for background/headless scraping via browser.scrape, skill.research_web, skill.web_search), browser.* instead controls a separate, hidden, Chrome-only automation browser window that is NOT what the user sees and will not affect the real screen. When in doubt, or for apps other than Safari, use the visual/keyboard actions: click_text, click_at, type_text, press_hotkey, press_key, scroll.
 10. After every action, the next iteration shows you the updated screen — READ IT.
 11. If the screen didn't change after an action, try a DIFFERENT approach — DO NOT repeat the same action with the same parameters.
 12. If the goal is already achieved (based on screen state), return done immediately.
@@ -512,6 +515,8 @@ DRIVER ACTIONS (use when target app is known to reduce steps):
 - Safari: {"action": "safari.open_url", "url": "https://www.google.com"}
 - Safari Search: {"action": "safari.search", "query": "something"}
 - Safari New Tab: {"action": "safari.new_tab", "url": "https://www.google.com"}
+- Safari click first search result (real DOM click): {"action": "safari.click_first_result"}
+- Safari read current page text: {"action": "safari.extract_text"}
 - Chrome: {"action": "chrome.search", "query": "something"}
 - Chrome New Tab: {"action": "chrome.new_tab", "url": "https://www.google.com"}
 - Finder: {"action": "finder.open_path", "path": "~/Downloads"}
@@ -624,6 +629,128 @@ class SpotifyDriver(AppDriver):
             return f"Error: Unknown Spotify action: {a}"
         return "Driver executed: Spotify"
 
+def _safari_run_js(js_code: str, timeout: float = 8.0) -> Tuple[bool, str]:
+    """
+    Execute JavaScript in Safari's frontmost document via JXA (JavaScript for
+    Automation). This drives the real, visible Safari window the user is
+    looking at -- unlike Playwright, which only automates its own bundled
+    WebKit build and cannot control the actual Safari.app at all. Requires
+    only the same Automation permission (System Settings > Privacy &
+    Security > Automation) already needed for every other AppleScript-based
+    action in this file -- confirmed to work with no extra setup.
+    """
+    encoded = json.dumps(js_code)
+    script = (
+        'var Safari = Application("Safari");\n'
+        'if (Safari.documents.length === 0) { "__NO_DOCUMENT__"; } else {\n'
+        '  var doc = Safari.documents[0];\n'
+        f'  Safari.doJavaScript({encoded}, {{in: doc}});\n'
+        '}\n'
+    )
+    try:
+        result = subprocess.run(
+            ["osascript", "-l", "JavaScript", "-e", script],
+            capture_output=True, text=True, timeout=timeout,
+        )
+        if result.returncode != 0:
+            return False, (result.stderr or "unknown error").strip()
+        out = (result.stdout or "").strip()
+        if out == "__NO_DOCUMENT__":
+            return False, "Safari has no open window/document."
+        return True, out
+    except Exception as exc:
+        return False, str(exc)
+
+
+def _safari_run_applescript(script: str, timeout: float = 8.0) -> Tuple[bool, str]:
+    try:
+        result = subprocess.run(
+            ["osascript", "-e", script],
+            capture_output=True, text=True, timeout=timeout,
+        )
+        if result.returncode != 0:
+            return False, (result.stderr or "unknown error").strip()
+        return True, (result.stdout or "").strip()
+    except Exception as exc:
+        return False, str(exc)
+
+
+# JS payloads for real DOM interaction, injected via _safari_run_js. Each is
+# a self-invoking function so it can be embedded as a single JSON-encoded
+# string and always returns a short status string.
+_SAFARI_JS_CLICK_SELECTOR = """
+(function(selector) {
+    var el = document.querySelector(selector);
+    if (!el) return "NOT_FOUND";
+    el.scrollIntoView({block: "center"});
+    el.click();
+    return "OK";
+})(%s);
+"""
+
+_SAFARI_JS_CLICK_TEXT = """
+(function(text) {
+    var needle = text.trim().toLowerCase();
+    var candidates = Array.from(document.querySelectorAll(
+        "a, button, [role=button], input[type=submit], input[type=button], summary, label"
+    ));
+    function label(el) { return (el.innerText || el.value || "").trim().toLowerCase(); }
+    var match = candidates.find(function(el) { return label(el) === needle; })
+        || candidates.find(function(el) { return label(el).indexOf(needle) !== -1; });
+    if (!match) return "NOT_FOUND";
+    match.scrollIntoView({block: "center"});
+    match.click();
+    return "OK";
+})(%s);
+"""
+
+_SAFARI_JS_FILL_FIELD = """
+(function(field, value) {
+    var needle = field.trim().toLowerCase();
+    var inputs = Array.from(document.querySelectorAll("input, textarea"));
+    function hay(el) {
+        var labelText = (el.labels && el.labels.length) ? el.labels[0].innerText : "";
+        return [el.name, el.id, el.placeholder, el.getAttribute("aria-label"), labelText]
+            .filter(Boolean).join(" ").toLowerCase();
+    }
+    var el = inputs.find(function(i) { return needle && hay(i).indexOf(needle) !== -1; });
+    if (!el && inputs.length === 1) el = inputs[0];
+    if (!el && inputs.length > 0) el = inputs[0];
+    if (!el) return "NOT_FOUND";
+    el.focus();
+    el.value = value;
+    el.dispatchEvent(new Event("input", {bubbles: true}));
+    el.dispatchEvent(new Event("change", {bubbles: true}));
+    return "OK";
+})(%s, %s);
+"""
+
+_SAFARI_JS_CLICK_FIRST_RESULT = """
+(function() {
+    var candidates = Array.from(document.querySelectorAll("#search a h3, #rso a h3"));
+    if (!candidates.length) candidates = Array.from(document.querySelectorAll("h3 a, a h3"));
+    if (!candidates.length) return "NOT_FOUND";
+    var heading = candidates[0];
+    var link = heading.closest("a") || heading;
+    link.scrollIntoView({block: "center"});
+    link.click();
+    return "OK:" + (heading.innerText || "").trim();
+})();
+"""
+
+_SAFARI_JS_SUBMIT_FOCUSED_FORM = """
+(function() {
+    var el = document.activeElement;
+    var form = (el && el.form) || document.querySelector("form");
+    if (!form) return "NO_FORM";
+    if (form.requestSubmit) { form.requestSubmit(); } else { form.submit(); }
+    return "OK";
+})();
+"""
+
+_SAFARI_JS_EXTRACT_TEXT = "document.body.innerText.slice(0, 4000);"
+
+
 class SafariDriver(AppDriver):
     app_name = "Safari"
     def supported_actions(self) -> Tuple[str, ...]:
@@ -633,25 +760,15 @@ class SafariDriver(AppDriver):
             "safari.new_tab",
             "safari.close_tab",
             "safari.reload",
+            "safari.click_first_result",
+            "safari.extract_text",
             "browser.click_text",
             "browser.click_selector",
             "browser.click_first_href_containing",
             "browser.fill_field",
             "browser.press_key",
+            "browser.extract_content",
         )
-
-    @staticmethod
-    def _selector_to_native_click(selector: str) -> Optional[Dict[str, Any]]:
-        s = str(selector or "").strip().lower()
-        if not s:
-            return None
-        if any(token in s for token in ("ytd-video-renderer", "a#video-title", "video-title", "ytd-rich-item-renderer")):
-            return {"action": "click_icon", "name": "video thumbnail"}
-        if "#rso" in s or "a h3" in s or " h3" in s:
-            return {"action": "click_icon", "name": "search result"}
-        if "youtube" in s:
-            return {"action": "click_text", "text": "YouTube"}
-        return None
 
     def can_handle(self, action: Dict[str, Any], goal: str, app_lock: str) -> bool:
         a = str(action.get("action", "")).strip().lower()
@@ -667,6 +784,7 @@ class SafariDriver(AppDriver):
                 "browser.click_first_href_containing",
                 "browser.fill_field",
                 "browser.press_key",
+                "browser.extract_content",
             )
         if "safari" in g or lock == "safari":
             return a in (
@@ -679,101 +797,131 @@ class SafariDriver(AppDriver):
                 "browser.click_first_href_containing",
                 "browser.fill_field",
                 "browser.press_key",
+                "browser.extract_content",
             )
         return False
+
     def execute(self, action: Dict[str, Any]) -> str:
         a = str(action.get("action", "")).strip().lower()
         self._ensure_app("Safari")
         if a in ("press_hotkey", "type_text", "press_key", "scroll", "click_text", "click_icon", "click_at"):
             return self._do({k: v for k, v in action.items()})
-        if a == "open_url":
+
+        if a in ("open_url", "safari.open_url", "browser.open_url"):
             url = str(action.get("url") or "").strip()
             if not url:
-                return "Error: open_url requires url."
+                return f"Error: {a} requires url."
+            ok, _out = _safari_run_applescript(f'tell application "Safari" to open location {json.dumps(url)}')
+            if ok:
+                return "Driver executed: Safari open_url"
+            # Fall back to keyboard navigation if AppleScript fails for any reason.
             self._hotkey(["command", "l"])
             self._type(url)
             self._key("return")
-            return "Driver executed: Safari open_url"
-        if a == "safari.open_url":
-            url = str(action.get("url") or "").strip()
-            self._hotkey(["command", "l"])
-            self._type(url)
-            self._key("return")
-            return "Driver executed: Safari open_url"
-        if a == "browser.open_url":
-            url = str(action.get("url") or "").strip()
-            if not url:
-                return "Error: browser.open_url requires url."
-            self._hotkey(["command", "l"])
-            self._type(url)
-            self._key("return")
-            return "Driver executed: Safari open_url"
+            return "Driver executed: Safari open_url (keyboard fallback)"
+
         if a == "safari.search":
             q = str(action.get("query") or action.get("text") or "").strip()
             if not q:
                 q = self._p._goal_search_phrase(getattr(self._p, "_current_goal", ""))
             if not q:
                 return "Error: safari.search requires query."
+            from urllib.parse import quote_plus
+            url = f"https://www.google.com/search?q={quote_plus(q)}"
+            ok, _out = _safari_run_applescript(f'tell application "Safari" to open location {json.dumps(url)}')
+            if ok:
+                return "Driver executed: Safari search"
             self._hotkey(["command", "l"])
-            # Aggressively clear the address bar
             self._key("backspace")
             time.sleep(0.1)
-            self._type(q)
+            self._type(url)
             self._key("return")
-            return "Driver executed: Safari search"
+            return "Driver executed: Safari search (keyboard fallback)"
+
         if a == "safari.new_tab":
-            self._hotkey(["command", "t"])
+            ok, _out = _safari_run_applescript(
+                'tell application "Safari" to tell window 1 to set current tab to (make new tab)'
+            )
             url = str(action.get("url") or "").strip()
             if url:
-                self._hotkey(["command", "l"])
-                self._type(url)
-                self._key("return")
+                _safari_run_applescript(f'tell application "Safari" to open location {json.dumps(url)}')
                 return f"Driver executed: Safari new_tab with URL: {url}"
-            return "Driver executed: Safari new_tab"
+            if ok:
+                return "Driver executed: Safari new_tab"
+            self._hotkey(["command", "t"])
+            return "Driver executed: Safari new_tab (keyboard fallback)"
+
         if a == "safari.close_tab":
             self._hotkey(["command", "w"])
             return "Driver executed: Safari close_tab"
+
         if a == "safari.reload":
+            ok, _out = _safari_run_applescript('tell application "Safari" to tell front document to do JavaScript "location.reload()"')
+            if ok:
+                return "Driver executed: Safari reload"
             self._hotkey(["command", "r"])
-            return "Driver executed: Safari reload"
-        if a == "browser.click_text":
+            return "Driver executed: Safari reload (keyboard fallback)"
+
+        if a in ("browser.click_text", "safari.click_text"):
             text = str(action.get("text") or "").strip()
             if not text:
-                return "Error: browser.click_text requires text."
+                return "Error: click_text requires text."
+            ok, out = _safari_run_js(_SAFARI_JS_CLICK_TEXT % json.dumps(text))
+            if ok and out.startswith("OK"):
+                return "Driver executed: Safari click_text (DOM)"
             return self._do({"action": "click_text", "text": text})
+
         if a == "browser.press_key":
             key = str(action.get("key") or "return").strip() or "return"
+            if key.lower() in ("return", "enter"):
+                ok, out = _safari_run_js(_SAFARI_JS_SUBMIT_FOCUSED_FORM)
+                if ok and out == "OK":
+                    return "Driver executed: Safari press_key (form submit via DOM)"
             return self._do({"action": "press_key", "key": key})
+
         if a == "browser.fill_field":
             field = str(action.get("field") or "").strip()
             value = str(action.get("value") or "").strip()
+            if not value:
+                return "Driver executed: Safari fill_field (no value provided)"
+            ok, out = _safari_run_js(_SAFARI_JS_FILL_FIELD % (json.dumps(field), json.dumps(value)))
+            if ok and out == "OK":
+                return "Driver executed: Safari fill_field (DOM)"
+            # Fallback: click near the field label, then type.
             if field:
                 _ = self._do({"action": "click_text", "text": field})
-            if value:
-                return self._do({"action": "type_text", "text": value})
-            return "Driver executed: Safari fill_field (no value provided)"
-        if a == "browser.click_first_href_containing" or a == "safari.click_first_href_containing":
+            return self._do({"action": "type_text", "text": value})
+
+        if a in ("browser.click_first_href_containing", "safari.click_first_href_containing", "safari.click_first_result"):
+            ok, out = _safari_run_js(_SAFARI_JS_CLICK_FIRST_RESULT)
+            if ok and out.startswith("OK"):
+                return "Driver executed: Safari click_first_result (DOM)"
             substring = str(action.get("substring") or action.get("query") or action.get("text") or "").strip()
-            goal_phrase = str(self._p._goal_search_phrase(getattr(self._p, "_current_goal", "")) or "").strip()
-            if not substring:
-                return self._do({"action": "click_icon", "name": "search result"})
-            if goal_phrase and substring.lower() == goal_phrase.lower():
-                return self._do({"action": "click_icon", "name": "search result"})
-            # Fallback: click a visible link containing the substring
-            return self._do({"action": "click_text", "text": substring})
-        if a == "browser.click_selector" or a == "safari.click_selector":
+            if substring:
+                return self._do({"action": "click_text", "text": substring})
+            return self._do({"action": "click_icon", "name": "search result"})
+
+        if a in ("browser.click_selector", "safari.click_selector"):
             selector = str(action.get("selector") or "").strip()
             if not selector:
                 return "Error: click_selector requires selector."
-            mapped = self._selector_to_native_click(selector)
-            if mapped is None:
-                # Fallback: if we can't map it, try to click the text if the selector looks like it contains text
-                if "text" in selector.lower() or "label" in selector.lower():
-                    m = re.search(r"['\"](.+?)['\"]", selector)
-                    if m:
-                        return self._do({"action": "click_text", "text": m.group(1)})
-                return "Error: Unsupported browser selector in Safari native mode."
-            return self._do(mapped)
+            ok, out = _safari_run_js(_SAFARI_JS_CLICK_SELECTOR % json.dumps(selector))
+            if ok and out == "OK":
+                return "Driver executed: Safari click_selector (DOM)"
+            if ok and out == "NOT_FOUND":
+                # Selector didn't match a real element; try it as visible text.
+                m = re.search(r"['\"](.+?)['\"]", selector)
+                if m:
+                    return self.execute({"action": "browser.click_text", "text": m.group(1)})
+                return "Error: no element matched selector in Safari."
+            return f"Error: Safari click_selector failed: {out}"
+
+        if a in ("browser.extract_content", "safari.extract_text"):
+            ok, out = _safari_run_js(_SAFARI_JS_EXTRACT_TEXT)
+            if ok:
+                return out or "(empty page text)"
+            return f"Error: could not extract Safari page text: {out}"
+
         if a.startswith("safari."):
             return f"Error: Unknown Safari action: {a}"
         return "Driver executed: Safari"
