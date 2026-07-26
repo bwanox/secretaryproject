@@ -6190,9 +6190,26 @@ class SecretaryService:
             return {"success": False, "result": "", "steps": [], "source": "goal_decomposer", "error": "No agents available"}
         summary = ""
         out_steps: List[Dict[str, Any]] = []
+        clean_goal = str(goal or "").strip()
         for i, s in enumerate(steps):
             step_goal = f"{s.get('name')}: {s.get('description')}".strip() or s.get("name") or f"step_{i+1}"
-            aid = agents[min(i, len(agents) - 1)].id
+            # Carry the original overall goal forward into every subtask.
+            # Without this, a subtask like "Open browser: Launch Safari to
+            # search the web" has zero reference to what the user actually
+            # wanted to search for -- if the model decides to search inside
+            # THIS step (since its own text says "to search the web"), it
+            # has no real topic to work with and invents one (observed:
+            # unrelated queries like "Alibaba Cloud" or "web development
+            # tutorials" for a goal that was actually about SpaceX launches).
+            if clean_goal and clean_goal.lower() not in step_goal.lower():
+                step_goal = f"{step_goal}\n\n(This step is part of the overall task: {clean_goal})"
+            # Round-robin, not clamp-to-last: clamping (min(i, len(agents)-1))
+            # dumped every subtask past the agent count onto the SAME last
+            # agent, which inherits whatever unrelated memory/identity that
+            # agent has accumulated (e.g. a "WritingAgent" ends up executing
+            # "click the search result" steps and _inject_memory_into_prompt
+            # surfaces its writing-related history as if it were relevant).
+            aid = agents[i % len(agents)].id
             res = self._agent_manager.run_agent(aid, step_goal, origin="decomposition")
             out_steps.append({"index": i + 1, "agent_id": aid, "action": step_goal, "success": bool(res.get("success")), "result": str(res.get("result") or "")[:200]})
             summary = f"{summary} {res.get('result') or ''}".strip()
@@ -7594,32 +7611,60 @@ class AgentManager:
             
         return "\n".join(constraints)
 
+    # Generic words that carry no real topical signal on their own; excluded
+    # from the keyword-overlap relevance check in _inject_memory_into_prompt
+    # so two goals don't look "related" just because they both say "with"
+    # or "your" or "this" (this is what let an unrelated agent's writing-
+    # related history get surfaced as "relevant past experience" for a
+    # browser-navigation subtask).
+    _MEMORY_RELEVANCE_STOPWORDS = frozenset({
+        "this", "that", "with", "from", "your", "have", "will", "about",
+        "into", "then", "them", "they", "their", "there", "when", "what",
+        "which", "would", "could", "should", "please", "make", "using",
+        "user", "task", "step", "goal", "action", "some", "such", "each",
+        "more", "most", "than", "also", "just", "only", "very",
+    })
+
     def _inject_memory_into_prompt(self, agent: RuntimeAgent, prompt: str) -> str:
         """Injects relevant, successful, and compressed past experiences into the prompt."""
         memory_context = []
-        
+
         if agent.short_term_memory:
             # 1. Filter: Success threshold + Similarity
-            keywords = [w.lower() for w in prompt.split() if len(w) > 3]
-            
+            keywords = [
+                w.lower() for w in prompt.split()
+                if len(w) > 3 and w.lower() not in self._MEMORY_RELEVANCE_STOPWORDS
+            ]
+
             # 2. Compress: Extract "Past Insights" rather than full outputs
             relevant_insights = []
             for run in agent.short_term_memory[-20:]:
                 run_goal = str(run.get("goal", "")).lower()
                 metrics = run.get("metrics", {})
-                
+
                 # Only keep highly successful runs (Quality > 0.75)
                 if metrics.get("quality_score", 0.0) > 0.75:
-                    # Check for semantic relevance (keyword overlap)
-                    relevance_count = sum(1 for k in keywords if k in run_goal)
-                    if relevance_count >= 2:
+                    # Check for semantic relevance (keyword overlap). Require
+                    # both an absolute minimum and a minimum share of the
+                    # current goal's real keywords, so a long/generic goal
+                    # can't false-positive off two coincidental word matches.
+                    matches = [k for k in keywords if k in run_goal]
+                    relevance_count = len(matches)
+                    relevance_ratio = relevance_count / max(1, len(keywords))
+                    if relevance_count >= 2 and relevance_ratio >= 0.3:
                         # Compress output into a brief insight
                         summary = str(run.get("summary", ""))
                         insight = summary[:150] + "..." if len(summary) > 150 else summary
                         relevant_insights.append(f"- Past Insight ({run['goal']}): {insight}")
-            
+
             if relevant_insights:
-                memory_context.append("### Relevant Past Experience (High Success):\n" + "\n".join(relevant_insights[:2]))
+                memory_context.append(
+                    "### Possibly Relevant Past Experience (background only -- "
+                    "IGNORE this section entirely if it does not describe the "
+                    "exact same task as the Current Task Instructions below; "
+                    "never substitute it for the current goal):\n"
+                    + "\n".join(relevant_insights[:2])
+                )
 
         # Inject learned procedures (already compressed)
         if agent.procedures:
