@@ -974,6 +974,21 @@ class SafariDriver(AppDriver):
             selector = str(action.get("selector") or "").strip()
             if not selector:
                 return "Error: click_selector requires selector."
+            # jQuery-only pseudo-classes (:contains, :visible, :eq, ...) are
+            # not valid native CSS -- document.querySelector throws on them,
+            # which Safari's doJavaScript silently swallows into a null
+            # result rather than a helpful error. This was observed live:
+            # the model invented "h2:contains('...') ~ a" repeatedly and
+            # burned its whole iteration budget on variations of it instead
+            # of ever switching approach. Catch the common ones up front and
+            # point straight at the reliable alternative instead of letting
+            # it fail silently or guess again.
+            if re.search(r":(contains|visible|hidden|eq|first|last)\(", selector):
+                return (
+                    f"Error: '{selector}' is not a valid CSS selector (that's jQuery-only "
+                    "syntax, not supported here). Call safari.snapshot_elements to get a "
+                    "numbered list of real elements, then use safari.click_element with an index."
+                )
             ok, out = _safari_run_js(_SAFARI_JS_CLICK_SELECTOR % json.dumps(selector))
             if ok and out == "OK":
                 return "Driver executed: Safari click_selector (DOM)"
@@ -983,6 +998,12 @@ class SafariDriver(AppDriver):
                 if m:
                     return self.execute({"action": "browser.click_text", "text": m.group(1)})
                 return "Error: no element matched selector in Safari."
+            if ok and out in ("null", "undefined", ""):
+                return (
+                    f"Error: '{selector}' is not a valid CSS selector. Call "
+                    "safari.snapshot_elements to get a numbered list of real elements, "
+                    "then use safari.click_element with an index instead of guessing a selector."
+                )
             return f"Error: Safari click_selector failed: {out}"
 
         if a in ("browser.extract_content", "safari.extract_text"):
@@ -4954,6 +4975,49 @@ class TaskAgent:
                                     "rewritten_action": parsed_action,
                                     "completed_key": completed_key,
                                 })
+                        elif action_name in (
+                            "open_app", "focus_app", "open_url",
+                            "safari.open_url", "browser.open_url",
+                        ):
+                            # Escape/reconsideration/coercion all failed to
+                            # produce a different action. For this class of
+                            # action, "run it again with identical params" is
+                            # never useful once it already succeeded (observed
+                            # live: safari.open_url on an already-open URL
+                            # repeated 3x in a row, burning the whole time
+                            # budget) -- skip execution entirely instead of
+                            # falling through to re-run it.
+                            result_str = (
+                                f"Already completed successfully ({action_name}). "
+                                "Skipped re-execution -- choose the next distinct step."
+                            )
+                            step = AgentStep(
+                                iteration=iteration,
+                                screen_state_summary=state_text[:300],
+                                llm_response=raw_response,
+                                parsed_action=parsed_action,
+                                action_result=result_str,
+                                success=True,
+                                time=datetime.now().strftime("%H:%M:%S"),
+                                duration_ms=(time.time() - iter_start) * 1000,
+                                timeline={"thought": thought},
+                            )
+                            steps.append(step)
+                            history.append({
+                                "iteration": iteration,
+                                "thought": thought,
+                                "action": parsed_action,
+                                "result": result_str,
+                                "success": True,
+                            })
+                            if self._emit:
+                                self._emit("task_agent_loop_guard", {
+                                    "iteration": iteration,
+                                    "reason": "repeated_completed_action_hard_skip",
+                                    "original_action": original_action,
+                                    "completed_key": completed_key,
+                                })
+                            continue
             action_name = str(parsed_action.get("action", "")).strip().lower()
             failed_key = self._action_key(parsed_action)
             if failed_key and failed_key in self._failed_action_keys:
@@ -4991,6 +5055,7 @@ class TaskAgent:
             # --- 6.5 Deduplication / Loop protection ---
             params_for_key = {k: v for k, v in parsed_action.items() if k != "action"}
             action_key = f"{action_name}:{json.dumps(params_for_key, sort_keys=True)}"
+
             if action_key == self._last_action_key:
                 self._consecutive_dupes += 1
             else:
