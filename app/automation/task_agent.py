@@ -5466,6 +5466,24 @@ def is_complex_task(prompt: str) -> bool:
     if word_count <= 4:
         return False
 
+    # "open <app> and go to/navigate to/visit <URL>" is a single concrete
+    # navigation action -- already one driver call (safari.open_url /
+    # browser.open_url) -- even though it superficially matches the general
+    # "open ... and ..." multi-step pattern below. Only exempt it when the
+    # URL is the last thing in the sentence: if anything follows (click,
+    # search, read, ...) it's a genuine multi-step task and falls through
+    # to the patterns below as before. Confirmed live: without this,
+    # "Open Safari and go to https://example.com." was routed through
+    # decomposition into two separate full vision-enabled agent-loop calls
+    # instead of the single fast action it actually is, burning most of a
+    # request's time budget on LLM/vision overhead for nothing.
+    single_nav_pattern = re.compile(
+        r"^(?:open|launch|start)\s+[a-z0-9 ]+?\s+and\s+(?:go\s+to|navigate\s+to|visit)\s+"
+        r"(?:https?://\S+|www\.\S+|[a-z0-9-]+\.[a-z]{2,}\S*)\s*[.!?]*\s*$"
+    )
+    if single_nav_pattern.match(lower):
+        return False
+
     # Explicit multi-step indicators
     multi_step_patterns = [
         r"\b(?:and then|then|after that|next|afterwards)\b",
