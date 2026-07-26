@@ -954,22 +954,12 @@ class SafariDriver(AppDriver):
             return "Driver executed: Safari open_url (keyboard fallback)"
 
         if a == "safari.search":
-            q = str(action.get("query") or action.get("text") or "").strip()
-            if not q:
-                q = self._p._goal_search_phrase(getattr(self._p, "_current_goal", ""))
-            if not q:
-                return "Error: safari.search requires query."
-            from urllib.parse import quote_plus
-            url = f"https://www.google.com/search?q={quote_plus(q)}"
-            ok, _out = _safari_run_applescript(f'tell application "Safari" to open location {json.dumps(url)}')
-            if ok:
-                return "Driver executed: Safari search"
-            self._hotkey(["command", "l"])
-            self._key("backspace")
-            time.sleep(0.1)
-            self._type(url)
-            self._key("return")
-            return "Driver executed: Safari search (keyboard fallback)"
+            # Delegate to skill.safari_search's verified implementation
+            # instead of duplicating the plain navigate-and-hope logic here.
+            # Whichever action name the model reaches for, it gets the same
+            # "actually confirm results loaded" behavior -- reliability
+            # shouldn't depend on the model picking the newer name.
+            return self.execute({**action, "action": "skill.safari_search"})
 
         if a == "safari.new_tab":
             ok, _out = _safari_run_applescript(
@@ -1025,7 +1015,14 @@ class SafariDriver(AppDriver):
                 _ = self._do({"action": "click_text", "text": field})
             return self._do({"action": "type_text", "text": value})
 
-        if a in ("browser.click_first_href_containing", "safari.click_first_href_containing", "safari.click_first_result"):
+        if a == "safari.click_first_result":
+            # Delegate to skill.safari_click_result's verified implementation
+            # (index=1) instead of the plain best-effort click below, so this
+            # action name gets the same NOT_FOUND/OUT_OF_RANGE distinction
+            # regardless of which name the model reaches for.
+            return self.execute({"action": "skill.safari_click_result", "index": 1})
+
+        if a in ("browser.click_first_href_containing", "safari.click_first_href_containing"):
             ok, out = _safari_run_js(_SAFARI_JS_CLICK_FIRST_RESULT)
             if ok and out.startswith("OK"):
                 return "Driver executed: Safari click_first_result (DOM)"
@@ -5406,6 +5403,45 @@ class TaskAgent:
                 and "changed=true" in result_l
             ):
                 summary = "Goal completed (first_result_clicked_changed)"
+                if self._emit:
+                    self._emit("task_agent_done", {"goal": goal, "summary": summary, "success": True, "iteration": iteration})
+                result_obj = AgentResult(
+                    success=True,
+                    summary=summary,
+                    steps=steps,
+                    total_iterations=iteration,
+                    total_duration_ms=(time.time() - start_ts) * 1000,
+                    goal=goal,
+                    learned_procedure=self._extract_procedure(steps),
+                )
+                self._store_procedure(goal, result_obj)
+                return result_obj
+
+            # Heuristic completion for "...tell me a summary / what it says"
+            # goals: once skill.summarize succeeds with substantial output,
+            # THAT is the deliverable -- don't rely on the model to notice on
+            # its own and call done. Observed live: the model produced a
+            # fully correct one-sentence summary via skill.summarize, then
+            # spent 4 more iterations waiting/re-focusing instead of ever
+            # calling done with it, and lost the whole answer to the
+            # iteration cap. Same class of gap as the target-URL completion
+            # check added earlier for navigation goals -- the loop had no
+            # objective signal that the requested deliverable already
+            # existed.
+            wants_summary = any(
+                ph in goal_stem
+                for ph in (
+                    "summar", "tell me what it says", "tell me about",
+                    "what does it say", "describe what",
+                )
+            )
+            if (
+                success
+                and wants_summary
+                and action_name == "skill.summarize"
+                and len(str(result_str or "").strip()) > 40
+            ):
+                summary = str(result_str).strip()
                 if self._emit:
                     self._emit("task_agent_done", {"goal": goal, "summary": summary, "success": True, "iteration": iteration})
                 result_obj = AgentResult(
