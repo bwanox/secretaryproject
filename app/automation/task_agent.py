@@ -2953,6 +2953,16 @@ class TaskAgent:
                        "done", "stuck", "wait", "wait_for_change",
                        "wait_for_text", "screenshot", "scroll", "set_volume"):
             return ""
+        # Generic fallback for any action not explicitly handled above (e.g.
+        # skill.research_web, skill.web_search, future actions): include the
+        # most distinctive parameter if one is present, so two calls with
+        # different substance (different query/url/text) aren't collapsed
+        # into the same dedup key just because they share an action name --
+        # only a genuinely identical call should be treated as a repeat.
+        for param_name in ("query", "url", "text", "selector", "field"):
+            val = str(parsed.get(param_name, "") or "").strip()
+            if val:
+                return f"{action}:{val}".lower()
         return f"{action}".lower()
 
     @staticmethod
@@ -4959,10 +4969,6 @@ class TaskAgent:
                     action_name = "ui.search_command"
                     self._consecutive_non_interactive = 0
 
-            if self._emit:
-                params = {k: v for k, v in parsed_action.items() if k != "action"}
-                self._emit("task_agent_step", {"goal": goal, "iteration": iteration, "action": action_name, "params": params})
-
             # 6.4 Deterministic targeting and state verification before action.
             try:
                 parsed_action = self._apply_deterministic_targeting(parsed_action, state)
@@ -5015,61 +5021,33 @@ class TaskAgent:
                                 "completed_key": completed_key,
                             })
                     else:
+                        # Unconditional fallback, symmetric with the
+                        # repeated-failed-action handling below: whatever
+                        # _coerce_completed_repeat_action returns (or a
+                        # generic wait if it has no specific rewrite for this
+                        # action type), the point is the loop must NEVER
+                        # silently fall through and re-run the exact action
+                        # that already succeeded. This applies uniformly to
+                        # every action type instead of a curated name list --
+                        # closes the same class of bug (observed live for
+                        # safari.open_url and, separately, skill.research_web
+                        # both repeating past their first success) in one
+                        # place rather than one action name at a time.
                         rewritten = self._coerce_completed_repeat_action(parsed_action, state)
-                        if rewritten is not None:
-                            parsed_action = rewritten
-                            action_name = str(parsed_action.get("action", "")).strip().lower()
-                            if self._emit:
-                                self._emit("task_agent_loop_guard", {
-                                    "iteration": iteration,
-                                    "reason": "repeated_completed_action",
-                                    "original_action": original_action,
-                                    "rewritten_action": parsed_action,
-                                    "completed_key": completed_key,
-                                })
-                        elif action_name in (
-                            "open_app", "focus_app", "open_url",
-                            "safari.open_url", "browser.open_url",
-                        ):
-                            # Escape/reconsideration/coercion all failed to
-                            # produce a different action. For this class of
-                            # action, "run it again with identical params" is
-                            # never useful once it already succeeded (observed
-                            # live: safari.open_url on an already-open URL
-                            # repeated 3x in a row, burning the whole time
-                            # budget) -- skip execution entirely instead of
-                            # falling through to re-run it.
-                            result_str = (
-                                f"Already completed successfully ({action_name}). "
-                                "Skipped re-execution -- choose the next distinct step."
-                            )
-                            step = AgentStep(
-                                iteration=iteration,
-                                screen_state_summary=state_text[:300],
-                                llm_response=raw_response,
-                                parsed_action=parsed_action,
-                                action_result=result_str,
-                                success=True,
-                                time=datetime.now().strftime("%H:%M:%S"),
-                                duration_ms=(time.time() - iter_start) * 1000,
-                                timeline={"thought": thought},
-                            )
-                            steps.append(step)
-                            history.append({
+                        parsed_action = rewritten or {
+                            "action": "wait",
+                            "seconds": 0.5,
+                            "reason": "avoid repeating completed action",
+                        }
+                        action_name = str(parsed_action.get("action", "")).strip().lower()
+                        if self._emit:
+                            self._emit("task_agent_loop_guard", {
                                 "iteration": iteration,
-                                "thought": thought,
-                                "action": parsed_action,
-                                "result": result_str,
-                                "success": True,
+                                "reason": "repeated_completed_action" if rewritten is not None else "repeated_completed_action_fallback_wait",
+                                "original_action": original_action,
+                                "rewritten_action": parsed_action,
+                                "completed_key": completed_key,
                             })
-                            if self._emit:
-                                self._emit("task_agent_loop_guard", {
-                                    "iteration": iteration,
-                                    "reason": "repeated_completed_action_hard_skip",
-                                    "original_action": original_action,
-                                    "completed_key": completed_key,
-                                })
-                            continue
             action_name = str(parsed_action.get("action", "")).strip().lower()
             failed_key = self._action_key(parsed_action)
             if failed_key and failed_key in self._failed_action_keys:
@@ -5127,6 +5105,19 @@ class TaskAgent:
                     total_duration_ms=(time.time() - start_ts) * 1000,
                     goal=goal,
                 )
+
+            if self._emit:
+                # Emitted here (right before execution), not at proposal time --
+                # this must reflect the FINAL action after every guard above
+                # (state verification, completed/failed-repeat rewriting,
+                # consecutive-dupe check) has had a chance to rewrite it.
+                # Logging the pre-guard proposal instead (the previous
+                # behavior) made every past diagnosis of a repeated-action
+                # bug ambiguous: the activity log could show the same action
+                # N times in a row with no way to tell whether it genuinely
+                # re-executed or was silently redirected to a no-op each time.
+                params = {k: v for k, v in parsed_action.items() if k != "action"}
+                self._emit("task_agent_step", {"goal": goal, "iteration": iteration, "action": action_name, "params": params})
 
             # 7. Execute action with bounded retry/fallback
             action_attempts = 0
