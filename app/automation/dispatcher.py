@@ -2356,8 +2356,24 @@ class ActionDispatcher:
             return candidate
         return candidate
 
-    @staticmethod
-    def _research_briefing_is_valid(query: str, result: str, source_urls: List[str]) -> bool:
+    # Words that are common in search-style queries ("latest SpaceX news",
+    # "recent updates on X") but describe freshness/framing rather than the
+    # actual topic -- requiring one of these specific words to appear
+    # verbatim in a correct, on-topic briefing is nonsensical (a briefing
+    # about a launch doesn't need to literally say "latest" to be about the
+    # launch). Confirmed live: a fully correct, on-topic briefing about
+    # "SpaceX Starship" was rejected as invalid because the query "latest
+    # SpaceX Starship launch news" starts with "latest" and the old check
+    # only ever looked at the query's first word.
+    _TOPIC_CHECK_STOPWORDS = frozenset({
+        "latest", "recent", "recently", "current", "currently", "new",
+        "newest", "today", "now", "update", "updates", "news", "the", "a",
+        "an", "of", "for", "on", "in", "to", "and", "or", "what", "is",
+        "are", "about", "find", "search", "look", "tell", "me",
+    })
+
+    @classmethod
+    def _research_briefing_is_valid(cls, query: str, result: str, source_urls: List[str]) -> bool:
         q = str(query or "").strip().lower()
         text = str(result or "").strip()
         if not q or not text:
@@ -2367,8 +2383,15 @@ class ActionDispatcher:
             return False
         if not any(url in text for url in list(source_urls or [])):
             return False
-        key = q.split(" ")[0]
-        if key and key not in lowered:
+        # Require at least one substantive (non-freshness-word) query term
+        # to appear, instead of hard-requiring the query's literal first
+        # word -- that word is very often a temporal/framing modifier like
+        # "latest", not the actual subject.
+        query_words = [
+            w for w in re.findall(r"[a-z0-9]+", q)
+            if len(w) > 2 and w not in cls._TOPIC_CHECK_STOPWORDS
+        ]
+        if query_words and not any(w in lowered for w in query_words):
             return False
         if "[your name]" in lowered or "[author name]" in lowered or "student style" in lowered:
             return False
