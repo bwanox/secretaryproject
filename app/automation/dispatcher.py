@@ -842,7 +842,25 @@ class ActionDispatcher:
                 self.browser = BrowserManager()
             return self.browser
         if a == "web_search":
-            query = str((params or {}).get("query", "")).strip()
+            # Accept the same param-name aliases as the sibling research_web
+            # handler below -- observed live: the model called skill.web_search
+            # with {"url": "<search text>"} right after an open_url action,
+            # apparently carrying that param name over from the previous
+            # step, and got hard-rejected instead of the search just running.
+            # Only treat "url" as a query fallback when it doesn't actually
+            # look like a URL -- a second observed call in the same run had a
+            # real "https://..." string under that key, which would be a
+            # nonsensical literal search query, not a topic to search for.
+            url_param = str((params or {}).get("url", "")).strip()
+            if re.match(r"^(https?://|www\.)", url_param, re.IGNORECASE):
+                url_param = ""
+            query = str(
+                (params or {}).get("query", "") or
+                (params or {}).get("q", "") or
+                (params or {}).get("text", "") or
+                (params or {}).get("topic", "") or
+                url_param
+            ).strip()
             if not query:
                 return "Error: query is required"
             key = f"web_search:{query.lower()}"
