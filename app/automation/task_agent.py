@@ -851,6 +851,31 @@ _SAFARI_JS_FILL_BY_INDEX = """
 
 class SafariDriver(AppDriver):
     app_name = "Safari"
+
+    @staticmethod
+    def _is_search_click_read_goal(goal: str) -> bool:
+        """
+        Goals shaped like "search X, click a result, tell me what it says".
+        For this specific shape, restrict to the three verified
+        skill.safari_* actions instead of leaving older, easier-to-misuse
+        options (browser.click_selector, browser.click_first_href_containing)
+        also on the menu. Observed live: even with clear redirect error
+        messages already in place for bad selectors/wrong backends, the
+        model doesn't reliably pivot to the correct action after a bad
+        guess -- it tries a DIFFERENT wrong thing instead (a hallucinated
+        selector, then browser.scrape, then OCR/coordinate fallbacks).
+        Removing the option outright for this task shape is more effective
+        than hoping a redirect message steers it.
+        """
+        g = str(goal or "").lower()
+        has_search = any(k in g for k in ("search", "look up", "look for"))
+        has_click = "click" in g
+        has_read = any(
+            k in g
+            for k in ("summar", "tell me what it says", "tell me about", "what does it say", "read")
+        )
+        return has_search and has_click and has_read
+
     def supported_actions(self) -> Tuple[str, ...]:
         return (
             "safari.open_url",
@@ -1021,6 +1046,17 @@ class SafariDriver(AppDriver):
             # action name gets the same NOT_FOUND/OUT_OF_RANGE distinction
             # regardless of which name the model reaches for.
             return self.execute({"action": "skill.safari_click_result", "index": 1})
+
+        if a in (
+            "browser.click_first_href_containing", "safari.click_first_href_containing",
+            "browser.click_selector", "safari.click_selector",
+        ) and self._is_search_click_read_goal(getattr(self._p, "_current_goal", "")):
+            return (
+                f"Error: '{a}' is not available for this kind of task (search, click a "
+                "result, then read/summarize it). Use skill.safari_search, then "
+                "skill.safari_click_result, then skill.safari_read_page instead -- "
+                "they are the verified, reliable path for exactly this flow."
+            )
 
         if a in ("browser.click_first_href_containing", "safari.click_first_href_containing"):
             ok, out = _safari_run_js(_SAFARI_JS_CLICK_FIRST_RESULT)
