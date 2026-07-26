@@ -320,6 +320,7 @@ DRIVER ACTIONS (preferred for known apps):
 - Safari New Tab: {{"action": "safari.new_tab", "url": "https://www.google.com"}}
 - Safari click first search result (real DOM click, use this instead of guessing a selector): {{"action": "safari.click_first_result"}}
 - Safari read the current page's visible text (use to answer questions about search results without OCR): {{"action": "safari.extract_text"}}
+- PREFERRED for "search the web and click/read a result": skill.safari_search verifies real results actually loaded (not just "navigated successfully"), skill.safari_click_result takes a plain 1-based index instead of a guessed selector, and skill.safari_read_page reads the real page text. Use these three together instead of composing safari.search + browser.click_selector + safari.extract_text by hand: {{"action": "skill.safari_search", "query": "latest SpaceX Starship launch"}}, then {{"action": "skill.safari_click_result", "index": 1}}, then {{"action": "skill.safari_read_page"}}
 - Safari list numbered clickable/fillable elements on the current page (call this FIRST whenever you need to click or fill something in Safari that isn't the first search result -- never invent a CSS selector): {{"action": "safari.snapshot_elements"}}
 - Safari click a numbered element from the last safari.snapshot_elements list: {{"action": "safari.click_element", "index": 3}}
 - Safari fill a numbered input from the last safari.snapshot_elements list: {{"action": "safari.fill_element", "index": 0, "value": "some text"}}
@@ -521,6 +522,7 @@ DRIVER ACTIONS (use when target app is known to reduce steps):
 - Safari New Tab: {"action": "safari.new_tab", "url": "https://www.google.com"}
 - Safari click first search result (real DOM click): {"action": "safari.click_first_result"}
 - Safari read current page text: {"action": "safari.extract_text"}
+- PREFERRED for "search the web and click/read a result": skill.safari_search (verifies results actually loaded), skill.safari_click_result (1-based index, no guessed selector), skill.safari_read_page -- use these three instead of composing lower-level actions by hand: {"action": "skill.safari_search", "query": "..."}, {"action": "skill.safari_click_result", "index": 1}, {"action": "skill.safari_read_page"}
 - Safari list numbered clickable/fillable elements (call first before clicking/filling anything other than the first result -- never invent a CSS selector): {"action": "safari.snapshot_elements"}
 - Safari click a numbered element: {"action": "safari.click_element", "index": 3}
 - Safari fill a numbered input: {"action": "safari.fill_element", "index": 0, "value": "some text"}
@@ -745,6 +747,33 @@ _SAFARI_JS_CLICK_FIRST_RESULT = """
 })();
 """
 
+# Shared building blocks for the skill.safari_* actions: count/click a real
+# search-result link by index instead of a guessed selector, so
+# skill.safari_search can report a truthful "N results found" (not just
+# "navigated successfully") and skill.safari_click_result can take a plain
+# 1-based index instead of the model inventing a CSS selector.
+_SAFARI_JS_COUNT_SEARCH_RESULTS = """
+(function() {
+    var candidates = Array.from(document.querySelectorAll("#search a h3, #rso a h3"));
+    if (!candidates.length) candidates = Array.from(document.querySelectorAll("h3 a, a h3"));
+    return String(candidates.length);
+})();
+"""
+
+_SAFARI_JS_CLICK_RESULT_BY_INDEX = """
+(function(idx) {
+    var candidates = Array.from(document.querySelectorAll("#search a h3, #rso a h3"));
+    if (!candidates.length) candidates = Array.from(document.querySelectorAll("h3 a, a h3"));
+    if (!candidates.length) return "NOT_FOUND:0";
+    if (idx < 1 || idx > candidates.length) return "OUT_OF_RANGE:" + candidates.length;
+    var heading = candidates[idx - 1];
+    var link = heading.closest("a") || heading;
+    link.scrollIntoView({block: "center"});
+    link.click();
+    return "OK:" + (heading.innerText || "").trim();
+})(%s);
+"""
+
 _SAFARI_JS_SUBMIT_FOCUSED_FORM = """
 (function() {
     var el = document.activeElement;
@@ -834,6 +863,9 @@ class SafariDriver(AppDriver):
             "safari.snapshot_elements",
             "safari.click_element",
             "safari.fill_element",
+            "skill.safari_search",
+            "skill.safari_click_result",
+            "skill.safari_read_page",
             "browser.click_text",
             "browser.click_selector",
             "browser.click_first_href_containing",
@@ -847,6 +879,11 @@ class SafariDriver(AppDriver):
         g = self._p._goal_stem_for_lock(goal).lower()
         lock = (app_lock or "").lower()
         if a.startswith("safari."):
+            return True
+        if a in ("skill.safari_search", "skill.safari_click_result", "skill.safari_read_page"):
+            # Unambiguously Safari-named (unlike generic browser.* actions,
+            # which could also mean Chrome) -- always real-DOM, never routed
+            # through the legacy hidden-browser dispatcher path.
             return True
         if a.startswith("browser.") and ("safari" in g or lock == "safari"):
             return a in (
@@ -1038,6 +1075,72 @@ class SafariDriver(AppDriver):
             if ok:
                 return out or "(empty page text)"
             return f"Error: could not extract Safari page text: {out}"
+
+        if a == "skill.safari_read_page":
+            # Same real-DOM text extraction as safari.extract_text, exposed
+            # under the skill.* naming the model reaches for alongside the
+            # other skill.* actions (research_web, web_search, ...).
+            ok, out = _safari_run_js(_SAFARI_JS_EXTRACT_TEXT)
+            if ok:
+                return f"Skill executed: safari_read_page\n{out or '(empty page text)'}"
+            return f"Error: safari_read_page could not extract page text: {out}"
+
+        if a == "skill.safari_search":
+            # Unlike safari.search, this VERIFIES the search actually
+            # produced real result links before reporting success -- observed
+            # live: a plain navigate-and-report-success action lets the model
+            # believe a search worked when the page never actually loaded
+            # results (e.g. "Clicked successfully" with nothing to click).
+            q = str(action.get("query") or action.get("text") or "").strip()
+            if not q:
+                q = self._p._goal_search_phrase(getattr(self._p, "_current_goal", ""))
+            if not q:
+                return "Error: skill.safari_search requires query."
+            from urllib.parse import quote_plus
+            url = f"https://www.google.com/search?q={quote_plus(q)}"
+            ok, _out = _safari_run_applescript(f'tell application "Safari" to open location {json.dumps(url)}')
+            if not ok:
+                self._hotkey(["command", "l"])
+                self._key("backspace")
+                time.sleep(0.1)
+                self._type(url)
+                self._key("return")
+            count = 0
+            for attempt in range(3):
+                time.sleep(1.0 if attempt == 0 else 1.5)
+                ok, out = _safari_run_js(_SAFARI_JS_COUNT_SEARCH_RESULTS)
+                try:
+                    count = int(out.strip()) if ok else 0
+                except Exception:
+                    count = 0
+                if count > 0:
+                    break
+            if count > 0:
+                return f"Skill executed: safari_search -- found {count} result(s) for '{q}'"
+            return (
+                f"Error: safari_search navigated to results for '{q}' but no result "
+                "links were detected after waiting -- the page may still be loading, "
+                "blocked, or showing something unexpected. Call safari.snapshot_elements "
+                "to inspect the actual current state before retrying."
+            )
+
+        if a == "skill.safari_click_result":
+            try:
+                index = int(action.get("index", 1) or 1)
+            except Exception:
+                index = 1
+            if index < 1:
+                index = 1
+            ok, out = _safari_run_js(_SAFARI_JS_CLICK_RESULT_BY_INDEX % index)
+            if ok and out.startswith("OK"):
+                title = out[3:].strip()
+                return f"Skill executed: safari_click_result -- clicked result #{index}: {title}"
+            if ok and out.startswith("OUT_OF_RANGE"):
+                available = out.split(":", 1)[-1].strip()
+                return f"Error: safari_click_result -- only {available} result(s) available, cannot click index {index}."
+            if ok and out.startswith("NOT_FOUND"):
+                return "Error: safari_click_result -- no search result links found on the current page. Call skill.safari_search first."
+            return f"Error: safari_click_result failed: {out}"
 
         if a == "safari.snapshot_elements":
             ok, out = _safari_run_js(_SAFARI_JS_SNAPSHOT_ELEMENTS)
@@ -3689,6 +3792,7 @@ class TaskAgent:
     # and incorrectly rejects them as "off-goal" no matter what the goal is.
     _RELEVANCE_EXEMPT_ACTIONS = frozenset({
         "safari.snapshot_elements", "safari.click_element", "safari.fill_element",
+        "skill.safari_click_result", "skill.safari_read_page",
         "wait", "done", "stuck", "screenshot",
         "wait_for_change", "wait_for_text", "wait_for_app",
     })
