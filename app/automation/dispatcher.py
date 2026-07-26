@@ -830,6 +830,35 @@ class ActionDispatcher:
         except Exception as exc:
             return f"Error: n8n request failed: {exc}"
 
+    @staticmethod
+    def _resolve_skill_query(params: Dict[str, Any]) -> str:
+        """
+        Resolve the search/topic text for any skill.* handler that expects a
+        "query" param, accepting the same set of alias keys observed live
+        across multiple skills -- the model carries a param name over from
+        the immediately preceding step (e.g. "url" right after an open_url
+        call) instead of using "query". Centralized here so every skill that
+        needs a query gets the same alias coverage instead of each handler
+        growing its own list one bug at a time (web_search had this fixed
+        first; research_web hit the exact same "url" mistake in a later run
+        and had no fallback at all).
+        """
+        p = params or {}
+        url_param = str(p.get("url", "")).strip()
+        if re.match(r"^(https?://|www\.)", url_param, re.IGNORECASE):
+            # A real URL string is never a sensible literal search query --
+            # only use it as a fallback when it's plain text under the
+            # wrong key, not when it's an actual link.
+            url_param = ""
+        return str(
+            p.get("query", "") or
+            p.get("q", "") or
+            p.get("text", "") or
+            p.get("topic", "") or
+            p.get("goal", "") or
+            url_param
+        ).strip()
+
     def _handle_skill(self, action: str, params: Dict[str, Any]) -> str:
         a = str(action or "").strip().lower()
         if not a:
@@ -842,25 +871,7 @@ class ActionDispatcher:
                 self.browser = BrowserManager()
             return self.browser
         if a == "web_search":
-            # Accept the same param-name aliases as the sibling research_web
-            # handler below -- observed live: the model called skill.web_search
-            # with {"url": "<search text>"} right after an open_url action,
-            # apparently carrying that param name over from the previous
-            # step, and got hard-rejected instead of the search just running.
-            # Only treat "url" as a query fallback when it doesn't actually
-            # look like a URL -- a second observed call in the same run had a
-            # real "https://..." string under that key, which would be a
-            # nonsensical literal search query, not a topic to search for.
-            url_param = str((params or {}).get("url", "")).strip()
-            if re.match(r"^(https?://|www\.)", url_param, re.IGNORECASE):
-                url_param = ""
-            query = str(
-                (params or {}).get("query", "") or
-                (params or {}).get("q", "") or
-                (params or {}).get("text", "") or
-                (params or {}).get("topic", "") or
-                url_param
-            ).strip()
+            query = self._resolve_skill_query(params)
             if not query:
                 return "Error: query is required"
             key = f"web_search:{query.lower()}"
@@ -954,11 +965,7 @@ class ActionDispatcher:
             except Exception as exc:
                 return f"Error: research_ai_news summary failed: {exc}"
         if a == "research_web":
-            query = str(
-                (params or {}).get("query", "") or
-                (params or {}).get("topic", "") or
-                (params or {}).get("goal", "")
-            ).strip()
+            query = self._resolve_skill_query(params)
             if not query:
                 return "Error: query is required"
             try:
