@@ -3771,6 +3771,24 @@ class TaskAgent:
 
     def _extract_primary_app(self, goal: str) -> str:
         g = self._goal_stem_for_lock(goal).lower()
+        # Also search the carried-forward original-goal context (appended
+        # by _run_decomposed_goal as "(This step is part of the overall
+        # task: ...)"), if present. _goal_stem_for_lock deliberately
+        # excludes this suffix for relevance-scoring purposes (it's long
+        # relative to a subtask description and was diluting the
+        # keyword-overlap score), but that's the user's own original
+        # request, not unrelated injected context/conversation history --
+        # excluding it here too caused a real bug: a decomposed subtask
+        # like "Enter search query: ..." that never repeats "Chrome"
+        # itself lost that context, fell through to the browser-preference
+        # fallback, and silently relocked to Safari mid-task even though
+        # the user explicitly said "Using Chrome" in the original request.
+        carryforward = ""
+        marker = "(this step is part of the overall task:"
+        idx = str(goal or "").lower().find(marker)
+        if idx >= 0:
+            carryforward = str(goal)[idx:].lower()
+        search_text = f"{g} {carryforward}"
         best = ""
         # Word-boundary matching only -- a plain substring fallback here
         # previously caused real false positives (e.g. "arc" -- a real
@@ -3778,7 +3796,7 @@ class TaskAgent:
         # "search", locking goals like "search the web for X" to the Arc
         # browser instead of leaving no app named at all).
         for app in self._known_apps():
-            if re.search(rf"\b{re.escape(app)}\b", g):
+            if re.search(rf"\b{re.escape(app)}\b", search_text):
                 best = app
                 break
         if not best and extract_explicit_apps is not None:
@@ -3788,7 +3806,7 @@ class TaskAgent:
                 matches = []
             if matches:
                 best = str(matches[0] or "").strip()
-        if not best and re.search(r"\bbrowser\b", g):
+        if not best and re.search(r"\bbrowser\b", search_text):
             # The goal wants "a browser" without naming one (e.g. a decomposed
             # subtask like "launch your preferred web browser"). Without this,
             # _target_app_lock stays empty and the off-goal recovery path in
