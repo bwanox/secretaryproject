@@ -1236,11 +1236,24 @@ class ChromeAgentDriver(AppDriver):
     skill.web_search elsewhere in this codebase.
 
     Registered before ChromeDriver in DriverRouter, so it takes priority
-    for the ambiguous/failure-prone actions (open_url, click/fill/extract,
-    scrape) that used to rely on blind keyboard shortcuts and OCR
-    fallbacks with no real verification. ChromeDriver's simple, mechanical
-    tab actions (new_tab/close_tab/reload/chrome.search/chrome.open_url)
-    are untouched -- those don't need a full agent invocation.
+    for essentially every Chrome-specific navigation/interaction action
+    once Chrome is locked -- including the chrome.new_tab/chrome.search/
+    chrome.open_url actions that used to go to the old keyboard-driven
+    ChromeDriver. Those must be delegated here too, not left on the old
+    path: ChromeAgentSession drives a SEPARATE, dedicated automation-
+    profile Chrome window, completely disconnected from whatever the old
+    ChromeDriver's keyboard shortcuts operate on (the real, visible Chrome
+    the user already has open). Observed live: the model opened a new tab
+    and navigated via chrome.new_tab (the real Chrome window), then called
+    browser.scrape expecting it to read that same page -- but the
+    delegated call runs against the OTHER, still-blank automation window,
+    so it repeatedly returned empty results. Routing every Chrome-specific
+    action through this one driver keeps the whole flow on a single,
+    consistent browser surface. Generic open_app/focus_app (used to
+    launch/foreground the Chrome.app icon itself, not the automation
+    profile) are unaffected -- those still go through the standard
+    dispatcher path, which is harmless since it doesn't touch either
+    Chrome surface directly.
     """
 
     app_name = "Google Chrome"
@@ -1258,11 +1271,19 @@ class ChromeAgentDriver(AppDriver):
         "browser.extract_content",
         "browser.scrape",
         "browser.set_file_input",
+        "chrome.new_tab",
+        "chrome.close_tab",
+        "chrome.reload",
+        "chrome.search",
+        "chrome.open_url",
     )
 
     def can_handle(self, action: Dict[str, Any], goal: str, app_lock: str) -> bool:
         a = str(action.get("action", "")).strip().lower()
-        if a == "chrome.browser_agent":
+        if a.startswith("chrome."):
+            # Explicit chrome.* action names are unambiguous -- claim them
+            # unconditionally, same as SafariDriver does for safari.*,
+            # rather than gating on goal-text/lock detection.
             return True
         g = self._p._goal_stem_for_lock(goal).lower()
         lock = (app_lock or "").lower()
