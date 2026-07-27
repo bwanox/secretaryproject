@@ -3956,6 +3956,33 @@ class TaskAgent:
             action_name_check = str(parsed.get("action", "")).strip().lower()
             if action_name_check in self._RELEVANCE_EXEMPT_ACTIONS:
                 return True
+            if action_name_check in ("open_app", "focus_app", "close_app"):
+                # open_app/focus_app/close_app only ever carry 2-3 tokens
+                # (action name + app name), so the keyword-overlap score
+                # below structurally penalizes them against any reasonably
+                # long, descriptive goal sentence -- confirmed live:
+                # {"action": "open_app", "application": "Chrome"} scored
+                # 0.053 (well under the 0.12 threshold) against "Using
+                # Chrome, search for the best universities in Morocco and
+                # give me information from three different websites.",
+                # even though Chrome is exactly the right, explicitly named
+                # app. What actually matters for these actions is whether
+                # the named app is the CORRECT one, not how many words
+                # overlap -- check that directly instead of scoring it.
+                app_name = str(
+                    parsed.get("application")
+                    or parsed.get("app")
+                    or parsed.get("app_name")
+                    or parsed.get("target")
+                    or ""
+                ).strip()
+                canonical = self._canonicalize_application_name(app_name)
+                if canonical:
+                    target_lock = str(getattr(self, "_target_app_lock", "") or "")
+                    if target_lock and self._app_names_equivalent(canonical, target_lock):
+                        return True
+                    if canonical.lower() in self._goal_stem_for_lock(goal).lower():
+                        return True
             score = self._relevance_score(goal, parsed)
             # Basic app mismatch heuristic
             g = self._goal_stem_for_lock(goal).lower()
