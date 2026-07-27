@@ -4599,8 +4599,14 @@ class TaskAgent:
         if not result.success or not result.learned_procedure:
             return
         try:
+            # Store the cleaned goal stem, not the raw goal -- the raw
+            # string includes injected context (current time, active
+            # agents, etc.) that changes on every single call, which would
+            # make future exact/fuzzy matching progressively less reliable
+            # as that volatile text keeps drifting from what was stored.
+            clean_goal = self._goal_stem_for_lock(goal) or goal
             proc_id = self._procedure_memory.store(
-                goal=goal,
+                goal=clean_goal,
                 steps=result.learned_procedure,
                 duration_ms=result.total_duration_ms,
             )
@@ -4625,8 +4631,12 @@ class TaskAgent:
             return None
 
         try:
+            # Match against the cleaned goal stem, matching what was
+            # actually stored (see _store_procedure) -- the raw goal
+            # includes volatile injected context (current time, etc.).
+            clean_goal = self._goal_stem_for_lock(goal) or goal
             replay_result = self._procedure_memory.generalize_and_replay(
-                goal=goal,
+                goal=clean_goal,
                 action_executor=self._execute,
                 event_emitter=self._emit,
             )

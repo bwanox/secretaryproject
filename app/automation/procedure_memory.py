@@ -448,6 +448,7 @@ def _cosine_dict(a: Dict[str, float], b: Dict[str, float]) -> float:
 # ProcedureMemory — Storage & Retrieval
 # ---------------------------------------------------------------------------
 
+class ProcedureMemory:
     """
     Persistent storage for learned automation procedures.
 
