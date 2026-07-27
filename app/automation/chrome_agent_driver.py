@@ -1,0 +1,143 @@
+"""
+Real Chrome automation backed by browser-use (https://github.com/browser-use/browser-use),
+a mature, actively-maintained agent framework built on Playwright.
+
+Unlike Safari, Playwright *can* drive the real, installed Google Chrome
+(via channel="chrome", not a bundled test browser), which is what makes a
+library-based approach viable here in a way it never was for Safari/WebKit.
+
+browser-use's Agent is a fully autonomous sub-agent -- it runs its own LLM
+loop, its own indexed-element interaction, and its own retry/self-healing
+behavior internally. It is not a set of granular primitives meant to be
+driven one call at a time by an external ReAct loop, so this module exposes
+one self-contained entry point (run_chrome_browser_task) that hands a whole
+task to it and returns a complete result -- the same shape as the existing
+skill.research_web/skill.web_search actions elsewhere in this codebase.
+
+Uses a dedicated, separate automation Chrome profile (not the user's real,
+everyday Chrome profile) -- simpler and lower-risk than attaching to a real
+profile, consistent with how the existing BrowserManager (app/automation/
+browser.py) already uses its own separate persistent profile directory
+rather than the user's real one.
+"""
+from __future__ import annotations
+
+import asyncio
+import os
+import threading
+from concurrent.futures import TimeoutError as _FuturesTimeoutError
+from typing import Optional
+
+CHROME_PROFILE_DIR = os.path.expanduser("~/.secretary_browser_use_chrome_profile")
+DEFAULT_TASK_TIMEOUT = 240.0
+
+
+class ChromeAgentSession:
+    """
+    Owns a single, persistent event loop running on a dedicated background
+    thread, plus a single lazily-created browser-use Browser (BrowserSession)
+    launched on that loop.
+
+    Playwright's async objects are bound to the event loop that created
+    them and can't be reused from a different loop -- calling asyncio.run()
+    fresh for every task would mean either relaunching Chrome every call
+    (slow, pops a new window each time) or crashing when a reused Browser
+    object is handed to a new loop. Owning one long-lived loop on a
+    dedicated thread lets the Chrome window and profile persist across
+    many calls for the lifetime of the process, while callers still see a
+    plain blocking sync function.
+    """
+
+    def __init__(self) -> None:
+        self._loop = asyncio.new_event_loop()
+        self._thread = threading.Thread(target=self._loop.run_forever, daemon=True)
+        self._thread.start()
+        self._browser = None  # created lazily on first task, on the loop thread
+
+    def _submit(self, coro, timeout: float):
+        future = asyncio.run_coroutine_threadsafe(coro, self._loop)
+        return future.result(timeout=timeout)
+
+    async def _ensure_browser(self):
+        if self._browser is None:
+            from browser_use import Browser
+
+            self._browser = Browser(
+                user_data_dir=CHROME_PROFILE_DIR,
+                channel="chrome",
+                headless=False,
+            )
+        return self._browser
+
+    async def _run_task(self, task: str) -> str:
+        from browser_use import Agent, ChatOpenAI
+
+        browser = await self._ensure_browser()
+        llm = ChatOpenAI(
+            model=os.getenv("OPENAI_MODEL", "gpt-4o") or "gpt-4o",
+            api_key=os.getenv("OPENAI_API_KEY"),
+        )
+        agent = Agent(task=task, llm=llm, browser=browser)
+        history = await agent.run()
+        try:
+            result = history.final_result()
+        except Exception:
+            result = None
+        return str(result) if result else str(history)
+
+    def run_task(self, task: str, timeout: float = DEFAULT_TASK_TIMEOUT) -> str:
+        return self._submit(self._run_task(task), timeout=timeout)
+
+    def close(self) -> None:
+        async def _stop() -> None:
+            if self._browser is not None:
+                await self._browser.stop()
+
+        try:
+            self._submit(_stop(), timeout=15.0)
+        except Exception:
+            pass
+        self._loop.call_soon_threadsafe(self._loop.stop)
+        self._thread.join(timeout=5.0)
+
+
+_lock = threading.Lock()
+_session: Optional[ChromeAgentSession] = None
+
+
+def _get_session() -> ChromeAgentSession:
+    global _session
+    with _lock:
+        if _session is None:
+            _session = ChromeAgentSession()
+        return _session
+
+
+def run_chrome_browser_task(task: str, timeout: float = DEFAULT_TASK_TIMEOUT) -> str:
+    """
+    Sync entrypoint for driver code: run a browser-use Agent against the
+    persistent, dedicated-profile Chrome session. Never raises -- returns
+    an "Error: ..." string on failure, matching the convention every other
+    driver action in this codebase uses, so a browser-use failure degrades
+    into the existing loop-protection machinery instead of crashing the run.
+    """
+    clean_task = str(task or "").strip()
+    if not clean_task:
+        return "Error: chrome.browser_agent requires a task describing what to do."
+    try:
+        session = _get_session()
+        result = session.run_task(clean_task, timeout=timeout)
+        return result.strip() if result and result.strip() else "(no result returned)"
+    except _FuturesTimeoutError:
+        return f"Error: chrome browser-use task timed out after {timeout:.0f}s."
+    except Exception as exc:
+        return f"Error: chrome browser-use task failed: {exc}"
+
+
+def shutdown_chrome_agent_session() -> None:
+    """Call on app shutdown to cleanly close the persistent Chrome session."""
+    global _session
+    with _lock:
+        if _session is not None:
+            _session.close()
+            _session = None
