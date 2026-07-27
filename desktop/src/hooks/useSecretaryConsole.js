@@ -101,6 +101,7 @@ function useSecretaryConsole() {
   const [assistantPersonaMode, setAssistantPersonaMode] = useState("default");
   const [assistantPersonaModes, setAssistantPersonaModes] = useState(DEFAULT_ASSISTANT_PERSONA_MODES);
   const [preferredBrowser, setPreferredBrowser] = useState("auto");
+  const [chromeLlmProvider, setChromeLlmProvider] = useState("gemini");
   const [assistantStatus, setAssistantStatus] = useState("Idle");
   const [assistantLatency, setAssistantLatency] = useState("Latency: -");
   const [assistantBusy, setAssistantBusy] = useState(false);
@@ -488,6 +489,7 @@ function useSecretaryConsole() {
             setAssistantPersonaModes(initial.assistant.persona_modes);
           }
           setPreferredBrowser(String(initial.assistant.preferred_browser || "auto"));
+          setChromeLlmProvider(String(initial.assistant.chrome_llm_provider || "gemini"));
           setAssistantBusy(Boolean(initial.assistant.running));
           setAssistantRoutingDebug(Boolean(initial.assistant.routing_debug ?? false));
           setMemoryPersistent(Boolean(initial.assistant.memory_persistent ?? true));
@@ -1159,6 +1161,22 @@ function useSecretaryConsole() {
         const result = await invoke("set_assistant_options", { preferred_browser: target });
         if (result?.preferred_browser) {
           setPreferredBrowser(String(result.preferred_browser));
+        }
+      } catch (error) {
+        setBannerError(formatError(error));
+      }
+    },
+    [invoke]
+  );
+
+  const onSetChromeLlmProvider = useCallback(
+    async (nextProvider) => {
+      const target = String(nextProvider || "").trim().toLowerCase() || "gemini";
+      setChromeLlmProvider(target);
+      try {
+        const result = await invoke("set_assistant_options", { chrome_llm_provider: target });
+        if (result?.chrome_llm_provider) {
+          setChromeLlmProvider(String(result.chrome_llm_provider));
         }
       } catch (error) {
         setBannerError(formatError(error));
@@ -2218,6 +2236,8 @@ function useSecretaryConsole() {
         onSetPersonaMode,
         preferredBrowser,
         onSetPreferredBrowser,
+        chromeLlmProvider,
+        onSetChromeLlmProvider,
         routingDebug: assistantRoutingDebug,
         onToggleRoutingDebug,
         onListProjectEntries: listAssistantProjectEntries,

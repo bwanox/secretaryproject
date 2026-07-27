@@ -200,6 +200,8 @@ class SecretaryService:
     ASSISTANT_SESSION_CUTOFF_SETTING_KEY = "assistant_session_cutoff_at"
     PREFERRED_BROWSER_SETTING_KEY = "preferred_browser"
     PREFERRED_BROWSER_VALUES: Tuple[str, ...] = ("auto", "safari", "chrome")
+    CHROME_LLM_PROVIDER_SETTING_KEY = "chrome_llm_provider"
+    CHROME_LLM_PROVIDER_VALUES: Tuple[str, ...] = ("gemini", "openai")
     TTS_BACKEND_VALUES: Tuple[str, ...] = ("auto", "coqui", "system", "none")
     TTS_BACKEND_DEFAULT = "auto"
     TTS_COQUI_MODEL_DEFAULT = "tts_models/en/vctk/vits"
@@ -333,6 +335,7 @@ class SecretaryService:
             os.getenv("ASSISTANT_PERSONA_MODE", PERSONA_MODE_DEFAULT)
         )
         self._preferred_browser = "auto"
+        self._chrome_llm_provider = "gemini"
         self._last_assistant_response = ""
         self._assistant_cancel_event = threading.Event()
         self._assistant_history: List[Dict[str, Any]] = []
@@ -488,6 +491,7 @@ class SecretaryService:
             self._load_assistant_persona_mode()
             self._load_assistant_session_cutoff()
             self._load_preferred_browser()
+            self._load_chrome_llm_provider()
         except Exception as exc:
             self._assistant_settings_enabled = False
             self._saved_voice_access_key = ""
@@ -1763,6 +1767,18 @@ class SecretaryService:
         if clean in self.PREFERRED_BROWSER_VALUES:
             self._preferred_browser = clean
 
+    def _load_chrome_llm_provider(self) -> None:
+        value = self._get_assistant_setting(self.CHROME_LLM_PROVIDER_SETTING_KEY)
+        clean = str(value or "").strip().lower() if value is not None else self._chrome_llm_provider
+        if clean in self.CHROME_LLM_PROVIDER_VALUES:
+            self._chrome_llm_provider = clean
+        try:
+            from app.automation.chrome_agent_driver import set_chrome_llm_provider
+
+            set_chrome_llm_provider(self._chrome_llm_provider)
+        except Exception:
+            pass
+
     def _load_assistant_session_cutoff(self) -> None:
         value = self._get_assistant_setting(self.ASSISTANT_SESSION_CUTOFF_SETTING_KEY)
         if value is None:
@@ -2161,6 +2177,7 @@ class SecretaryService:
         memory_unrestricted: Optional[bool] = None,
         persona_mode: Optional[str] = None,
         preferred_browser: Optional[str] = None,
+        chrome_llm_provider: Optional[str] = None,
     ) -> Dict[str, Any]:
         return self._assistant_service.set_assistant_options(
             use_persona=use_persona,
@@ -2168,6 +2185,7 @@ class SecretaryService:
             memory_unrestricted=memory_unrestricted,
             persona_mode=persona_mode,
             preferred_browser=preferred_browser,
+            chrome_llm_provider=chrome_llm_provider,
         )
 
     def get_recent_assistant_history(self, limit: int = 60) -> List[Dict[str, Any]]:

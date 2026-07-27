@@ -226,6 +226,7 @@ class SecretaryBridge:
             routing_debug=params.get("routing_debug"),
             persona_mode=params.get("persona_mode"),
             preferred_browser=params.get("preferred_browser"),
+            chrome_llm_provider=params.get("chrome_llm_provider"),
         )
 
     def _handle_assistant_interrupt(self, _params: Dict[str, Any]) -> Dict[str, Any]:

@@ -31,6 +31,48 @@ from typing import Optional
 CHROME_PROFILE_DIR = os.path.expanduser("~/.secretary_browser_use_chrome_profile")
 DEFAULT_TASK_TIMEOUT = 240.0
 
+LLM_PROVIDER_VALUES = ("gemini", "openai")
+
+# Default is Gemini: verified live end-to-end (real Chrome, real navigation,
+# correct extracted result, no hallucination) against Gemini's free tier via
+# browser-use's native ChatGoogle client, at zero cost -- OpenAI requires a
+# paid key/quota. Settable at runtime via set_chrome_llm_provider(), called
+# by the settings layer (SecretaryService) on load and whenever the user
+# changes the "Chrome LLM Provider" setting, so this module doesn't need to
+# import any settings/DB machinery itself.
+_llm_provider_lock = threading.Lock()
+_llm_provider = "gemini"
+
+
+def set_chrome_llm_provider(provider: str) -> None:
+    global _llm_provider
+    clean = str(provider or "").strip().lower()
+    if clean in LLM_PROVIDER_VALUES:
+        with _llm_provider_lock:
+            _llm_provider = clean
+
+
+def _get_llm_provider() -> str:
+    with _llm_provider_lock:
+        return _llm_provider
+
+
+def _build_llm():
+    provider = _get_llm_provider()
+    if provider == "openai":
+        from browser_use import ChatOpenAI
+
+        return ChatOpenAI(
+            model=os.getenv("OPENAI_MODEL", "gpt-4o") or "gpt-4o",
+            api_key=os.getenv("OPENAI_API_KEY"),
+        )
+    from browser_use import ChatGoogle
+
+    return ChatGoogle(
+        model=os.getenv("GEMINI_MODEL", "gemini-flash-latest") or "gemini-flash-latest",
+        api_key=os.getenv("GEMINI_API_KEY"),
+    )
+
 
 class ChromeAgentSession:
     """
@@ -70,13 +112,10 @@ class ChromeAgentSession:
         return self._browser
 
     async def _run_task(self, task: str) -> str:
-        from browser_use import Agent, ChatOpenAI
+        from browser_use import Agent
 
         browser = await self._ensure_browser()
-        llm = ChatOpenAI(
-            model=os.getenv("OPENAI_MODEL", "gpt-4o") or "gpt-4o",
-            api_key=os.getenv("OPENAI_API_KEY"),
-        )
+        llm = _build_llm()
         agent = Agent(task=task, llm=llm, browser=browser)
         history = await agent.run()
         try:
