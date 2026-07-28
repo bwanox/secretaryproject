@@ -5105,6 +5105,8 @@ class TaskAgent:
             try:
                 state = self._screen_capture.capture()
                 state_text = state.to_prompt_context()
+                self._state_hashes.append(self._hash_state(state))
+                self._state_hashes = self._state_hashes[-10:]
             except Exception as exc:
                 state_text = f"[Screen capture failed: {exc}]"
             history_text = self._format_history_from_dicts(history)
@@ -5261,6 +5263,24 @@ class TaskAgent:
 
             # 6. Check terminal states
             action_name = str(parsed_action.get("action", "")).strip().lower()
+            # Stuck detection: wait/wait_for_* are exempt from the general
+            # repeat-protection system (legitimately repeatable while
+            # something loads), so nothing was ever stopping a weaker model
+            # from calling wait_for_change forever against an unchanging
+            # screen. If the screen genuinely hasn't changed for 3
+            # consecutive iterations AND the model is still choosing another
+            # non-productive wait-type action (not trying anything actually
+            # different), redirect into the existing clean "stuck"
+            # termination below rather than let it spin until the outer
+            # iteration/timeout limit.
+            if self._is_stuck() and action_name in (
+                "wait", "wait_for_change", "wait_for_app", "wait_for_text", "screenshot",
+            ):
+                parsed_action = {
+                    "action": "stuck",
+                    "reason": "Screen has not changed for 3 consecutive iterations despite waiting; unable to make further progress this way.",
+                }
+                action_name = "stuck"
             if action_name == "done":
                 summary = str(parsed_action.get("summary", "Task completed"))
                 if self._emit:
