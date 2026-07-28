@@ -5104,7 +5104,7 @@ class TaskAgent:
             state: ScreenState = ScreenState(timestamp=time.time())
             try:
                 state = self._screen_capture.capture()
-                state_text = state.to_agent_context()
+                state_text = state.to_prompt_context()
             except Exception as exc:
                 state_text = f"[Screen capture failed: {exc}]"
             history_text = self._format_history_from_dicts(history)
@@ -5141,14 +5141,11 @@ class TaskAgent:
                         "remaining_plan_steps": len(self._planned_actions),
                     })
             else:
-                # 3. Call LLM (optionally with vision)
-                screenshot_b64: Optional[str] = None
-                if vision_enabled:
-                    try:
-                        screenshot_b64 = self._screen_capture.capture_screenshot_b64()
-                    except Exception:
-                        screenshot_b64 = None
-                raw_response = self._vision_aware_call(filtered_prompt, screenshot_b64)
+                # 3. Call LLM -- state_text (built above via to_prompt_context())
+                # already carries the AI vision scene description when
+                # enable_vision/_enable_ai_description is on, so no separate
+                # vision-aware call is needed here.
+                raw_response = self._llm(filtered_prompt, None)
 
                 # 4. Parse ReAct output → extract JSON action
                 thought, action_json_str = self._parse_thought_action(raw_response)
@@ -5697,44 +5694,6 @@ class TaskAgent:
             total_duration_ms=(time.time() - start_ts) * 1000,
             goal=goal,
         )
-
-    def _vision_aware_call(
-        self,
-        prompt: str,
-        screenshot_b64: Optional[str] = None,
-    ) -> str:
-        """
-        Call the LLM with an optional screenshot image attached.
-
-        When *screenshot_b64* is provided and the configured LLM supports
-        multimodal input (e.g. Gemini), the image is embedded in the request
-        as inline base64 data.  If vision is unavailable or fails, the call
-        falls back transparently to text-only.
-
-        Parameters
-        ----------
-        prompt : str
-            The text prompt / system message.
-        screenshot_b64 : str, optional
-            Base-64 encoded PNG screenshot.
-
-        Returns
-        -------
-        str
-            Raw LLM text response.
-        """
-        if screenshot_b64:
-            # Try multimodal call via VisionPayloadBuilder (if available at runtime)
-            try:
-                from app.core.vision_payload import VisionPayloadBuilder
-                _payload = VisionPayloadBuilder.from_b64(screenshot_b64, prompt, "image/png")
-                # _payload is available for cloud LLM injection; for now we annotate the prompt
-                augmented = f"[Vision context attached — screenshot embedded]\n{prompt}"
-                return self._llm(augmented, None)
-            except Exception:
-                pass  # fall through to text-only
-
-        return self._llm(prompt, None)
 
     def _parse_thought_action(self, raw_text: str) -> tuple[str, str]:
         """
