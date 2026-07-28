@@ -201,7 +201,7 @@ class SecretaryService:
     PREFERRED_BROWSER_SETTING_KEY = "preferred_browser"
     PREFERRED_BROWSER_VALUES: Tuple[str, ...] = ("auto", "safari", "chrome")
     CHROME_LLM_PROVIDER_SETTING_KEY = "chrome_llm_provider"
-    CHROME_LLM_PROVIDER_VALUES: Tuple[str, ...] = ("gemini", "openai")
+    CHROME_LLM_PROVIDER_VALUES: Tuple[str, ...] = ("gemini", "openai", "ollama")
     TTS_BACKEND_VALUES: Tuple[str, ...] = ("auto", "coqui", "system", "none")
     TTS_BACKEND_DEFAULT = "auto"
     TTS_COQUI_MODEL_DEFAULT = "tts_models/en/vctk/vits"
@@ -245,6 +245,35 @@ class SecretaryService:
         self._assistant_routing_debug = self._env_bool("ASSISTANT_ROUTING_DEBUG", False)
         self.local_llm = AssistantLLM(provider="ollama")
         self.cloud_llm = AssistantLLM(provider=self._assistant_cloud_provider)
+        # Dedicated local models for plain conversation and codegen requests
+        # specifically -- benchmarked this session against the single
+        # default local_llm model and found real wins (faster chat, no
+        # more hangs on codegen). Selected between in
+        # AssistantGenerationFlow.select_plan(); every other existing
+        # local_llm caller (memory extraction, Smart Builder, voice, etc.)
+        # is untouched and keeps using local_llm as before.
+        #
+        # num_predict is raised above the global OLLAMA_NUM_PREDICT default
+        # (512) -- qwen3:4b's "thinking" mode alone needs ~600+ tokens for
+        # even a simple prompt, so the global budget silently truncated it
+        # to an empty response. keep_alive is shortened from the global 30m
+        # default so these two evict from RAM soon after idling, since a
+        # session that touches automation (local_llm) + chat + coding in
+        # quick succession would otherwise keep all three models resident
+        # simultaneously (~19-20GB, confirmed live) with little headroom
+        # left on a 24GB machine.
+        self.chat_llm = AssistantLLM(
+            provider="ollama",
+            model=os.getenv("CHAT_MODEL", "qwen3:4b"),
+            num_predict=int(os.getenv("CHAT_MODEL_NUM_PREDICT", "2048")),
+            keep_alive=os.getenv("CHAT_MODEL_KEEP_ALIVE", "5m"),
+        )
+        self.coding_llm = AssistantLLM(
+            provider="ollama",
+            model=os.getenv("CODING_MODEL", "qwen2.5-coder:7b"),
+            num_predict=int(os.getenv("CODING_MODEL_NUM_PREDICT", "2048")),
+            keep_alive=os.getenv("CODING_MODEL_KEEP_ALIVE", "5m"),
+        )
         try:
             self._system_profile = self._build_system_profile()
         except Exception as exc:

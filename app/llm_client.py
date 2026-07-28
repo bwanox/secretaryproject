@@ -171,21 +171,27 @@ class OllamaClient:
         base_url: Optional[str] = None,
         model: Optional[str] = None,
         timeout: int = 300,
+        num_predict: Optional[int] = None,
+        keep_alive: Optional[str] = None,
     ) -> None:
         # Prefer local Ollama; fallback to Docker host if configured and local is unavailable.
         self.base_url = base_url or self._resolve_base_url()
         self.model = model or os.getenv("OLLAMA_MODEL_NAME", "llama3:8b-instruct-q4_0")
         self.timeout = timeout
-        self.keep_alive = os.getenv("OLLAMA_KEEP_ALIVE", "30m").strip() or "30m"
+        self.keep_alive = keep_alive or (os.getenv("OLLAMA_KEEP_ALIVE", "30m").strip() or "30m")
         self.generation_options: Dict[str, Any] = {}
         num_ctx = self._parse_env_int("OLLAMA_NUM_CTX")
-        num_predict = self._parse_env_int("OLLAMA_NUM_PREDICT")
+        # Explicit num_predict wins over the global env default -- lets a
+        # caller give a specific model (e.g. one with "thinking" overhead
+        # that needs more headroom than the global budget) its own value
+        # without changing the default for every other OllamaClient user.
+        resolved_num_predict = num_predict if num_predict is not None else self._parse_env_int("OLLAMA_NUM_PREDICT")
         num_thread = self._parse_env_int("OLLAMA_NUM_THREAD")
         temperature = self._parse_env_float("OLLAMA_TEMPERATURE")
         if num_ctx is not None:
             self.generation_options["num_ctx"] = num_ctx
-        if num_predict is not None:
-            self.generation_options["num_predict"] = num_predict
+        if resolved_num_predict is not None:
+            self.generation_options["num_predict"] = resolved_num_predict
         if num_thread is not None:
             self.generation_options["num_thread"] = num_thread
         if temperature is not None:
@@ -545,7 +551,13 @@ class OpenAIClient:
 
 
 class AssistantLLM:
-    def __init__(self, provider: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        provider: Optional[str] = None,
+        model: Optional[str] = None,
+        num_predict: Optional[int] = None,
+        keep_alive: Optional[str] = None,
+    ) -> None:
         resolved = (provider or os.getenv("ASSISTANT_LLM_PROVIDER", "ollama")).strip().lower()
         self.provider = resolved or "ollama"
         if self.provider == "gemini":
@@ -557,7 +569,7 @@ class AssistantLLM:
             self.base_url = "openai"
             self.model = self.client.model
         else:
-            self.client = OllamaClient(timeout=300)
+            self.client = OllamaClient(timeout=300, model=model, num_predict=num_predict, keep_alive=keep_alive)
             self.base_url = self.client.base_url
             self.model = self.client.model
 

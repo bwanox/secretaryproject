@@ -230,6 +230,7 @@ const SettingsDrawer = ({ isOpen, onClose, domains }) => {
             >
               <option value="gemini">Gemini (free)</option>
               <option value="openai">OpenAI</option>
+              <option value="ollama">Local (Qwen2.5-VL)</option>
             </select>
           </Row>
           <div style={{ fontSize: '10px', color: 'var(--dim)' }}>

@@ -31,7 +31,7 @@ from typing import Optional
 CHROME_PROFILE_DIR = os.path.expanduser("~/.secretary_browser_use_chrome_profile")
 DEFAULT_TASK_TIMEOUT = 240.0
 
-LLM_PROVIDER_VALUES = ("gemini", "openai")
+LLM_PROVIDER_VALUES = ("gemini", "openai", "ollama")
 
 # Default is Gemini: verified live end-to-end (real Chrome, real navigation,
 # correct extracted result, no hallucination) against Gemini's free tier via
@@ -65,6 +65,23 @@ def _build_llm():
         return ChatOpenAI(
             model=os.getenv("OPENAI_MODEL", "gpt-4o") or "gpt-4o",
             api_key=os.getenv("OPENAI_API_KEY"),
+        )
+    if provider == "ollama":
+        from browser_use import ChatOllama
+
+        # Hardcoded to a vision-capable model rather than reading the
+        # general-purpose OLLAMA_MODEL_NAME used elsewhere in the app --
+        # that model is typically text-only, which would silently waste
+        # every screenshot use_vision sends (see run_chrome_browser_task).
+        #
+        # num_ctx must be raised explicitly -- Ollama's default context
+        # window (4096) is smaller than a single browser-use prompt once a
+        # screenshot and DOM state are included (~7800 tokens observed live),
+        # so every call fails with exceed_context_size_error before ever
+        # producing a usable action.
+        return ChatOllama(
+            model=os.getenv("CHROME_VISION_MODEL", "qwen2.5vl:7b") or "qwen2.5vl:7b",
+            ollama_options={"num_ctx": int(os.getenv("CHROME_VISION_NUM_CTX", "16384"))},
         )
     from browser_use import ChatGoogle
 
@@ -116,7 +133,10 @@ class ChromeAgentSession:
 
         browser = await self._ensure_browser()
         llm = _build_llm()
-        agent = Agent(task=task, llm=llm, browser=browser)
+        # Explicit rather than relying on the library default -- now that a
+        # real vision-dependent provider (ollama/qwen2.5vl) exists, this
+        # flag actually matters and shouldn't silently change behind us.
+        agent = Agent(task=task, llm=llm, browser=browser, use_vision=True)
         history = await agent.run()
         try:
             result = history.final_result()
