@@ -194,6 +194,48 @@ const SettingsDrawer = ({ isOpen, onClose, domains }) => {
           <div style={{ fontSize: '10px', color: 'var(--dim)' }}>
             {(personaModes.find((mode) => mode.id === activePersonaMode)?.description || "").toString()}
           </div>
+          <Row label="Preferred Browser">
+            <select
+              value={String(assistant.preferredBrowser || "auto")}
+              onChange={(event) => assistant.onSetPreferredBrowser(event.target.value)}
+              style={{
+                border: '1px solid var(--seam)',
+                padding: '6px 8px',
+                background: 'var(--coal)',
+                color: 'var(--bright)',
+                fontFamily: 'var(--font-mono)',
+                minWidth: '170px',
+              }}
+            >
+              <option value="auto">Auto</option>
+              <option value="safari">Safari</option>
+              <option value="chrome">Chrome</option>
+            </select>
+          </Row>
+          <div style={{ fontSize: '10px', color: 'var(--dim)' }}>
+            Used for browser automation when a request doesn't name a specific browser. "Auto" prefers Safari if installed.
+          </div>
+          <Row label="Chrome LLM Provider">
+            <select
+              value={String(assistant.chromeLlmProvider || "gemini")}
+              onChange={(event) => assistant.onSetChromeLlmProvider(event.target.value)}
+              style={{
+                border: '1px solid var(--seam)',
+                padding: '6px 8px',
+                background: 'var(--coal)',
+                color: 'var(--bright)',
+                fontFamily: 'var(--font-mono)',
+                minWidth: '170px',
+              }}
+            >
+              <option value="gemini">Gemini (free)</option>
+              <option value="openai">OpenAI</option>
+              <option value="ollama">Local (Qwen2.5-VL)</option>
+            </select>
+          </Row>
+          <div style={{ fontSize: '10px', color: 'var(--dim)' }}>
+            Which LLM drives the Chrome automation agent (browser-use). Gemini uses your free-tier API key at no cost.
+          </div>
         </div>
 
         <div style={{ borderTop: '1px solid var(--seam)', paddingTop: '16px' }}>

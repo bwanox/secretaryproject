@@ -7,6 +7,26 @@ from typing import Any, Dict, List, Optional
 
 from app.llm_client import GenerationInterrupted
 
+_CODING_REQUEST_KEYWORDS = (
+    "python", "javascript", "typescript", "java ", "c++", "golang", " rust",
+    "sql query", "bash script", "shell script", "regex",
+    "function", "class ", "method", "algorithm", "script", "snippet",
+    "write code", "generate code", "code that", "program that",
+    "debug this", "fix this bug", "refactor", "implement a", "implement an",
+)
+
+
+def _looks_like_coding_request(prompt: str) -> bool:
+    """
+    Lightweight keyword heuristic (not an ML classifier, consistent with
+    is_complex_task() elsewhere in this codebase) for routing plain-local
+    requests to a code-specialized model instead of the general chat model.
+    """
+    p = (prompt or "").lower()
+    if "```" in p:
+        return True
+    return any(k in p for k in _CODING_REQUEST_KEYWORDS)
+
 
 @dataclass
 class GenerationPlan:
@@ -85,6 +105,9 @@ class AssistantGenerationFlow:
         else:
             selected_llm = h.local_llm
             prepared_prompt = prompt_for_llm
+
+        if selected_llm is h.local_llm:
+            selected_llm = h.coding_llm if _looks_like_coding_request(prepared_prompt) else h.chat_llm
 
         execution_info = h._assistant_execution_info(selected_llm=selected_llm)
         if privacy_mode == "balanced" and selected_llm is h.cloud_llm and bool(placeholder_map):

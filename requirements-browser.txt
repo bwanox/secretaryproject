@@ -1,0 +1,9 @@
+# Chrome automation extra: real, visible Chrome driven via browser-use
+# (Playwright under the hood, using the actual installed Google Chrome via
+# the "chrome" channel -- not a bundled test browser). Optional because its
+# dependency tree is heavy (mcp, google-api-python-client, anthropic,
+# openai, groq, ollama clients, etc.) and only the Chrome automation path
+# needs it -- the Safari path has no dependency on this file.
+# Install alongside requirements.txt:
+#   pip install -r requirements.txt -r requirements-browser.txt
+browser-use

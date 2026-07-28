@@ -198,6 +198,10 @@ class SecretaryService:
     AUTOMATION_TEMPLATES_SETTING_KEY = "automation_templates"
     PERSONA_MODE_SETTING_KEY = "assistant_persona_mode"
     ASSISTANT_SESSION_CUTOFF_SETTING_KEY = "assistant_session_cutoff_at"
+    PREFERRED_BROWSER_SETTING_KEY = "preferred_browser"
+    PREFERRED_BROWSER_VALUES: Tuple[str, ...] = ("auto", "safari", "chrome")
+    CHROME_LLM_PROVIDER_SETTING_KEY = "chrome_llm_provider"
+    CHROME_LLM_PROVIDER_VALUES: Tuple[str, ...] = ("gemini", "openai", "ollama")
     TTS_BACKEND_VALUES: Tuple[str, ...] = ("auto", "coqui", "system", "none")
     TTS_BACKEND_DEFAULT = "auto"
     TTS_COQUI_MODEL_DEFAULT = "tts_models/en/vctk/vits"
@@ -241,6 +245,35 @@ class SecretaryService:
         self._assistant_routing_debug = self._env_bool("ASSISTANT_ROUTING_DEBUG", False)
         self.local_llm = AssistantLLM(provider="ollama")
         self.cloud_llm = AssistantLLM(provider=self._assistant_cloud_provider)
+        # Dedicated local models for plain conversation and codegen requests
+        # specifically -- benchmarked this session against the single
+        # default local_llm model and found real wins (faster chat, no
+        # more hangs on codegen). Selected between in
+        # AssistantGenerationFlow.select_plan(); every other existing
+        # local_llm caller (memory extraction, Smart Builder, voice, etc.)
+        # is untouched and keeps using local_llm as before.
+        #
+        # num_predict is raised above the global OLLAMA_NUM_PREDICT default
+        # (512) -- qwen3:4b's "thinking" mode alone needs ~600+ tokens for
+        # even a simple prompt, so the global budget silently truncated it
+        # to an empty response. keep_alive is shortened from the global 30m
+        # default so these two evict from RAM soon after idling, since a
+        # session that touches automation (local_llm) + chat + coding in
+        # quick succession would otherwise keep all three models resident
+        # simultaneously (~19-20GB, confirmed live) with little headroom
+        # left on a 24GB machine.
+        self.chat_llm = AssistantLLM(
+            provider="ollama",
+            model=os.getenv("CHAT_MODEL", "qwen3:4b"),
+            num_predict=int(os.getenv("CHAT_MODEL_NUM_PREDICT", "2048")),
+            keep_alive=os.getenv("CHAT_MODEL_KEEP_ALIVE", "5m"),
+        )
+        self.coding_llm = AssistantLLM(
+            provider="ollama",
+            model=os.getenv("CODING_MODEL", "qwen2.5-coder:7b"),
+            num_predict=int(os.getenv("CODING_MODEL_NUM_PREDICT", "2048")),
+            keep_alive=os.getenv("CODING_MODEL_KEEP_ALIVE", "5m"),
+        )
         try:
             self._system_profile = self._build_system_profile()
         except Exception as exc:
@@ -330,6 +363,8 @@ class SecretaryService:
         self._assistant_persona_mode = normalize_persona_mode(
             os.getenv("ASSISTANT_PERSONA_MODE", PERSONA_MODE_DEFAULT)
         )
+        self._preferred_browser = "auto"
+        self._chrome_llm_provider = "gemini"
         self._last_assistant_response = ""
         self._assistant_cancel_event = threading.Event()
         self._assistant_history: List[Dict[str, Any]] = []
@@ -484,6 +519,8 @@ class SecretaryService:
             self._load_assistant_memory_unrestricted()
             self._load_assistant_persona_mode()
             self._load_assistant_session_cutoff()
+            self._load_preferred_browser()
+            self._load_chrome_llm_provider()
         except Exception as exc:
             self._assistant_settings_enabled = False
             self._saved_voice_access_key = ""
@@ -1751,6 +1788,26 @@ class SecretaryService:
             return
         self._assistant_persona_mode = normalize_persona_mode(value)
 
+    def _load_preferred_browser(self) -> None:
+        value = self._get_assistant_setting(self.PREFERRED_BROWSER_SETTING_KEY)
+        if value is None:
+            return
+        clean = str(value or "").strip().lower()
+        if clean in self.PREFERRED_BROWSER_VALUES:
+            self._preferred_browser = clean
+
+    def _load_chrome_llm_provider(self) -> None:
+        value = self._get_assistant_setting(self.CHROME_LLM_PROVIDER_SETTING_KEY)
+        clean = str(value or "").strip().lower() if value is not None else self._chrome_llm_provider
+        if clean in self.CHROME_LLM_PROVIDER_VALUES:
+            self._chrome_llm_provider = clean
+        try:
+            from app.automation.chrome_agent_driver import set_chrome_llm_provider
+
+            set_chrome_llm_provider(self._chrome_llm_provider)
+        except Exception:
+            pass
+
     def _load_assistant_session_cutoff(self) -> None:
         value = self._get_assistant_setting(self.ASSISTANT_SESSION_CUTOFF_SETTING_KEY)
         if value is None:
@@ -2148,12 +2205,16 @@ class SecretaryService:
         routing_debug: Optional[bool] = None,
         memory_unrestricted: Optional[bool] = None,
         persona_mode: Optional[str] = None,
+        preferred_browser: Optional[str] = None,
+        chrome_llm_provider: Optional[str] = None,
     ) -> Dict[str, Any]:
         return self._assistant_service.set_assistant_options(
             use_persona=use_persona,
             routing_debug=routing_debug,
             memory_unrestricted=memory_unrestricted,
             persona_mode=persona_mode,
+            preferred_browser=preferred_browser,
+            chrome_llm_provider=chrome_llm_provider,
         )
 
     def get_recent_assistant_history(self, limit: int = 60) -> List[Dict[str, Any]]:
@@ -5951,6 +6012,7 @@ class SecretaryService:
                     planning_enabled=planning_enabled_cfg,
                     replan_limit=replan_limit_cfg,
                     allowed_tools=effective_tools or None,
+                    preferred_browser=getattr(self, "_preferred_browser", None),
                 )
                 st = agent_instance._observe()
                 ws = self._capture_world_state(lightweight=True)
@@ -6615,6 +6677,7 @@ class SecretaryService:
                 replan_limit=replan_limit_cfg,
                 allowed_tools=self._effective_agent_tools(agent) if isinstance(agent, dict) else None,
                 cancel_event=cancel_event,
+                preferred_browser=getattr(self, "_preferred_browser", None),
             )
             if cloud_pref == "avoid":
                 try:

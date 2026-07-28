@@ -45,6 +45,10 @@ class AssistantService:
                 "use_persona": h._assistant_use_persona,
                 "persona_mode": h._assistant_persona_mode,
                 "persona_modes": h._available_persona_modes(),
+                "preferred_browser": h._preferred_browser,
+                "preferred_browser_values": list(h.PREFERRED_BROWSER_VALUES),
+                "chrome_llm_provider": h._chrome_llm_provider,
+                "chrome_llm_provider_values": list(h.CHROME_LLM_PROVIDER_VALUES),
                 "last_response": h._last_assistant_response,
                 "history_messages": history_messages,
                 "recent_history": ui_history,
@@ -70,6 +74,8 @@ class AssistantService:
         routing_debug: Optional[bool] = None,
         memory_unrestricted: Optional[bool] = None,
         persona_mode: Optional[str] = None,
+        preferred_browser: Optional[str] = None,
+        chrome_llm_provider: Optional[str] = None,
     ) -> Dict[str, Any]:
         h = self._host
         if use_persona is not None:
@@ -95,12 +101,38 @@ class AssistantService:
                     h.PERSONA_MODE_SETTING_KEY,
                     h._assistant_persona_mode,
                 )
+        if preferred_browser is not None:
+            clean_browser = str(preferred_browser or "").strip().lower()
+            if clean_browser in h.PREFERRED_BROWSER_VALUES:
+                h._preferred_browser = clean_browser
+                if h._assistant_settings_enabled:
+                    h._set_assistant_setting(
+                        h.PREFERRED_BROWSER_SETTING_KEY,
+                        h._preferred_browser,
+                    )
+        if chrome_llm_provider is not None:
+            clean_provider = str(chrome_llm_provider or "").strip().lower()
+            if clean_provider in h.CHROME_LLM_PROVIDER_VALUES:
+                h._chrome_llm_provider = clean_provider
+                if h._assistant_settings_enabled:
+                    h._set_assistant_setting(
+                        h.CHROME_LLM_PROVIDER_SETTING_KEY,
+                        h._chrome_llm_provider,
+                    )
+                try:
+                    from app.automation.chrome_agent_driver import set_chrome_llm_provider
+
+                    set_chrome_llm_provider(h._chrome_llm_provider)
+                except Exception:
+                    pass
         return {
             "use_persona": h._assistant_use_persona,
             "routing_debug": h._assistant_routing_debug,
             "memory_unrestricted": h._assistant_memory_unrestricted,
             "persona_mode": h._assistant_persona_mode,
             "persona_modes": h._available_persona_modes(),
+            "preferred_browser": h._preferred_browser,
+            "chrome_llm_provider": h._chrome_llm_provider,
         }
 
     def get_recent_assistant_history(self, limit: int = 60) -> List[Dict[str, Any]]:

@@ -326,6 +326,7 @@ DRIVER ACTIONS (preferred for known apps):
 - Safari fill a numbered input from the last safari.snapshot_elements list: {{"action": "safari.fill_element", "index": 0, "value": "some text"}}
 - Chrome: {{"action": "chrome.search", "query": "something"}}
 - Chrome New Tab: {{"action": "chrome.new_tab", "url": "https://www.google.com"}}
+- PREFERRED for any web task when Chrome is the active/locked browser (search, click a result, fill a form, extract content, etc.): chrome.browser_agent hands the WHOLE task to a real, autonomous browser-driving agent that handles searching, clicking, and reading in one call -- do NOT compose it step by step with browser.click_selector/browser.extract_content when Chrome is the target; describe the complete outcome you need instead: {{"action": "chrome.browser_agent", "task": "search for the latest SpaceX Starship launch news, click a result, and summarize it in one sentence"}}
 - Finder: {{"action": "finder.open_path", "path": "~/Downloads"}}
 - Notes: {{"action": "notes.create_note", "text": "..." }}
 - Calendar: {{"action": "calendar.create_event", "title": "Meeting", "date": "tomorrow", "time": "3pm"}}
@@ -384,7 +385,7 @@ CRITICAL RULES — READ CAREFULLY:
 6. ONLY use open_url or safari.open_url if you are already inside a browser and need to navigate to a SPECIFIC website URL mentioned by the user.
 7. If the user says "open safari" or "start chrome", use open_app.
 8. LOOK at the screen state carefully — what app is active? What text is visible?
-9. When Safari is the active/target browser and you need to click or fill something that ISN'T just "the first search result," call safari.snapshot_elements FIRST, then act on a numbered index with safari.click_element / safari.fill_element. NEVER invent a CSS selector for browser.click_selector — if you don't have a selector visible on screen or from a snapshot, you cannot know a real one, and guessing produces "NOT_FOUND" or clicks the wrong thing. browser.click_text, browser.fill_field, browser.press_key, and browser.click_first_href_containing also run for real against the visible Safari window's actual page DOM (via the Safari driver) when Safari is the target. In every OTHER context (no specific browser open, or a goal that explicitly asks for background/headless scraping via browser.scrape, skill.research_web, skill.web_search), browser.* instead controls a separate, hidden, Chrome-only automation browser window that is NOT what the user sees and will not affect the real screen. When in doubt, or for apps other than Safari, use the visual/keyboard actions: click_text, click_at, type_text, press_hotkey, press_key, scroll.
+9. When Safari is the active/target browser and you need to click or fill something that ISN'T just "the first search result," call safari.snapshot_elements FIRST, then act on a numbered index with safari.click_element / safari.fill_element. NEVER invent a CSS selector for browser.click_selector — if you don't have a selector visible on screen or from a snapshot, you cannot know a real one, and guessing produces "NOT_FOUND" or clicks the wrong thing. browser.click_text, browser.fill_field, browser.press_key, and browser.click_first_href_containing also run for real against the visible Safari window's actual page DOM (via the Safari driver) when Safari is the target. When Chrome is the active/target browser instead, prefer chrome.browser_agent directly — it hands your whole task to a real, autonomous browser-driving agent instead of you composing browser.* actions by hand (though browser.open_url/click_selector/click_first_href_containing/fill_field/extract_content/scrape do also run for real against a visible, dedicated automation Chrome window if you use them directly with Chrome as the target). In every OTHER context (no specific browser open, or a goal that explicitly asks for background/headless scraping via skill.research_web, skill.web_search), browser.* instead controls a separate, hidden automation browser window that is NOT what the user sees and will not affect the real screen. When in doubt, or for apps other than Safari/Chrome, use the visual/keyboard actions: click_text, click_at, type_text, press_hotkey, press_key, scroll.
 10. After every action, the next iteration shows you the updated screen — READ IT.
 11. If the screen didn't change after an action, try a DIFFERENT approach — DO NOT repeat the same action with the same parameters.
 12. If the goal is already achieved (based on screen state), return done immediately.
@@ -528,6 +529,7 @@ DRIVER ACTIONS (use when target app is known to reduce steps):
 - Safari fill a numbered input: {"action": "safari.fill_element", "index": 0, "value": "some text"}
 - Chrome: {"action": "chrome.search", "query": "something"}
 - Chrome New Tab: {"action": "chrome.new_tab", "url": "https://www.google.com"}
+- PREFERRED for any web task when Chrome is the active/locked browser: chrome.browser_agent hands the whole task to a real autonomous browser-driving agent (search, click, extract, in one call) -- describe the complete outcome rather than composing browser.click_selector/browser.extract_content by hand: {"action": "chrome.browser_agent", "task": "search for X, click a result, and summarize it"}
 - Finder: {"action": "finder.open_path", "path": "~/Downloads"}
 - Notes: {"action": "notes.create_note", "text": "..." }
 - Calendar: {"action": "calendar.create_event", "title": "Meeting", "date": "tomorrow", "time": "3pm"}
@@ -1214,6 +1216,99 @@ class SafariDriver(AppDriver):
             return f"Error: Unknown Safari action: {a}"
         return "Driver executed: Safari"
 
+
+class ChromeAgentDriver(AppDriver):
+    """
+    Real Chrome automation backed by browser-use (a mature, actively
+    maintained agent framework built on Playwright) instead of the
+    keyboard-only/OCR-fallback approach in ChromeDriver below. Unlike
+    Safari, Playwright can genuinely drive the real, installed Chrome
+    (channel="chrome"), which is what makes adopting a proven open-source
+    library viable here in a way it never was for Safari/WebKit.
+
+    browser-use's Agent is a fully autonomous sub-agent -- it runs its own
+    LLM loop, indexed-element interaction, and retry logic internally.
+    Rather than exposing its internals as granular actions for this outer
+    ReAct loop to call one at a time (fighting the grain of how the
+    library is designed), this driver delegates the WHOLE current goal to
+    it in one call and returns a complete result -- the same
+    self-contained-capability shape already used by skill.research_web/
+    skill.web_search elsewhere in this codebase.
+
+    Registered before ChromeDriver in DriverRouter, so it takes priority
+    for essentially every Chrome-specific navigation/interaction action
+    once Chrome is locked -- including the chrome.new_tab/chrome.search/
+    chrome.open_url actions that used to go to the old keyboard-driven
+    ChromeDriver. Those must be delegated here too, not left on the old
+    path: ChromeAgentSession drives a SEPARATE, dedicated automation-
+    profile Chrome window, completely disconnected from whatever the old
+    ChromeDriver's keyboard shortcuts operate on (the real, visible Chrome
+    the user already has open). Observed live: the model opened a new tab
+    and navigated via chrome.new_tab (the real Chrome window), then called
+    browser.scrape expecting it to read that same page -- but the
+    delegated call runs against the OTHER, still-blank automation window,
+    so it repeatedly returned empty results. Routing every Chrome-specific
+    action through this one driver keeps the whole flow on a single,
+    consistent browser surface. Generic open_app/focus_app (used to
+    launch/foreground the Chrome.app icon itself, not the automation
+    profile) are unaffected -- those still go through the standard
+    dispatcher path, which is harmless since it doesn't touch either
+    Chrome surface directly.
+    """
+
+    app_name = "Google Chrome"
+
+    def supported_actions(self) -> Tuple[str, ...]:
+        return ("chrome.browser_agent",)
+
+    _DELEGATED_ACTIONS = (
+        "open_url",
+        "browser.open_url",
+        "browser.click_text",
+        "browser.click_selector",
+        "browser.click_first_href_containing",
+        "browser.fill_field",
+        "browser.extract_content",
+        "browser.scrape",
+        "browser.set_file_input",
+        "chrome.new_tab",
+        "chrome.close_tab",
+        "chrome.reload",
+        "chrome.search",
+        "chrome.open_url",
+    )
+
+    def can_handle(self, action: Dict[str, Any], goal: str, app_lock: str) -> bool:
+        a = str(action.get("action", "")).strip().lower()
+        if a.startswith("chrome."):
+            # Explicit chrome.* action names are unambiguous -- claim them
+            # unconditionally, same as SafariDriver does for safari.*,
+            # rather than gating on goal-text/lock detection.
+            return True
+        g = self._p._goal_stem_for_lock(goal).lower()
+        lock = (app_lock or "").lower()
+        if lock in ("chrome", "google chrome") or "chrome" in g:
+            return a in self._DELEGATED_ACTIONS
+        return False
+
+    def execute(self, action: Dict[str, Any]) -> str:
+        a = str(action.get("action", "")).strip().lower()
+        if a == "chrome.browser_agent":
+            task = str(action.get("task") or action.get("query") or action.get("goal") or "").strip()
+        else:
+            # Generic browser.*/open_url actions: delegate the whole
+            # current goal, not just this one step -- browser-use will
+            # handle whatever multi-step work is needed (search, click,
+            # extract, ...) autonomously in a single call, so the model
+            # doesn't need to keep issuing individual granular actions.
+            task = str(getattr(self._p, "_current_goal", "") or "").strip()
+        if not task:
+            return "Error: chrome.browser_agent requires a task/goal to work with."
+        from app.automation.chrome_agent_driver import run_chrome_browser_task
+
+        return run_chrome_browser_task(task)
+
+
 class ChromeDriver(AppDriver):
     app_name = "Google Chrome"
     def supported_actions(self) -> Tuple[str, ...]:
@@ -1848,6 +1943,7 @@ class DriverRouter:
         self._drivers: List[AppDriver] = [
             FinderDriver(parent),
             SafariDriver(parent),
+            ChromeAgentDriver(parent),
             ChromeDriver(parent),
             VSCodeDriver(parent),
             XcodeDriver(parent),
@@ -1921,10 +2017,12 @@ class TaskAgent:
         replan_limit: Optional[int] = None,
         allowed_tools: Optional[List[str]] = None,
         cancel_event: Optional[threading.Event] = None,
+        preferred_browser: Optional[str] = None,
     ) -> None:
         self._llm = llm_generator
         self._execute = action_executor
         self._desktop = desktop_controller
+        self._preferred_browser = str(preferred_browser or "").strip().lower()
         self._max_iterations = max_iterations
         self._step_delay = step_delay
         self._governor = governor
@@ -2069,7 +2167,7 @@ class TaskAgent:
         self._consecutive_non_interactive = 0
         self._last_action_key = ""
         self._stuck_recovery_attempted = False
-        self._target_app_lock = self._extract_primary_app(goal)
+        self._target_app_lock = self._extract_primary_app(goal) or self._resolve_preferred_browser(goal)
         self._last_action_time = 0.0
         self._assumed_active_app = ""
         self._assumed_active_until = 0.0
@@ -3694,17 +3792,34 @@ class TaskAgent:
 
     def _extract_primary_app(self, goal: str) -> str:
         g = self._goal_stem_for_lock(goal).lower()
+        # Also search the carried-forward original-goal context (appended
+        # by _run_decomposed_goal as "(This step is part of the overall
+        # task: ...)"), if present. _goal_stem_for_lock deliberately
+        # excludes this suffix for relevance-scoring purposes (it's long
+        # relative to a subtask description and was diluting the
+        # keyword-overlap score), but that's the user's own original
+        # request, not unrelated injected context/conversation history --
+        # excluding it here too caused a real bug: a decomposed subtask
+        # like "Enter search query: ..." that never repeats "Chrome"
+        # itself lost that context, fell through to the browser-preference
+        # fallback, and silently relocked to Safari mid-task even though
+        # the user explicitly said "Using Chrome" in the original request.
+        carryforward = ""
+        marker = "(this step is part of the overall task:"
+        idx = str(goal or "").lower().find(marker)
+        if idx >= 0:
+            carryforward = str(goal)[idx:].lower()
+        search_text = f"{g} {carryforward}"
         best = ""
-        # Prefer full-word matches, then fall back to substring matches.
+        # Word-boundary matching only -- a plain substring fallback here
+        # previously caused real false positives (e.g. "arc" -- a real
+        # browser name in _known_apps() -- matching inside the word
+        # "search", locking goals like "search the web for X" to the Arc
+        # browser instead of leaving no app named at all).
         for app in self._known_apps():
-            if re.search(rf"\b{re.escape(app)}\b", g):
+            if re.search(rf"\b{re.escape(app)}\b", search_text):
                 best = app
                 break
-        if not best:
-            for app in self._known_apps():
-                if app in g:
-                    best = app
-                    break
         if not best and extract_explicit_apps is not None:
             try:
                 matches = extract_explicit_apps(goal, limit=1)
@@ -3712,7 +3827,7 @@ class TaskAgent:
                 matches = []
             if matches:
                 best = str(matches[0] or "").strip()
-        if not best and re.search(r"\bbrowser\b", g):
+        if not best and re.search(r"\bbrowser\b", search_text):
             # The goal wants "a browser" without naming one (e.g. a decomposed
             # subtask like "launch your preferred web browser"). Without this,
             # _target_app_lock stays empty and the off-goal recovery path in
@@ -3726,6 +3841,33 @@ class TaskAgent:
         if not best:
             return ""
         return self._canonicalize_application_name(best)
+
+    def _resolve_preferred_browser(self, goal: str) -> str:
+        """
+        Fallback browser choice when _extract_primary_app found no app
+        named in the goal at all (e.g. "search the web for X" -- no
+        "browser" keyword either, so _extract_primary_app's own narrow
+        fallback branch above doesn't fire). Without this, such goals
+        locked to no app and generic browser.* actions silently fell
+        through to the legacy dispatcher instead of either real browser.
+
+        Order: persisted user preference (self._preferred_browser, "safari"
+        or "chrome") -> the existing Safari-first installed-browser
+        fallback (same one _extract_primary_app already uses) -> "".
+        Explicit in-prompt mentions ("using Chrome"/"in Safari") are
+        unaffected -- this only runs when _extract_primary_app returned
+        nothing at all.
+        """
+        pref = self._preferred_browser
+        if pref == "chrome":
+            return self._canonicalize_application_name("google chrome")
+        if pref == "safari":
+            return self._canonicalize_application_name("safari")
+        if _fallback_installed_browser is not None:
+            fallback = _fallback_installed_browser("")
+            if fallback:
+                return self._canonicalize_application_name(fallback)
+        return ""
 
     def _violates_target_app_lock(self, parsed: Dict[str, Any], goal: str) -> bool:
         if not self._target_app_lock:
@@ -3835,6 +3977,33 @@ class TaskAgent:
             action_name_check = str(parsed.get("action", "")).strip().lower()
             if action_name_check in self._RELEVANCE_EXEMPT_ACTIONS:
                 return True
+            if action_name_check in ("open_app", "focus_app", "close_app"):
+                # open_app/focus_app/close_app only ever carry 2-3 tokens
+                # (action name + app name), so the keyword-overlap score
+                # below structurally penalizes them against any reasonably
+                # long, descriptive goal sentence -- confirmed live:
+                # {"action": "open_app", "application": "Chrome"} scored
+                # 0.053 (well under the 0.12 threshold) against "Using
+                # Chrome, search for the best universities in Morocco and
+                # give me information from three different websites.",
+                # even though Chrome is exactly the right, explicitly named
+                # app. What actually matters for these actions is whether
+                # the named app is the CORRECT one, not how many words
+                # overlap -- check that directly instead of scoring it.
+                app_name = str(
+                    parsed.get("application")
+                    or parsed.get("app")
+                    or parsed.get("app_name")
+                    or parsed.get("target")
+                    or ""
+                ).strip()
+                canonical = self._canonicalize_application_name(app_name)
+                if canonical:
+                    target_lock = str(getattr(self, "_target_app_lock", "") or "")
+                    if target_lock and self._app_names_equivalent(canonical, target_lock):
+                        return True
+                    if canonical.lower() in self._goal_stem_for_lock(goal).lower():
+                        return True
             score = self._relevance_score(goal, parsed)
             # Basic app mismatch heuristic
             g = self._goal_stem_for_lock(goal).lower()
@@ -4430,8 +4599,14 @@ class TaskAgent:
         if not result.success or not result.learned_procedure:
             return
         try:
+            # Store the cleaned goal stem, not the raw goal -- the raw
+            # string includes injected context (current time, active
+            # agents, etc.) that changes on every single call, which would
+            # make future exact/fuzzy matching progressively less reliable
+            # as that volatile text keeps drifting from what was stored.
+            clean_goal = self._goal_stem_for_lock(goal) or goal
             proc_id = self._procedure_memory.store(
-                goal=goal,
+                goal=clean_goal,
                 steps=result.learned_procedure,
                 duration_ms=result.total_duration_ms,
             )
@@ -4456,8 +4631,12 @@ class TaskAgent:
             return None
 
         try:
+            # Match against the cleaned goal stem, matching what was
+            # actually stored (see _store_procedure) -- the raw goal
+            # includes volatile injected context (current time, etc.).
+            clean_goal = self._goal_stem_for_lock(goal) or goal
             replay_result = self._procedure_memory.generalize_and_replay(
-                goal=goal,
+                goal=clean_goal,
                 action_executor=self._execute,
                 event_emitter=self._emit,
             )
