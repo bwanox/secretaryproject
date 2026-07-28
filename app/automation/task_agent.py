@@ -166,7 +166,6 @@ DEFAULT_VISION_ENABLED = os.getenv("SECRETARY_VISION_ENABLED", "true").lower() i
     "true", "1", "yes", "on",
 )
 DEFAULT_FULL_CAPTURE_INTERVAL = int(os.getenv("TASK_AGENT_FULL_CAPTURE_INTERVAL", "3") or "3")
-REPAIR_MAX_ATTEMPTS = 2
 SEMANTIC_MIN_SCORE = float(os.getenv("TASK_AGENT_SEMANTIC_MIN_SCORE", "0.12"))
 APP_FOCUS_CONFIDENCE_SECONDS = float(os.getenv("TASK_AGENT_FOCUS_CONFIDENCE_SECONDS", "8.0"))
 SCREEN_CHANGE_MIN_DELTA = float(os.getenv("TASK_AGENT_SCREEN_CHANGE_MIN_DELTA", "0.08"))
@@ -2076,6 +2075,14 @@ class TaskAgent:
                 try:
                     vx, vy, vconf, method = self._desktop._ai_locate_complex_element(name_to_find)
                     if vx is not None and vy is not None and float(vconf or 0) >= 0.1:
+                        # This calls self._desktop.click_at directly, bypassing
+                        # self._execute/dispatcher.dispatch's own governor
+                        # check -- gate it the same way dispatcher gates
+                        # moderate-risk actions.
+                        if self._governor is not None and not self._governor.ask_permission(
+                            f"Click at ({vx},{vy}) to find '{name_to_find}' (vision-located, self-healing)"
+                        ):
+                            return False, ""
                         self._desktop.click_at(vx, vy)
                         return True, f"Self-healing success: Vision found '{name_to_find}' at ({vx},{vy}) conf={vconf:.2f}."
                 except Exception:
@@ -2731,6 +2738,15 @@ class TaskAgent:
             # Safety: block dangerous commands (shared with dispatcher/smart_fallback)
             if is_dangerous_text(cmd_text):
                 return f"Error: shell.run blocked dangerous command: {cmd_text}"
+            # This path executes arbitrary shell commands directly, bypassing
+            # self._execute/dispatcher.dispatch (which does its own governor
+            # check downstream) -- the blocklist above is not a substitute
+            # for real user approval, so gate it the same way dispatcher
+            # gates severe-hazard actions.
+            if self._governor is not None and not self._governor.ask_permission_strict(
+                f"Run shell command: {cmd_text}"
+            ):
+                return f"Denied by user: shell.run blocked (no approval): {cmd_text}"
             try:
                 result = _sp.run(
                     cmd_text,
@@ -3550,28 +3566,6 @@ class TaskAgent:
         return "\n".join(lines)
 
     @staticmethod
-    def _format_history(steps: List[AgentStep]) -> str:
-        """Format previous steps as context for LLM."""
-        if not steps:
-            return ""
-        lines: List[str] = []
-        for step in steps[-10:]:  # last 10 steps for better context
-            action_desc = "unknown"
-            if step.parsed_action:
-                action_desc = step.parsed_action.get("action", "unknown")
-                params = {k: v for k, v in step.parsed_action.items()
-                          if k != "action" and v}
-                if params:
-                    action_desc += f" {json.dumps(params)}"
-            status = "✓" if step.success else "✗"
-            result_short = (step.action_result or "")[:200]
-            screen_ctx = step.screen_state_summary or ""
-            lines.append(
-                f"  Step {step.iteration} {screen_ctx}: [{status}] {action_desc} → {result_short}"
-            )
-        return "\n".join(lines)
-
-    @staticmethod
     def _format_plan(plan: List[Dict[str, Any]]) -> str:
         if not plan:
             return "(none)"
@@ -3869,67 +3863,6 @@ class TaskAgent:
                 return self._canonicalize_application_name(fallback)
         return ""
 
-    def _violates_target_app_lock(self, parsed: Dict[str, Any], goal: str) -> bool:
-        if not self._target_app_lock:
-            return False
-        action = parsed.get("action", "")
-        if isinstance(action, str) and "." in action:
-            prefix = action.split(".", 1)[0].strip().lower()
-            implied = prefix
-            if implied == "browser":
-                if self._target_app_lock.lower() in ("safari", "google chrome", "chrome", "firefox"):
-                    return False
-            if implied == "chrome":
-                implied = "google chrome"
-            if implied == "settings":
-                implied = "system settings"
-            if implied and implied != self._target_app_lock.lower():
-                if implied in self._goal_stem_for_lock(goal).lower():
-                    return False
-                return True
-        if action in ("open_app", "focus_app", "close_app", "wait_for_app", "assert_app", "play_music", "stop_music"):
-            app = parsed.get("application") or parsed.get("app") or parsed.get("app_name") or parsed.get("target") or ""
-            if app and not self._app_names_equivalent(str(app), self._target_app_lock):
-                stem = self._goal_stem_for_lock(goal).lower()
-                if app.lower() in stem:
-                    return False
-                return True
-        # Opening a URL implicitly targets a browser; treat as violation if lock is a non-browser app
-        if action == "open_url" and self._target_app_lock and self._target_app_lock.lower() not in ("safari", "google chrome", "chrome", "firefox"):
-            return True
-        return False
-
-    def _attempt_repair_and_retry(self, prev_response: str, goal: str, history: str, screen_state_text: str) -> Optional[Dict[str, Any]]:
-        for _ in range(REPAIR_MAX_ATTEMPTS):
-            driver_actions: List[str] = []
-            try:
-                driver_actions = self._driver_router.list_actions()
-            except Exception:
-                driver_actions = []
-            repair_prompt = (
-                "Your previous response violated the strict JSON action schema.\n"
-                f"Valid action types are: {sorted(ALLOWED_ACTIONS_SET)}\n"
-                f"Driver action types are also allowed: {driver_actions[:30]}\n"
-                'Return ONLY a single JSON object with an "action" field and required parameters. No markdown.\n'
-                f"Previous invalid response:\n{prev_response}\n"
-                "Reissue a corrected JSON now."
-            )
-            try:
-                candidate = self._call_llm(repair_prompt)
-            except Exception:
-                candidate = ""
-            parsed = self._parse_action(candidate)
-            if parsed is not None:
-                if parsed.get("action") in ALLOWED_ACTIONS_SET:
-                    return parsed
-                try:
-                    if self._driver_router.supports(parsed, goal, self._target_app_lock):
-                        return parsed
-                except Exception:
-                    pass
-            prev_response = candidate
-        return None
-
     def _request_reconsideration(self, reason: str, goal: str, history: str, screen_state_text: str) -> Optional[Dict[str, Any]]:
         driver_actions: List[str] = []
         try:
@@ -4091,20 +4024,6 @@ class TaskAgent:
             "and", "then", "first", "result", "item", "search",
         }
         return {tok for tok in tokens if tok not in stop_words}
-
-    def _ground_parameters(self, parsed: Dict[str, Any], state: ScreenState, goal: str) -> Dict[str, Any]:
-        action = parsed.get("action", "")
-        if action == "click_text":
-            target = str(parsed.get("text", "")).strip()
-            if state.visible_text and all(target != t for t in state.visible_text):
-                candidates = difflib.get_close_matches(target, state.visible_text, n=1, cutoff=0.6)
-                if candidates:
-                    parsed["text"] = candidates[0]
-        if action in ("open_app", "focus_app") and self._target_app_lock:
-            app = parsed.get("application", "")
-            if app and self._app_names_equivalent(str(app), self._target_app_lock):
-                parsed["application"] = self._target_app_lock
-        return parsed
 
     def _apply_cached_click_override(self, parsed: Dict[str, Any], state: ScreenState) -> Dict[str, Any]:
         action = parsed.get("action", "")
@@ -4336,7 +4255,11 @@ class TaskAgent:
         action = str(parsed.get("action", "")).strip().lower()
         if action in ("click_text", "browser.click_text"):
             text = str(parsed.get("text", "")).strip().lower()
-            if "first video" in text or "first result" in text:
+            # Only worth scrolling for more content if the page actually has
+            # a meaningful amount of visible text already -- on a sparse/
+            # still-loading page, scrolling won't reveal anything a wait
+            # wouldn't, so don't waste the attempt.
+            if ("first video" in text or "first result" in text) and len(state.visible_text or []) >= 5:
                 return {"action": "scroll", "amount": -250}
             if WAIT_CONDITIONS_AVAILABLE:
                 return {"action": "wait_for_change", "timeout": 2}
@@ -4348,6 +4271,14 @@ class TaskAgent:
             if WAIT_CONDITIONS_AVAILABLE:
                 return {"action": "wait_for_change", "timeout": 2}
         if action.startswith("browser.") and self._target_app_lock:
+            # If state already shows the target app focused, another
+            # focus_app would just get coerced into a no-op "already
+            # focused" wait by the repeat-protection system -- go straight
+            # to waiting for the page itself to change instead.
+            if self._app_names_equivalent(state.app_name or "", self._target_app_lock):
+                if WAIT_CONDITIONS_AVAILABLE:
+                    return {"action": "wait_for_change", "timeout": 2}
+                return {"action": "wait", "seconds": 1.2}
             return {"action": "focus_app", "application": self._target_app_lock}
         return None
 
