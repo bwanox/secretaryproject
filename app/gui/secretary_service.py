@@ -6715,7 +6715,22 @@ class SecretaryService:
         except Exception as exc:
             self._append_activity(f"[_run_task_agent] agent.run() raised: {exc}", level="error")
             _release_task_agent_goal()
-            return None
+            # Return a well-formed failure payload instead of None -- None
+            # tells the caller to fall through to the legacy quick-automation
+            # path, which was never designed to recover from a mid-run agent
+            # crash and can itself hang with no clear result reaching the
+            # user. An unexpected exception here should surface as a clean,
+            # immediate failure, not a second, unrelated attempt.
+            return {
+                "action_name": "Task agent automation",
+                "success": False,
+                "result": f"Automation failed: {exc}",
+                "steps": [],
+                "source": "task_agent",
+                "total_iterations": 0,
+                "total_duration_ms": 0.0,
+                "goal": prompt,
+            }
 
         if agent_result is None:
             self._append_activity("[_run_task_agent] agent.run() returned None", level="warning")
