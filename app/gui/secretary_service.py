@@ -2244,6 +2244,40 @@ class SecretaryService:
     def clear_assistant_memory(self) -> Dict[str, Any]:
         return self._memory_service.clear_assistant_memory()
 
+    def list_learned_procedures(self) -> Dict[str, Any]:
+        """Learned desktop-automation procedures, mirroring list_assistant_memory's shape."""
+        if not PROCEDURE_MEMORY_AVAILABLE:
+            return {"procedures": [], "available": False}
+        try:
+            return {"procedures": ProcedureMemory().list_procedures(), "available": True}
+        except Exception as exc:
+            return {"procedures": [], "available": False, "error": str(exc)}
+
+    def delete_learned_procedure(self, procedure_id: str) -> Dict[str, Any]:
+        if not PROCEDURE_MEMORY_AVAILABLE:
+            return {"deleted": False, "available": False}
+        try:
+            deleted = ProcedureMemory().delete_procedure(str(procedure_id or ""))
+            return {"deleted": bool(deleted)}
+        except Exception as exc:
+            return {"deleted": False, "error": str(exc)}
+
+    def list_chrome_procedures(self) -> Dict[str, Any]:
+        """Learned Chrome browsing procedures (a separate store from desktop automation's)."""
+        try:
+            from app.automation import chrome_procedure_memory
+            return {"procedures": chrome_procedure_memory.list_procedures(), "available": True}
+        except Exception as exc:
+            return {"procedures": [], "available": False, "error": str(exc)}
+
+    def delete_chrome_procedure(self, procedure_id: str) -> Dict[str, Any]:
+        try:
+            from app.automation import chrome_procedure_memory
+            deleted = chrome_procedure_memory.delete_procedure(str(procedure_id or ""))
+            return {"deleted": bool(deleted)}
+        except Exception as exc:
+            return {"deleted": False, "error": str(exc)}
+
     def reset_assistant_session(self) -> Dict[str, Any]:
         return self._assistant_service.reset_assistant_session()
 
@@ -4289,6 +4323,28 @@ class SecretaryService:
             style_guidance.append("[Pacing] Slower, more considered response. Acknowledge depth before proceeding.")
         else:
             style_guidance.append("[Pacing] Direct and efficient.")
+
+        # execution_plan itself (with the real use_memory) isn't built until
+        # after this point, so this is a memory-blind preview of its
+        # constraints -- good enough for attachment_grounding, which is
+        # known now. Supplementary only: the is_short+has_attachment_context
+        # combination above already has its own specific guidance; this
+        # covers the gap that combination doesn't -- a longer message with
+        # attachment context, which nothing above currently addresses at all.
+        try:
+            preview_constraints = self._assistant_execution_planner._constraints_from_analysis(
+                analysis=prompt_analysis,
+                profile=execution_profile,
+                has_attachment_context=has_attachment_context,
+                use_memory=False,
+            )
+        except Exception:
+            preview_constraints = []
+        if "attachment_grounding" in preview_constraints and not is_short:
+            task_guidance.append(
+                "[Constraint] Attached-file context is available. Read it and ground your response in "
+                "what it actually says rather than answering generically."
+            )
 
         stage_started_at = time.perf_counter()
         memory_context = None
