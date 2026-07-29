@@ -918,17 +918,11 @@ class ProcedureMemory:
         # Sort by score ascending (worst first)
         scored.sort(key=lambda x: x[1])
 
-        # Remove excess
+        # Remove excess -- reuse delete_procedure so index+file removal go
+        # through one real, tested path instead of duplicating its logic.
         to_remove = len(procs) - MAX_STORED_PROCEDURES
         for pid, _ in scored[:to_remove]:
-            procs.pop(pid, None)
-            # Also remove the file
-            path = self._dir / f"{pid}.json"
-            try:
-                if path.exists():
-                    path.unlink()
-            except Exception:
-                pass
+            self.delete_procedure(pid)
 
     @staticmethod
     def _step_to_dispatcher_command(step: ProcedureStep) -> Optional[Dict[str, Any]]:

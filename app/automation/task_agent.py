@@ -142,6 +142,7 @@ class AgentStep:
     time: str = ""  # formatted time string (HH:MM:SS)
     duration_ms: float = 0.0
     timeline: Dict[str, Any] = field(default_factory=dict)
+    confidence: float = 0.0
 
 
 @dataclass
@@ -5279,6 +5280,15 @@ class TaskAgent:
                 parsed_action = self._apply_deterministic_targeting(parsed_action, state)
             except Exception:
                 pass
+            # If this exact click target was already located here before,
+            # skip the OCR/vision lookup and go straight to the cached
+            # coordinates -- deterministic targeting above already cleaned
+            # up the target text, so the cache key it produces matches.
+            try:
+                parsed_action = self._apply_cached_click_override(parsed_action, state)
+                action_name = str(parsed_action.get("action", "")).strip().lower()
+            except Exception:
+                pass
             try:
                 state_ok, corrective_action, verify_reason = self._state_verification_before_action(parsed_action, state, goal)
             except Exception:
@@ -5490,9 +5500,34 @@ class TaskAgent:
             if success:
                 self._consecutive_failures = 0
                 self._consume_planned_action_if_matched(parsed_action)
+                try:
+                    self._update_ui_cache_from_state(parsed_action, state)
+                except Exception:
+                    pass
             else:
                 self._consecutive_failures += 1
             self._record_action_outcome(parsed_action, success, result_str)
+
+            # Post-action state, captured ahead of AgentStep construction
+            # (moved up from just before the goal-completion check below,
+            # which still reuses this same capture) so confidence scoring
+            # -- which needs both pre- and post-action state -- can run
+            # before the step is built and emitted.
+            post_state: Optional[ScreenState] = None
+            try:
+                post_state = self._screen_capture.capture_lightweight()
+            except Exception:
+                post_state = None
+
+            confidence = 0.0
+            if post_state is not None:
+                try:
+                    change_delta = self._screen_change_confidence(state, post_state)
+                    confidence = self._compute_action_confidence(
+                        state, post_state, parsed_action, result_str, change_delta
+                    )
+                except Exception:
+                    confidence = 0.0
 
             step = AgentStep(
                 iteration=iteration,
@@ -5504,6 +5539,7 @@ class TaskAgent:
                 time=datetime.now().strftime("%H:%M:%S"),
                 duration_ms=(time.time() - iter_start) * 1000,
                 timeline={"thought": thought},
+                confidence=confidence,
             )
             steps.append(step)
             history.append({
@@ -5520,14 +5556,10 @@ class TaskAgent:
                     "action": action_name,
                     "result": result_str,
                     "success": success,
+                    "confidence": confidence,
                 })
 
             # Goal-completion check after each step.
-            post_state: Optional[ScreenState] = None
-            try:
-                post_state = self._screen_capture.capture_lightweight()
-            except Exception:
-                post_state = None
             goal_done, done_reason = self._goal_completed(goal, post_state)
             if goal_done:
                 summary = f"Goal completed ({done_reason})"

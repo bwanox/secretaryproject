@@ -46,6 +46,13 @@ class ExecutionPlan:
     use_cloud: bool = False
     utility: Dict[str, float] = field(default_factory=dict)
     metadata: Dict[str, Any] = field(default_factory=dict)
+    # Populated only for the hybrid_reply step: the real RoutingPlan
+    # (router_result/scores/decision) already computed here to derive
+    # use_cloud accurately, reused by _resolve_step_decision at execution
+    # time instead of calling AssistantRoutingEngine.decide() a second
+    # time (classify_intent() can itself fall back to a real LLM call on
+    # low lexical confidence, so recomputing would double that cost).
+    cached_routing_plan: Optional[Any] = None
 
 
 class AssistantExecutionPlanner:
@@ -173,6 +180,7 @@ class AssistantExecutionPlanner:
         use_tools = False
         use_rag = False
         use_cloud = False
+        cached_routing_plan: Optional[Any] = None
 
         if force_direct_reply:
             step = "direct_reply"
@@ -199,7 +207,18 @@ class AssistantExecutionPlanner:
         elif cloud_available and profile.name == "deep":
             step = "hybrid_reply"
             objective = "balance_reasoning_and_latency"
-            use_cloud = True
+            # Compute the real routing decision now (not a blind True) so
+            # use_cloud actually reflects what _resolve_step_decision will
+            # independently arrive at -- cache it so execution reuses this
+            # same decision instead of recomputing it.
+            try:
+                cached_routing_plan = self._host._assistant_routing_engine.decide(
+                    prompt_for_llm, user_fast_mode=False
+                )
+                use_cloud = cached_routing_plan.decision.get("route") == "cloud"
+            except Exception:
+                cached_routing_plan = None
+                use_cloud = True
         else:
             step = "direct_reply"
             objective = "answer_user_goal"
@@ -232,6 +251,7 @@ class AssistantExecutionPlanner:
             use_rag=use_rag,
             use_tools=use_tools,
             use_cloud=use_cloud,
+            cached_routing_plan=cached_routing_plan,
             utility={
                 "attachment": attachment_utility,
                 "memory": memory_utility,

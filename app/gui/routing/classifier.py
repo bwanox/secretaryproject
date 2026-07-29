@@ -249,6 +249,41 @@ def classify_high_level_intent_lightweight(prompt: str, _file_refs: Optional[Any
     if _is_vision_query(lower):
         return {"route": "reasoning", "confidence": 0.85, "intent": "reasoning", "vision": True}
 
+    # --- Document analysis, system control, and web search each have a
+    # real handler (_run_document_analysis/_run_system_control/
+    # _run_web_search in secretary_service.py) but none of their trigger
+    # phrases were ever checked here, so they were unreachable. Checked
+    # before automation_signals below (which already contains overlapping
+    # words like "pdf"/"volume"/"mute"/"search ") deliberately, so these
+    # more specific intents take priority over the generic automation
+    # fallback for prompts that actually mean this. Kept narrow (verb
+    # phrases, not bare keywords like "pdf" or "volume" alone) to avoid
+    # hijacking existing working automation routing for e.g. "export as
+    # pdf" or "open Google Chrome".
+    document_analysis_signals = (
+        "@file(", "summarize this document", "summarize the document",
+        "summarize this pdf", "summarize the pdf",
+    )
+    if any(sig in lower for sig in document_analysis_signals) or (
+        ".pdf" in lower and any(v in lower for v in ("summarize", "analyze", "what does", "read this"))
+    ):
+        return {"route": "document_analysis", "confidence": 0.75}
+
+    system_control_signals = (
+        "mute my", "unmute my", "volume up", "volume down", "raise the volume",
+        "lower the volume", "brightness", "turn on wifi", "turn off wifi",
+        "turn on bluetooth", "turn off bluetooth", "airplane mode",
+        "do not disturb", "lock my screen", "lock the screen",
+        "restart the computer", "shut down the computer", "put my mac to sleep",
+        "sleep the computer",
+    )
+    if any(sig in lower for sig in system_control_signals):
+        return {"route": "system_control", "confidence": 0.75}
+
+    web_search_signals = ("search for", "search the web for", "look up", "find online")
+    if any(sig in lower for sig in web_search_signals):
+        return {"route": "web_search", "confidence": 0.72}
+
     automation_signals = (
         "open ",
         "close ",

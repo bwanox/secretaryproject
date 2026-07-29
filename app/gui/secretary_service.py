@@ -4546,7 +4546,14 @@ class SecretaryService:
             elif normalized == "rag_reply":
                 local_decision = {"route": "local", "reason": "execution_plan_rag"}
             elif normalized == "hybrid_reply":
-                routing_plan = self._assistant_routing_engine.decide(
+                # Reuse the RoutingPlan build_plan() already computed (to
+                # derive execution_plan.use_cloud accurately) instead of
+                # calling decide() a second time -- classify_intent() can
+                # itself fall back to a real LLM call on low lexical
+                # confidence, so recomputing would double that cost for
+                # every hybrid_reply request.
+                cached_plan = getattr(execution_plan, "cached_routing_plan", None)
+                routing_plan = cached_plan if cached_plan is not None else self._assistant_routing_engine.decide(
                     prompt_for_llm,
                     user_fast_mode=False,
                 )
@@ -7332,6 +7339,13 @@ class SecretaryService:
         try:
             if self.dispatcher and self.dispatcher.browser:
                 self.dispatcher.browser.close()
+        except Exception:
+            pass
+
+        try:
+            from app.automation.chrome_agent_driver import shutdown_chrome_agent_session
+
+            shutdown_chrome_agent_session()
         except Exception:
             pass
 
@@ -11306,6 +11320,13 @@ Return ONLY the JSON, no explanation.'''
             dispatcher = self._svc._get_dispatcher()
             if dispatcher and dispatcher.browser:
                 dispatcher.browser.close()
+        except Exception:
+            pass
+
+        try:
+            from app.automation.chrome_agent_driver import shutdown_chrome_agent_session
+
+            shutdown_chrome_agent_session()
         except Exception:
             pass
 
