@@ -168,6 +168,10 @@ function useSecretaryConsole() {
   const [prediction, setPrediction] = useState("");
   const [userState, setUserState] = useState(null);
   const [innerDialogue, setInnerDialogue] = useState("");
+  const [calendarSummary, setCalendarSummary] = useState(null);
+  const [procedureRows, setProcedureRows] = useState([]);
+  const [performanceTrend, setPerformanceTrend] = useState(null);
+  const [procedureStatus, setProcedureStatus] = useState("Idle");
   const [memoryIntensity, setMemoryIntensity] = useState("balanced"); // "minimal", "balanced", "deep"
   const [selectedMemoryEntry, setSelectedMemoryEntry] = useState(null);
 
@@ -1866,6 +1870,58 @@ function useSecretaryConsole() {
     [invoke]
   );
 
+  const refreshCalendarSummary = useCallback(async () => {
+    try {
+      const result = await invoke("calendar_summary", {});
+      setCalendarSummary(result || null);
+    } catch (error) {
+      setBannerError(formatError(error));
+    }
+  }, [invoke]);
+
+  const listLearnedProcedures = useCallback(async () => {
+    setBannerError("");
+    setProcedureStatus("Loading...");
+    try {
+      const result = await invoke("procedure_list", {});
+      const rows = Array.isArray(result.procedures) ? result.procedures : [];
+      setProcedureRows(rows);
+      setProcedureStatus(`${rows.length} procedures`);
+    } catch (error) {
+      setProcedureStatus("Failed");
+      setBannerError(formatError(error));
+    }
+  }, [invoke]);
+
+  const deleteLearnedProcedure = useCallback(
+    async (procedureId) => {
+      setBannerError("");
+      try {
+        const result = await invoke("procedure_delete", { procedure_id: procedureId });
+        if (result.deleted) {
+          setProcedureRows((prev) => prev.filter((row) => row.id !== procedureId));
+          setProcedureStatus(`Deleted procedure ${procedureId}`);
+        } else {
+          setProcedureStatus(`Procedure ${procedureId} was not found`);
+        }
+      } catch (error) {
+        setProcedureStatus("Delete failed");
+        setBannerError(formatError(error));
+      }
+    },
+    [invoke]
+  );
+
+  const getProcedurePerformanceTrend = useCallback(async () => {
+    setBannerError("");
+    try {
+      const result = await invoke("procedure_performance_trend", {});
+      setPerformanceTrend(result || null);
+    } catch (error) {
+      setBannerError(formatError(error));
+    }
+  }, [invoke]);
+
   const onReinforceMemory = useCallback(
     async (memoryId) => {
       setBannerError("");
@@ -2201,7 +2257,14 @@ function useSecretaryConsole() {
     if (activeDomain === "memory" && previous !== "memory") {
       refreshAssistantMemory();
     }
-  }, [activeDomain, refreshAssistantMemory]);
+    if (activeDomain === "overview" && previous !== "overview") {
+      refreshCalendarSummary();
+    }
+    if (activeDomain === "procedures" && previous !== "procedures") {
+      listLearnedProcedures();
+      getProcedurePerformanceTrend();
+    }
+  }, [activeDomain, refreshAssistantMemory, refreshCalendarSummary, listLearnedProcedures, getProcedurePerformanceTrend]);
 
   return {
     navEntries,
@@ -2225,6 +2288,16 @@ function useSecretaryConsole() {
         onStartEventBus: startEventBus,
         onStopEventBus: stopEventBus,
         onOpenExternal: openExternal,
+        calendarSummary,
+        onGetCalendarSummary: refreshCalendarSummary,
+      },
+      procedures: {
+        procedureRows,
+        procedureStatus,
+        performanceTrend,
+        onListLearnedProcedures: listLearnedProcedures,
+        onDeleteLearnedProcedure: deleteLearnedProcedure,
+        onGetProcedurePerformanceTrend: getProcedurePerformanceTrend,
       },
       assistant: {
         prompt,

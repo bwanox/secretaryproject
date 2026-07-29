@@ -2282,6 +2282,32 @@ class SecretaryService:
         except Exception as exc:
             return {"available": False, "error": str(exc)}
 
+    def get_calendar_summary(self) -> Dict[str, Any]:
+        """
+        On-demand snapshot of today's calendar events + pending reminders,
+        for the frontend's Overview "Next Up" section -- reuses the
+        already-real, live-verified CalendarContextFetcher rather than
+        building a separate on-demand path.
+        """
+        try:
+            from app.context.fetchers import CalendarContextFetcher
+
+            ctx = CalendarContextFetcher.fetch()
+            next_item = None
+            if ctx.today_events:
+                next_item = ctx.today_events[0]
+            elif ctx.upcoming_meetings:
+                next_item = ctx.upcoming_meetings[0]
+            return {
+                "available": True,
+                "next": next_item,
+                "today_event_count": len(ctx.today_events),
+                "reminder_count": len(ctx.upcoming_meetings),
+                "free_busy_status": ctx.free_busy_status,
+            }
+        except Exception as exc:
+            return {"available": False, "error": str(exc)}
+
     def list_chrome_procedures(self) -> Dict[str, Any]:
         """Learned Chrome browsing procedures (a separate store from desktop automation's)."""
         try:

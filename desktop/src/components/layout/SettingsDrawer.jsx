@@ -236,6 +236,12 @@ const SettingsDrawer = ({ isOpen, onClose, domains }) => {
           <div style={{ fontSize: '10px', color: 'var(--dim)' }}>
             Which LLM drives the Chrome automation agent (browser-use). Gemini uses your free-tier API key at no cost.
           </div>
+          <Row label="Routing Debug">
+            <ToggleSquare value={assistant.routingDebug} onChange={(next) => assistant.onToggleRoutingDebug(next)} />
+          </Row>
+          <div style={{ fontSize: '10px', color: 'var(--dim)' }}>
+            Verbose routing/capability-selection detail in assistant responses.
+          </div>
         </div>
 
         <div style={{ borderTop: '1px solid var(--seam)', paddingTop: '16px' }}>

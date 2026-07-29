@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 
 function MemoryDomain({
   memoryRows,
@@ -35,6 +35,8 @@ function MemoryDomain({
   onContinueMemorySession,
   onEndMemorySession,
 }) {
+  const [stateDraft, setStateDraft] = useState({ mentally: "", emotionally: "", physically: "" });
+
   const filteredRows = useMemo(() => {
     const q = String(memorySearch || "").trim().toLowerCase();
     if (!q) return memoryRows || [];
@@ -126,13 +128,15 @@ function MemoryDomain({
       </div>
 
       {/* State Awareness Layer */}
-      {userState && (
-        <div className="state-awareness-layer" style={{ marginBottom: '24px', padding: '16px', border: '1px solid var(--seam)', backgroundColor: 'rgba(255, 255, 255, 0.02)', borderRadius: '4px' }}>
-          <div style={{ color: 'var(--dim)', fontSize: '11px', marginBottom: '8px', fontFamily: 'var(--font-mono)', display: 'flex', justifyContent: 'space-between' }}>
-            <span>🧬 CURRENT STATE</span>
+      <div className="state-awareness-layer" style={{ marginBottom: '24px', padding: '16px', border: '1px solid var(--seam)', backgroundColor: 'rgba(255, 255, 255, 0.02)', borderRadius: '4px' }}>
+        <div style={{ color: 'var(--dim)', fontSize: '11px', marginBottom: '8px', fontFamily: 'var(--font-mono)', display: 'flex', justifyContent: 'space-between' }}>
+          <span>🧬 CURRENT STATE</span>
+          {userState && (
             <span style={{ opacity: 0.6 }}>LAST UPDATED: {new Date(userState.updated_at).toLocaleTimeString()}</span>
-          </div>
-          <div style={{ display: 'flex', gap: '24px' }}>
+          )}
+        </div>
+        {userState && (
+          <div style={{ display: 'flex', gap: '24px', marginBottom: '12px' }}>
             <div>
               <div style={{ color: 'var(--dim)', fontSize: '10px' }}>MENTALLY</div>
               <div style={{ color: 'var(--bright)', fontSize: '14px', textTransform: 'uppercase' }}>{userState.mentally}</div>
@@ -146,8 +150,29 @@ function MemoryDomain({
               <div style={{ color: 'var(--bright)', fontSize: '14px', textTransform: 'uppercase' }}>{userState.physically}</div>
             </div>
           </div>
+        )}
+        <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+          {['mentally', 'emotionally', 'physically'].map((field) => (
+            <input
+              key={field}
+              value={stateDraft[field]}
+              onChange={(e) => setStateDraft((prev) => ({ ...prev, [field]: e.target.value }))}
+              placeholder={field.toUpperCase()}
+              style={{ background: 'transparent', border: '1px solid var(--seam)', color: 'var(--bright)', fontFamily: 'var(--font-mono)', fontSize: '11px', padding: '4px 6px', width: '110px' }}
+            />
+          ))}
+          <button
+            onClick={() => {
+              onUpdateUserState(stateDraft);
+              setStateDraft({ mentally: "", emotionally: "", physically: "" });
+            }}
+            disabled={!stateDraft.mentally && !stateDraft.emotionally && !stateDraft.physically}
+            style={{ border: '1px solid var(--amber)', color: 'var(--amber)', padding: '4px 10px', fontSize: '11px', background: 'transparent' }}
+          >
+            [UPDATE STATE]
+          </button>
         </div>
-      )}
+      </div>
 
       {/* Inner Dialogue Layer */}
       {innerDialogue && (

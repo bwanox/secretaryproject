@@ -5,6 +5,7 @@ import LogsDomain from "./domains/LogsDomain.jsx";
 import MemoryDomain from "./domains/MemoryDomain.jsx";
 import OverviewDomain from "./domains/OverviewDomain.jsx";
 import PersonaDomain from "./domains/PersonaDomain.jsx";
+import ProceduresDomain from "./domains/ProceduresDomain.jsx";
 import VoiceDomain from "./domains/VoiceDomain.jsx";
 
 function DomainRouter({ activeDomain, domains, compact = false }) {
@@ -21,6 +22,8 @@ function DomainRouter({ activeDomain, domains, compact = false }) {
       return <PersonaDomain {...domains.persona} />;
     case "memory":
       return <MemoryDomain {...domains.memory} />;
+    case "procedures":
+      return <ProceduresDomain {...domains.procedures} />;
     case "logs":
       return <LogsDomain {...domains.logs} />;
     case "voice":

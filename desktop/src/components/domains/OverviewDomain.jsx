@@ -10,6 +10,8 @@ function OverviewDomain({
   onStartEventBus,
   onStopEventBus,
   onOpenExternal,
+  calendarSummary,
+  onGetCalendarSummary,
 }) {
   const stats = [
     {
@@ -86,6 +88,30 @@ function OverviewDomain({
         <div className="stat-meta mono">
           Queue {runtime.queue_depth} · Last event {runtime.last_event || "-"}
         </div>
+      </section>
+
+      <section className="section">
+        <div className="section-title" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+          <span>Next Up</span>
+          <button type="button" className="ghost-btn" onClick={onGetCalendarSummary}>
+            Refresh
+          </button>
+        </div>
+        {calendarSummary?.available === false ? (
+          <div className="stat-meta mono">Calendar unavailable</div>
+        ) : calendarSummary?.next ? (
+          <div className="stat-meta mono">
+            {calendarSummary.next.title}
+            {calendarSummary.next.start_time ? ` — ${calendarSummary.next.start_time}` : ""}
+          </div>
+        ) : (
+          <div className="stat-meta mono">Nothing on the calendar right now</div>
+        )}
+        {calendarSummary?.available && (
+          <div className="stat-meta mono">
+            {calendarSummary.today_event_count} event(s) today · {calendarSummary.reminder_count} reminder(s) pending
+          </div>
+        )}
       </section>
 
       <section className="section">

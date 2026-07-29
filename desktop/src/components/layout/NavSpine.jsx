@@ -8,6 +8,7 @@ const DOMAIN_ICONS = {
   event_bus: "≋",
   persona: "◬",
   memory: "⌬",
+  procedures: "⚙",
   logs: "⊞",
   voice: "◉",
 };
