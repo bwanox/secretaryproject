@@ -207,6 +207,91 @@ class CalendarContextFetcher:
         return reminders[:20]
 
     @staticmethod
+    def fetch_imminent(lookahead_minutes: int = 15) -> List[Dict[str, Any]]:
+        """
+        Return calendar events / reminders starting within the next
+        lookahead_minutes, each as {"title", "minutes_until", "kind"}.
+
+        Does the "is this imminent" comparison with AppleScript's own date
+        arithmetic (current date, "+ N minutes") rather than fetching a
+        human-readable start_time string and parsing it back in Python --
+        AppleScript's `short date string`/`time string` format is locale-
+        dependent, confirmed live (constructing a test date by round-
+        tripping a US-formatted string through `date "..."` silently
+        produced a date two years off on this machine's locale). Comparing
+        actual date values inside AppleScript sidesteps that entirely.
+
+        Explicitly excludes the "Scheduled Reminders" calendar from the
+        events half of the query -- reminders with a due date are mirrored
+        into Calendar.app under that name, confirmed live by seeing a single
+        test reminder appear as both an "event" and a "reminder" match
+        without this exclusion, which would have caused a duplicate
+        notification for the same underlying item.
+        """
+        script = f"""
+        with timeout of 12 seconds
+            set nowDate to current date
+            set lookaheadEnd to nowDate + ({int(lookahead_minutes)} * minutes)
+            set outputLines to {{}}
+            tell application "Calendar"
+                repeat with cal in calendars
+                    if (name of cal) is not "Scheduled Reminders" then
+                        try
+                            set evtStarts to start date of every event of cal
+                            repeat with i from 1 to (count of evtStarts)
+                                set evtStart to item i of evtStarts
+                                if evtStart >= nowDate and evtStart <= lookaheadEnd then
+                                    set matchEvt to item i of (every event of cal)
+                                    set minutesUntil to (evtStart - nowDate) / 60
+                                    set end of outputLines to "event|" & (summary of matchEvt) & "|" & (minutesUntil as integer)
+                                end if
+                            end repeat
+                        end try
+                    end if
+                end repeat
+            end tell
+            tell application "Reminders"
+                repeat with lst in lists
+                    try
+                        set remNames to name of every reminder of lst
+                        set remDone to completed of every reminder of lst
+                        set remDue to due date of every reminder of lst
+                        repeat with i from 1 to (count of remNames)
+                            if (item i of remDone) is false then
+                                set thisDue to (item i of remDue)
+                                if thisDue is not missing value and thisDue >= nowDate and thisDue <= lookaheadEnd then
+                                    set minutesUntil to (thisDue - nowDate) / 60
+                                    set end of outputLines to "reminder|" & (item i of remNames) & "|" & (minutesUntil as integer)
+                                end if
+                            end if
+                        end repeat
+                    end try
+                end repeat
+            end tell
+            set AppleScript's text item delimiters to linefeed
+            set resultText to outputLines as string
+            set AppleScript's text item delimiters to ""
+            return resultText
+        end timeout
+        """
+        raw = _run_applescript(script, timeout=12)
+        if raw.startswith("Error:") or raw == "OK":
+            return []
+
+        items: List[Dict[str, Any]] = []
+        for line in raw.splitlines():
+            kind, _, rest = line.partition("|")
+            title, sep, minutes_str = rest.partition("|")
+            if not sep or not title.strip():
+                continue
+            try:
+                minutes_until = int(minutes_str.strip())
+            except ValueError:
+                continue
+            items.append({"title": title.strip(), "minutes_until": minutes_until, "kind": kind.strip() or "event"})
+        return items
+
+    @staticmethod
     def fetch_from_google_calendar() -> Optional[CalendarContext]:
         """Fetch from Google Calendar (future implementation, separate from the local-calendar path above)."""
         # TODO: Implement Google Calendar API integration

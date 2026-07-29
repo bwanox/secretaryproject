@@ -21,6 +21,7 @@ from app.automation.registry import set_threshold_override, clear_threshold_over
 from app.automation.safety import is_dangerous_text
 from app.check_bedrock import check_database, check_llm, check_vector_store
 from app.core.event_bus import EventBus
+from app.core.notifications import Notifier
 from app.database import AssistantMemory, AssistantSetting, AssistantBelief, TemporalPattern, Log, get_sync_session, log_event
 from app.llm_client import AssistantLLM, GenerationInterrupted, OllamaClient, ToolCallResponse
 from app.memory_config import (
@@ -153,7 +154,7 @@ def _jaccard_similarity(a: "set[str]", b: "set[str]") -> float:
 
 
 class SecretaryService:
-    DEFAULT_EVENT_TYPES = ("USER_SPOKE", "LLM_REPLIED", "ACTION_EXECUTED")
+    DEFAULT_EVENT_TYPES = ("USER_SPOKE", "LLM_REPLIED", "ACTION_EXECUTED", "USER_NOTIFICATION")
     ASSISTANT_HISTORY_LIMIT = 200
     ASSISTANT_CONTEXT_WINDOW = 32
     ASSISTANT_UI_HISTORY_WINDOW = 60
@@ -556,6 +557,9 @@ class SecretaryService:
             except Exception as exc:
                 self._append_activity(f"Event bus auto-start failed: {exc}", level="error")
         threading.Thread(target=self.run_health_check, daemon=True).start()
+        self._notifier: Optional[Notifier] = None
+        self._notifier_bus_ref: Any = None
+        self._start_proactive_notifications()
         self._append_activity("Electron bridge service initialized.")
         self._avg_local_latency = 0.0
         self._avg_cloud_latency = 0.0
@@ -6431,6 +6435,85 @@ class SecretaryService:
             )
         except Exception:
             return ""
+
+    def _get_notifier(self) -> Optional[Notifier]:
+        """
+        Lazily builds/reuses a Notifier bound to the current event_bus.
+        event_bus can be stopped/restarted independently (start_event_bus/
+        stop_event_bus), which would swap in a brand new EventBus instance --
+        re-create the Notifier if that's happened so it isn't left holding a
+        dead reference, but otherwise reuse the same instance so its
+        cooldown state persists across calls.
+        """
+        if self.event_bus is None:
+            return None
+        if self._notifier is None or self._notifier_bus_ref is not self.event_bus:
+            self._notifier = Notifier(self.event_bus, cooldown_seconds=60)
+            self._notifier_bus_ref = self.event_bus
+        return self._notifier
+
+    def _start_proactive_notifications(self) -> None:
+        """
+        Starts the background calendar/reminders watcher that lets the
+        assistant notice an imminent event and say so unprompted, instead of
+        only ever answering when asked. Gated by a single master flag so it
+        costs nothing when disabled.
+        """
+        if not self._env_bool("SECRETARY_PROACTIVE_NOTIFICATIONS_ENABLED", True):
+            return
+        self._proactive_notified_keys: set = set()
+        threading.Thread(target=self._proactive_notification_worker, daemon=True).start()
+
+    def _proactive_notification_worker(self) -> None:
+        interval = max(30, int(os.getenv("PROACTIVE_CHECK_INTERVAL_SEC", "300") or "300"))
+        lookahead = max(1, int(os.getenv("PROACTIVE_LOOKAHEAD_MIN", "15") or "15"))
+        voice_enabled = self._env_bool("SECRETARY_PROACTIVE_VOICE_ENABLED", True)
+        while True:
+            try:
+                self._check_proactive_calendar(lookahead_minutes=lookahead, voice_enabled=voice_enabled)
+            except Exception:
+                pass
+            time.sleep(interval)
+
+    def _check_proactive_calendar(self, *, lookahead_minutes: int, voice_enabled: bool) -> None:
+        from app.context.fetchers import CalendarContextFetcher
+
+        items = CalendarContextFetcher.fetch_imminent(lookahead_minutes=lookahead_minutes)
+        for item in items:
+            title = str(item.get("title", "")).strip()
+            kind = str(item.get("kind", "event")).strip() or "event"
+            if not title:
+                continue
+            key = f"{kind}:{title}"
+            if key in self._proactive_notified_keys:
+                continue
+            self._proactive_notified_keys.add(key)
+
+            try:
+                minutes = int(item.get("minutes_until", 0))
+            except Exception:
+                minutes = 0
+            verb = "due" if kind == "reminder" else "starts"
+            plural = "" if minutes == 1 else "s"
+            message = f"Heads up — '{title}' {verb} in about {minutes} minute{plural}."
+
+            self._append_activity(message, level="info")
+            notifier = self._get_notifier()
+            if notifier is not None:
+                try:
+                    notifier.notify_user(message, channel="proactive", level="info")
+                except Exception:
+                    pass
+            if voice_enabled and not self._is_tts_active():
+                try:
+                    self._speak_text_async(message)
+                except Exception:
+                    pass
+
+        # Bound memory growth for a long-running process -- an occasional
+        # repeat notification after this clears is an acceptable tradeoff.
+        if len(self._proactive_notified_keys) > 500:
+            self._proactive_notified_keys.clear()
 
     def _run_task_agent(self, prompt: str, agent: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
         """
