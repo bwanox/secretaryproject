@@ -2266,6 +2266,14 @@ function useSecretaryConsole() {
     }
   }, [activeDomain, refreshAssistantMemory, refreshCalendarSummary, listLearnedProcedures, getProcedurePerformanceTrend]);
 
+  // The orbital core is the home screen and reads "next up" from the calendar,
+  // so fetch it once on mount too. The domain-switch effect above can't cover
+  // this: previousDomainRef starts at "overview", so entering the app already
+  // on overview never satisfies its `previous !== "overview"` guard.
+  useEffect(() => {
+    refreshCalendarSummary();
+  }, [refreshCalendarSummary]);
+
   return {
     navEntries,
     activeDomain,

@@ -8,90 +8,97 @@ function ProceduresDomain({
 }) {
   const rows = procedureRows || [];
   const trend = performanceTrend || {};
+  const episodes = trend.total_episodes ?? 0;
+  const hasHistory = trend.available !== false && episodes > 0;
+
+  const rateClass = (pct) => (pct >= 70 ? "hi" : pct >= 30 ? "mid" : "lo");
 
   return (
-    <div className="procedures-domain" style={{ padding: '20px', height: '100%', overflowY: 'auto' }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '20px', borderBottom: '1px solid var(--seam)', paddingBottom: '10px' }}>
-        <h2 style={{ fontSize: '18px', color: 'var(--amber)' }}>LEARNED PROCEDURES</h2>
-        <div style={{ display: 'flex', gap: '12px', alignItems: 'center' }}>
-          <span className="mono" style={{ color: 'var(--dim)', fontSize: '11px' }}>{procedureStatus}</span>
-          <button onClick={onListLearnedProcedures} style={{ border: '1px solid var(--seam)', padding: '6px 8px' }}>[REFRESH]</button>
-        </div>
+    <div className="domain">
+      <div className="domain-header">
+        <h2>What I already know how to do</h2>
+        <p>
+          Tasks learned by doing them once. A run that matches one of these replays it directly
+          instead of planning from scratch.
+        </p>
       </div>
 
-      <div className="performance-trend" style={{ marginBottom: '24px', padding: '16px', border: '1px solid var(--seam)', backgroundColor: 'rgba(255, 255, 255, 0.02)', borderRadius: '4px' }}>
-        <div style={{ color: 'var(--dim)', fontSize: '11px', marginBottom: '8px', fontFamily: 'var(--font-mono)', display: 'flex', justifyContent: 'space-between' }}>
-          <span>PERFORMANCE TREND</span>
-          <button onClick={onGetProcedurePerformanceTrend} style={{ background: 'transparent', border: 'none', color: 'var(--dim)', fontSize: '9px', cursor: 'pointer' }}>[REFRESH]</button>
-        </div>
-        {trend.available === false || trend.total_episodes === 0 || trend.total_episodes === undefined ? (
-          <div style={{ color: 'var(--dim)', fontSize: '12px' }}>No run history yet.</div>
-        ) : (
-          <div style={{ display: 'flex', gap: '24px' }}>
-            <div>
-              <div style={{ color: 'var(--dim)', fontSize: '10px' }}>TOTAL RUNS</div>
-              <div style={{ color: 'var(--bright)', fontSize: '14px' }}>{trend.total_episodes}</div>
+      <section className="section">
+        <div className="section-title">Track record</div>
+        {hasHistory ? (
+          <div className="stat-grid">
+            <div className="stat-tile">
+              <div className="stat-value">{episodes}</div>
+              <div className="stat-label">Runs logged</div>
             </div>
-            <div>
-              <div style={{ color: 'var(--dim)', fontSize: '10px' }}>SUCCESS RATE</div>
-              <div style={{ color: 'var(--bright)', fontSize: '14px' }}>{Math.round((trend.overall_success_rate || 0) * 100)}%</div>
+            <div className="stat-tile">
+              <div className="stat-value">{Math.round((trend.overall_success_rate || 0) * 100)}%</div>
+              <div className="stat-label">Success rate</div>
             </div>
-            <div>
-              <div style={{ color: 'var(--dim)', fontSize: '10px' }}>TREND</div>
-              <div style={{ color: trend.trend === 'improving' ? 'var(--green-ok)' : trend.trend === 'declining' ? 'var(--red-err)' : 'var(--bright)', fontSize: '14px', textTransform: 'uppercase' }}>
-                {trend.trend || 'unknown'}
+            <div className="stat-tile">
+              <div
+                className="stat-value"
+                style={{
+                  color:
+                    trend.trend === "improving"
+                      ? "var(--green-ok)"
+                      : trend.trend === "declining"
+                      ? "var(--red-err)"
+                      : "var(--bright)",
+                }}
+              >
+                {String(trend.trend || "unknown").replace(/_/g, " ")}
               </div>
+              <div className="stat-label">Direction</div>
             </div>
           </div>
+        ) : (
+          <div className="stat-meta">No runs logged yet — the trend appears after a few tasks.</div>
         )}
-      </div>
+      </section>
 
-      <div className="procedure-grid" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1px', backgroundColor: 'var(--seam)', border: '1px solid var(--seam)' }}>
+      <section className="section">
+        <div className="section-title">Learned procedures · {procedureStatus}</div>
         {rows.length > 0 ? (
-          rows.map((proc, idx) => {
-            const successCount = proc.success_count ?? 0;
-            const failCount = proc.fail_count ?? 0;
-            const reliabilityPct = parseInt(proc.reliability, 10);
-            const reliability = Number.isNaN(reliabilityPct) ? null : reliabilityPct;
-            return (
-              <div
-                key={proc.id || idx}
-                className="procedure-card"
-                style={{ backgroundColor: 'var(--void)', padding: '16px', display: 'flex', flexDirection: 'column', gap: '8px' }}
-              >
-                <div style={{ fontFamily: 'var(--font-body)', fontSize: '14px', color: 'var(--bright)' }}>
-                  {proc.goal || proc.name || 'Untitled procedure'}
-                </div>
-                <div style={{ display: 'flex', gap: '8px', fontSize: '9px', fontFamily: 'var(--font-mono)', color: 'var(--dim)' }}>
-                  <span>SUCCESS: {successCount}</span>
-                  <span>FAIL: {failCount}</span>
-                  {reliability !== null && (
-                    <span style={{ color: reliability >= 70 ? 'var(--green-ok)' : reliability >= 30 ? 'var(--amber)' : 'var(--red-err)' }}>
-                      RELIABILITY: {proc.reliability}
-                    </span>
-                  )}
-                </div>
-                <div style={{ display: 'flex', gap: '8px', marginTop: 'auto', paddingTop: '8px' }}>
+          <div className="rec-list">
+            {rows.map((proc, idx) => {
+              const pct = parseInt(proc.reliability, 10);
+              return (
+                <div className="rec" key={proc.id || idx}>
+                  <span className="what">{proc.goal || "Untitled procedure"}</span>
+                  <span className="runs">
+                    {proc.success_count ?? 0} / {(proc.success_count ?? 0) + (proc.fail_count ?? 0)}
+                  </span>
+                  <span className={`rate ${Number.isNaN(pct) ? "" : rateClass(pct)}`}>
+                    {proc.reliability || "—"}
+                  </span>
                   <button
+                    type="button"
+                    className="rec-forget"
                     onClick={() => onDeleteLearnedProcedure(proc.id)}
-                    title="Delete this learned procedure"
-                    style={{ background: 'transparent', border: '1px solid var(--seam)', color: 'var(--dim)', fontSize: '9px', padding: '2px 6px', cursor: 'pointer' }}
+                    title={`Forget "${proc.goal || proc.id}"`}
                   >
-                    🗑 DELETE
+                    Forget
                   </button>
                 </div>
-                <div style={{ fontFamily: 'var(--font-mono)', fontSize: '10px', color: 'var(--dim)', textTransform: 'uppercase' }}>
-                  ID: {String(proc.id || '').slice(0, 12)}
-                </div>
-              </div>
-            );
-          })
+              );
+            })}
+          </div>
         ) : (
-          <div style={{ padding: '20px', color: 'var(--dim)', gridColumn: 'span 2', textAlign: 'center', backgroundColor: 'var(--void)' }}>
-            NO LEARNED PROCEDURES YET
+          <div className="stat-meta">
+            Nothing learned yet. Finish a multi-step task and it will be remembered here.
           </div>
         )}
-      </div>
+      </section>
+
+      <section className="section" style={{ display: "flex", alignItems: "center", gap: "26px" }}>
+        <button type="button" className="engage" onClick={onListLearnedProcedures}>
+          Reload
+        </button>
+        <button type="button" className="quiet" onClick={onGetProcedurePerformanceTrend}>
+          Recheck trend
+        </button>
+      </section>
     </div>
   );
 }
