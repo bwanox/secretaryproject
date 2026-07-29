@@ -210,7 +210,7 @@ class SecretaryService:
     TTS_STREAM_MIN_CHARS = 60
     TTS_STREAM_MAX_CHARS = 220
     TTS_STREAM_MIN_SECONDS = 1.2
-    MEMORY_KIND_VALUES = ("moment", "trait", "pattern", "belief")
+    MEMORY_KIND_VALUES = ("moment", "trait", "pattern", "belief", "state")
     MEMORY_SOURCE_VALUES = ("gui", "voice", "memory")
     MEMORY_UNRESTRICTED_SETTING_KEY = "assistant_memory_unrestricted"
     MEMORY_CATEGORY_ORDER = MEMORY_CATEGORY_ORDER
@@ -3996,32 +3996,8 @@ class SecretaryService:
         if app_name:
             analyzer.add_window_event({"app_name": app_name, "timestamp": datetime.now().isoformat()})
 
-    def _get_coqui_engine(self) -> Optional[Any]:
-        return self._voice_service._get_coqui_engine()
-
-    def _run_tts_process(self, cmd: List[str]) -> bool:
-        return self._voice_service._run_tts_process(cmd)
-
-    def _play_audio_file(self, path: str) -> bool:
-        return self._voice_service._play_audio_file(path)
-
-    def _speak_with_system_tts(self, payload: str) -> bool:
-        return self._voice_service._speak_with_system_tts(payload)
-
-    def _speak_with_coqui_tts(self, payload: str) -> bool:
-        return self._voice_service._speak_with_coqui_tts(payload)
-
-    def _speak_with_coqui_cli(self, payload: str, output_path: str) -> bool:
-        return self._voice_service._speak_with_coqui_cli(payload, output_path)
-
-    def _ensure_tts_worker(self) -> None:
-        self._voice_service._ensure_tts_worker()
-
     def _drain_tts_queue_locked(self) -> None:
         self._voice_service._drain_tts_queue_locked()
-
-    def _stop_tts_playback(self) -> None:
-        self._voice_service._stop_tts_playback()
 
     def _is_tts_active(self) -> bool:
         return self._voice_service._is_tts_active()

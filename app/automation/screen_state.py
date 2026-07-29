@@ -147,7 +147,7 @@ class ScreenState:
             lines.append(f"Windows ({len(self.windows)}):")
             for w in self.windows[:6]:
                 lines.append(f"  - {w.app or 'App'}: {w.title or '(untitled)'} size={w.width}x{w.height}")
-        elif self.ui_elements:
+        if self.ui_elements:
             lines.append(f"Detected UI Elements ({len(self.ui_elements)}):")
             for elem in self.ui_elements[:15]:
                 label = elem.get("label", elem.get("class", "element"))
