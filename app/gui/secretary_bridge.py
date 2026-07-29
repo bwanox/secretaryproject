@@ -41,6 +41,7 @@ class SecretaryBridge:
             "assistant_memory_capture": self._handle_assistant_memory_capture,
             "procedure_list": self._handle_procedure_list,
             "procedure_delete": self._handle_procedure_delete,
+            "procedure_performance_trend": self._handle_procedure_performance_trend,
             "chrome_procedure_list": self._handle_chrome_procedure_list,
             "chrome_procedure_delete": self._handle_chrome_procedure_delete,
             "assistant_memory_session_start": self._handle_assistant_memory_session_start,
@@ -266,6 +267,9 @@ class SecretaryBridge:
 
     def _handle_procedure_delete(self, params: Dict[str, Any]) -> Dict[str, Any]:
         return self.service.delete_learned_procedure(params.get("procedure_id"))
+
+    def _handle_procedure_performance_trend(self, _params: Dict[str, Any]) -> Dict[str, Any]:
+        return self.service.get_procedure_performance_trend()
 
     def _handle_chrome_procedure_list(self, _params: Dict[str, Any]) -> Dict[str, Any]:
         return self.service.list_chrome_procedures()

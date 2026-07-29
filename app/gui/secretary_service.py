@@ -2262,6 +2262,22 @@ class SecretaryService:
         except Exception as exc:
             return {"deleted": False, "error": str(exc)}
 
+    def get_procedure_performance_trend(self) -> Dict[str, Any]:
+        """
+        Rolling success-rate/reward trend across recent TaskAgent runs
+        (procedure replays, deterministic shortcuts, and freshly-learned
+        runs alike) -- surfaces record_episode()'s previously write-only
+        log so it's actually queryable.
+        """
+        if not PROCEDURE_MEMORY_AVAILABLE:
+            return {"available": False}
+        try:
+            trend = ProcedureMemory().get_performance_trend()
+            trend["available"] = True
+            return trend
+        except Exception as exc:
+            return {"available": False, "error": str(exc)}
+
     def list_chrome_procedures(self) -> Dict[str, Any]:
         """Learned Chrome browsing procedures (a separate store from desktop automation's)."""
         try:

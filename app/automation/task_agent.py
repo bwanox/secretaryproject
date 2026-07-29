@@ -2158,11 +2158,13 @@ class TaskAgent:
         # --- Phase 5: Try procedure replay first ---
         replay_result = self._try_procedure_replay(goal)
         if replay_result is not None:
+            self._record_episode(goal, replay_result)
             return replay_result
 
         # --- Deterministic shortcuts for known apps (Hybrid path) ---
         shortcut_result = self._try_deterministic_shortcut(goal)
         if shortcut_result is not None:
+            self._record_episode(goal, shortcut_result)
             return shortcut_result
 
         # --- Planner → Executor pipeline ---
@@ -4554,6 +4556,25 @@ class TaskAgent:
         except Exception:
             pass  # Don't let storage failures break the agent
 
+    def _record_episode(self, goal: str, result: AgentResult) -> None:
+        """
+        Log this run's outcome (success/failure, steps, duration) into the
+        procedure-memory performance trend -- unlike _store_procedure, this
+        runs regardless of success so the trend reflects failures too, not
+        just the runs worth keeping as a reusable procedure.
+        """
+        if not PROCEDURE_MEMORY_AVAILABLE or self._procedure_memory is None:
+            return
+        try:
+            self._procedure_memory.record_episode(
+                goal=goal,
+                steps_count=len(result.steps) or result.total_iterations or 1,
+                duration_ms=result.total_duration_ms,
+                success=result.success,
+            )
+        except Exception:
+            pass
+
     def _try_procedure_replay(self, goal: str) -> Optional[AgentResult]:
         """
         Phase 5: Try to recall and replay a stored procedure.
@@ -4739,6 +4760,7 @@ class TaskAgent:
                     learned_procedure=self._extract_procedure(steps),
                 )
                 self._store_procedure(goal, result_obj)
+                self._record_episode(goal, result_obj)
                 return result_obj
             except Exception:
                 return None
@@ -4841,6 +4863,7 @@ class TaskAgent:
                     learned_procedure=self._extract_procedure(steps),
                 )
                 self._store_procedure(goal, result_obj)
+                self._record_episode(goal, result_obj)
                 return result_obj
             except Exception:
                 return None
@@ -4972,6 +4995,7 @@ class TaskAgent:
                         learned_procedure=self._extract_procedure(steps),
                     )
                     self._store_procedure(goal, result_obj)
+                    self._record_episode(goal, result_obj)
                     return result_obj
             except Exception:
                 # Fallback to full agent loop
@@ -5582,6 +5606,7 @@ class TaskAgent:
                     learned_procedure=self._extract_procedure(steps),
                 )
                 self._store_procedure(goal, result_obj)
+                self._record_episode(goal, result_obj)
                 return result_obj
 
             # Heuristic completion for "click first search result" goals when the
@@ -5617,6 +5642,7 @@ class TaskAgent:
                     learned_procedure=self._extract_procedure(steps),
                 )
                 self._store_procedure(goal, result_obj)
+                self._record_episode(goal, result_obj)
                 return result_obj
 
             # Heuristic completion for "...tell me a summary / what it says"
@@ -5656,6 +5682,7 @@ class TaskAgent:
                     learned_procedure=self._extract_procedure(steps),
                 )
                 self._store_procedure(goal, result_obj)
+                self._record_episode(goal, result_obj)
                 return result_obj
 
             # Clean exit when repeated failures indicate a loop.
