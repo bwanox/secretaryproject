@@ -3,10 +3,12 @@ Context fetchers for collecting different types of contextual information.
 """
 from __future__ import annotations
 
+import platform
+import subprocess
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 try:
     import psutil  # type: ignore
 except Exception:
@@ -50,31 +52,157 @@ class TemporalContextFetcher:
         )
 
 
+def _run_applescript(script: str, timeout: int = 4) -> str:
+    """
+    Shared AppleScript executor, mirroring DesktopController._run_applescript
+    (app/automation/desktop.py) -- duplicated rather than imported to avoid
+    app/context/ (a lightweight, independent subsystem) depending on the
+    whole desktop-automation stack for one helper. Never raises; returns
+    stdout ("OK" if empty) on success, or an "Error: ..." string on failure.
+    """
+    try:
+        result = subprocess.run(
+            ["osascript", "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        if result.returncode == 0:
+            return result.stdout.strip() or "OK"
+        return f"Error: {(result.stderr or result.stdout or '').strip() or 'unknown error'}"
+    except subprocess.TimeoutExpired:
+        return "Error: AppleScript timed out"
+    except Exception as e:
+        return f"Error: {e}"
+
+
 class CalendarContextFetcher:
-    """Fetches calendar context information."""
-    
+    """
+    Fetches real calendar/reminders context via AppleScript (Calendar.app /
+    Reminders.app) -- matches the pattern DesktopController.create_reminder/
+    create_calendar_event already use for writing, rather than introducing a
+    separate EventKit/PyObjC dependency for reading. Reading calendar/
+    reminder DATA (unlike creating new items) requires the user to grant
+    Calendar/Reminders access to whatever process runs this the first time
+    it's invoked from a real interactive session -- see the "Calendar
+    access" note in the project's audit notes. Every failure mode (no
+    access yet, AppleScript timeout, non-macOS) degrades to the same empty
+    context the old placeholder always returned, so callers never need to
+    special-case this.
+    """
+
     @staticmethod
     def fetch() -> Optional[CalendarContext]:
-        """Fetch calendar context (placeholder - requires calendar integration)."""
-        # TODO: Implement actual calendar integration
-        # For now, return empty context
+        """Fetch real calendar + reminders context from macOS Calendar.app/Reminders.app."""
+        if platform.system() != "Darwin":
+            return CalendarContext(today_events=[], upcoming_meetings=[], free_busy_status="unknown")
+
+        today_events, is_busy = CalendarContextFetcher._fetch_today_events()
+        upcoming = CalendarContextFetcher._fetch_pending_reminders()
+
         return CalendarContext(
-            today_events=[],
-            upcoming_meetings=[],
-            free_busy_status="unknown",
+            today_events=today_events,
+            upcoming_meetings=upcoming,
+            free_busy_status="busy" if is_busy else ("free" if today_events or upcoming else "unknown"),
         )
-    
+
+    @staticmethod
+    def _fetch_today_events() -> Tuple[List[Dict[str, Any]], bool]:
+        """Return (today's events, whether an event is happening right now)."""
+        script = """
+        set nowDate to current date
+        set todayStart to nowDate
+        set time of todayStart to 0
+        set todayEnd to todayStart + (1 * days)
+        set isBusy to false
+        set outputLines to {}
+        tell application "Calendar"
+            repeat with cal in calendars
+                try
+                    set theseEvents to (every event of cal whose start date < todayEnd and end date ≥ todayStart)
+                    repeat with evt in theseEvents
+                        set evtStart to start date of evt
+                        set evtEnd to end date of evt
+                        if evtStart ≤ nowDate and evtEnd > nowDate then
+                            set isBusy to true
+                        end if
+                        set startStr to (short date string of evtStart) & " " & (time string of evtStart)
+                        set end of outputLines to (summary of evt) & "|" & startStr
+                    end repeat
+                end try
+            end repeat
+        end tell
+        set AppleScript's text item delimiters to linefeed
+        set eventsText to outputLines as string
+        set AppleScript's text item delimiters to ""
+        return (isBusy as string) & "###" & eventsText
+        """
+        raw = _run_applescript(script)
+        if raw.startswith("Error:") or raw == "OK":
+            return [], False
+
+        is_busy_str, _, events_text = raw.partition("###")
+        events: List[Dict[str, Any]] = []
+        for line in events_text.splitlines():
+            title, sep, start_str = line.partition("|")
+            if not sep or not title.strip():
+                continue
+            events.append({"title": title.strip(), "start_time": start_str.strip()})
+        return events, is_busy_str.strip().lower() == "true"
+
+    @staticmethod
+    def _fetch_pending_reminders() -> List[Dict[str, Any]]:
+        """Return incomplete reminders across all lists (as 'upcoming_meetings'-shaped dicts for to_context_items)."""
+        script = """
+        set outputLines to {}
+        tell application "Reminders"
+            repeat with lst in lists
+                try
+                    set remNames to name of every reminder of lst
+                    set remDone to completed of every reminder of lst
+                    set remDue to due date of every reminder of lst
+                    repeat with i from 1 to (count of remNames)
+                        if (item i of remDone) is false then
+                            set dueStr to ""
+                            try
+                                set thisDue to (item i of remDue)
+                                if thisDue is not missing value then
+                                    set dueStr to (short date string of thisDue) & " " & (time string of thisDue)
+                                end if
+                            end try
+                            set end of outputLines to (item i of remNames) & "|" & dueStr
+                        end if
+                    end repeat
+                end try
+            end repeat
+        end tell
+        set AppleScript's text item delimiters to linefeed
+        set remindersText to outputLines as string
+        set AppleScript's text item delimiters to ""
+        return remindersText
+        """
+        raw = _run_applescript(script)
+        if raw.startswith("Error:") or raw == "OK":
+            return []
+
+        reminders: List[Dict[str, Any]] = []
+        for line in raw.splitlines():
+            title, sep, due_str = line.partition("|")
+            if not sep or not title.strip():
+                continue
+            reminders.append({"title": title.strip(), "start_time": due_str.strip()})
+        return reminders[:20]
+
     @staticmethod
     def fetch_from_google_calendar() -> Optional[CalendarContext]:
-        """Fetch from Google Calendar (future implementation)."""
+        """Fetch from Google Calendar (future implementation, separate from the local-calendar path above)."""
         # TODO: Implement Google Calendar API integration
         return None
-    
+
     @staticmethod
     def fetch_from_local_calendar() -> Optional[CalendarContext]:
-        """Fetch from local calendar (future implementation)."""
-        # TODO: Implement local calendar integration
-        return None
+        """Alias for fetch() -- kept for callers that want to be explicit about the source."""
+        return CalendarContextFetcher.fetch()
 
 
 class FileContextFetcher:

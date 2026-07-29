@@ -6384,6 +6384,27 @@ class SecretaryService:
         )
         return any(term in text for term in file_terms)
 
+    @staticmethod
+    def _task_agent_needs_calendar_context(prompt: str) -> bool:
+        text = str(prompt or "").strip().lower()
+        if not text:
+            return False
+        calendar_terms = (
+            "calendar",
+            "schedule",
+            "meeting",
+            "appointment",
+            "event",
+            "reminder",
+            "agenda",
+            "am i free",
+            "am i busy",
+            "what's on my",
+            "whats on my",
+            "free time",
+        )
+        return any(term in text for term in calendar_terms)
+
     def _task_agent_context_text(
         self,
         prompt: str,
@@ -6399,6 +6420,8 @@ class SecretaryService:
             context_types.add(ContextType.CONVERSATION)
         if self._task_agent_needs_file_context(prompt):
             context_types.add(ContextType.FILE)
+        if self._task_agent_needs_calendar_context(prompt):
+            context_types.add(ContextType.CALENDAR)
         try:
             return cm.get_context_text(
                 goal=prompt,
