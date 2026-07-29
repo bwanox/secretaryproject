@@ -5951,13 +5951,18 @@ class SecretaryService:
         # --- LLM generator callable ---
         # The TaskAgent expects a callable (prompt_text, system_context) -> str.
         # We collect the streaming chunks from the chosen provider into a single string.
-        def llm_generator(prompt_text: str, system_context: Optional[str] = None, format: Optional[str] = None) -> str:
+        def llm_generator(
+            prompt_text: str,
+            system_context: Optional[str] = None,
+            format: Optional[str] = None,
+            images: Optional[List[str]] = None,
+        ) -> str:
             chunks: List[str] = []
-            
+
             # Use cloud LLM if preferred via config or if global provider is cloud
             use_cloud = (cloud_pref == "prefer") or (self._assistant_llm_mode != "ollama" and cloud_pref != "avoid")
             provider = self.cloud_llm if use_cloud else self.ollama
-            
+
             # Add a one-time log for the provider being used in this loop
             if not getattr(llm_generator, "_logged_provider", False):
                 provider_name = self._assistant_cloud_provider if use_cloud else "Ollama (local)"
@@ -5981,12 +5986,20 @@ class SecretaryService:
                     prompt=prompt_text,
                     system_context=system_context,
                     format=format,
+                    images=images,
                 )
             except TypeError:
-                gen = provider.generate_response(
-                    prompt=prompt_text,
-                    system_context=system_context,
-                )
+                try:
+                    gen = provider.generate_response(
+                        prompt=prompt_text,
+                        system_context=system_context,
+                        format=format,
+                    )
+                except TypeError:
+                    gen = provider.generate_response(
+                        prompt=prompt_text,
+                        system_context=system_context,
+                    )
             for chunk in gen:
                 chunks.append(chunk)
                 if len("".join(chunks)) > max_chars:
@@ -6497,13 +6510,18 @@ class SecretaryService:
         # --- LLM generator callable ---
         # The TaskAgent expects a callable (prompt_text, system_context) -> str.
         # We collect the streaming chunks from the chosen provider into a single string.
-        def llm_generator(prompt_text: str, system_context: Optional[str] = None, format: Optional[str] = None) -> str:
+        def llm_generator(
+            prompt_text: str,
+            system_context: Optional[str] = None,
+            format: Optional[str] = None,
+            images: Optional[List[str]] = None,
+        ) -> str:
             chunks: List[str] = []
-            
+
             # Use cloud LLM if preferred via config or if global provider is cloud
             use_cloud = (cloud_pref == "prefer") or (self._assistant_llm_mode != "ollama" and cloud_pref != "avoid")
             provider = self.cloud_llm if use_cloud else self.ollama
-            
+
             # Add a one-time log for the provider being used in this loop
             if not getattr(llm_generator, "_logged_provider", False):
                 provider_name = self._assistant_cloud_provider if use_cloud else "Ollama (local)"
@@ -6518,13 +6536,22 @@ class SecretaryService:
                     system_context=system_context,
                     cancel_event=cancel_event,
                     format=format,
+                    images=images,
                 )
             except TypeError:
-                gen = provider.generate_response(
-                    prompt=prompt_text,
-                    system_context=system_context,
-                    cancel_event=cancel_event,
-                )
+                try:
+                    gen = provider.generate_response(
+                        prompt=prompt_text,
+                        system_context=system_context,
+                        cancel_event=cancel_event,
+                        format=format,
+                    )
+                except TypeError:
+                    gen = provider.generate_response(
+                        prompt=prompt_text,
+                        system_context=system_context,
+                        cancel_event=cancel_event,
+                    )
             for chunk in gen:
                 chunks.append(chunk)
                 # Cloud responses can be more detailed, so we allow a larger buffer

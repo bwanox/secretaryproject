@@ -2232,12 +2232,15 @@ class TaskAgent:
     # LLM interaction
     # ------------------------------------------------------------------
 
-    def _call_llm(self, prompt: str) -> str:
+    def _call_llm(self, prompt: str, images: Optional[List[str]] = None) -> str:
         """Call the LLM generator and return the response text."""
         try:
-            response = self._llm(prompt, None, format="json")
+            response = self._llm(prompt, None, format="json", images=images)
         except TypeError:
-            response = self._llm(prompt, None)
+            try:
+                response = self._llm(prompt, None, format="json")
+            except TypeError:
+                response = self._llm(prompt, None)
         return str(response or "").strip()
 
     # ------------------------------------------------------------------
@@ -5075,11 +5078,15 @@ class TaskAgent:
                         "remaining_plan_steps": len(self._planned_actions),
                     })
             else:
-                # 3. Call LLM -- state_text (built above via to_prompt_context())
-                # already carries the AI vision scene description when
-                # enable_vision/_enable_ai_description is on, so no separate
-                # vision-aware call is needed here.
-                raw_response = self._llm(filtered_prompt, None)
+                # 3. Call LLM -- attach the actual screenshot (not just the
+                # pre-summarized ai_description text already folded into
+                # state_text) so the decision call is genuinely multimodal
+                # when vision is enabled and a screenshot was captured.
+                images = [state.screenshot_b64] if (self._vision_enabled and state.screenshot_b64) else None
+                try:
+                    raw_response = self._llm(filtered_prompt, None, images=images)
+                except TypeError:
+                    raw_response = self._llm(filtered_prompt, None)
 
                 # 4. Parse ReAct output → extract JSON action
                 thought, action_json_str = self._parse_thought_action(raw_response)
