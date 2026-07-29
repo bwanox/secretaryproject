@@ -378,12 +378,22 @@ class OllamaClient:
                 if role in ("user", "assistant", "system") and content:
                     messages.append({"role": role, "content": content})
         user_message: Dict[str, Any] = {"role": "user", "content": prompt}
+        effective_model = self.model
         if images:
             user_message["images"] = images
+            # self.model is usually a text-only model (e.g. OLLAMA_MODEL_NAME);
+            # attaching images to it is silently ignored by non-multimodal
+            # models, which would make "vision" a no-op in practice. Route to
+            # a vision-capable model instead whenever one is configured --
+            # same env var and fallback precedent as screen_state.py's
+            # _describe_screen.
+            vision_model = os.getenv("OLLAMA_VISION_MODEL", "").strip()
+            if vision_model:
+                effective_model = vision_model
         messages.append(user_message)
 
         payload: Dict[str, Any] = {
-            "model": self.model,
+            "model": effective_model,
             "messages": messages,
             "stream": True,
             "keep_alive": self.keep_alive,
