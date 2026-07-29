@@ -174,6 +174,12 @@ DEFAULT_PLANNING_ENABLED = os.getenv("TASK_AGENT_PLANNING_ENABLED", "true").lowe
     "true", "1", "yes", "on",
 )
 REPLAN_MAX_ATTEMPTS = int(os.getenv("TASK_AGENT_REPLAN_MAX", "1") or "1")
+# Threshold below which a "successful" (no error string) action is still
+# flagged as unverified -- matches the confidence gate _ui_cache already
+# uses for its own click-override reuse, so both subsystems agree on what
+# "low confidence" means.
+LOW_CONFIDENCE_THRESHOLD = float(os.getenv("TASK_AGENT_LOW_CONFIDENCE_THRESHOLD", "0.2"))
+CONSECUTIVE_LOW_CONFIDENCE_WARN_AT = int(os.getenv("TASK_AGENT_LOW_CONFIDENCE_WARN_AT", "2") or "2")
 
 ALLOWED_ACTIONS: Tuple[str, ...] = (
     "open_app",
@@ -2055,6 +2061,11 @@ class TaskAgent:
         self._consecutive_dupes: int = 0
         self._last_action_key: str = ""
         self._consecutive_failures: int = 0
+        # Track consecutive "reported success but low confidence" actions --
+        # distinct from _consecutive_failures (no error string) and from
+        # _is_stuck() (needs 3 full iterations of identical screen state).
+        # This catches a single low-confidence action immediately.
+        self._consecutive_low_confidence: int = 0
         self._stuck_recovery_attempted: bool = False
         self._target_app_lock: str = ""
         self._last_action_time: float = 0.0
@@ -2175,6 +2186,7 @@ class TaskAgent:
         self._failed_action_keys = set()
         self._consecutive_dupes = 0
         self._consecutive_non_interactive = 0
+        self._consecutive_low_confidence = 0
         self._last_action_key = ""
         self._stuck_recovery_attempted = False
         self._target_app_lock = self._extract_primary_app(goal) or self._resolve_preferred_browser(goal)
@@ -3311,6 +3323,16 @@ class TaskAgent:
                 lines.append(f"  ✗ {desc}")
             lines.append("Use keyboard shortcuts, click_at with coordinates, or a different strategy instead.")
 
+        if self._consecutive_low_confidence >= CONSECUTIVE_LOW_CONFIDENCE_WARN_AT:
+            lines.append("")
+            lines.append(
+                f"⚠️ Your last {self._consecutive_low_confidence} action(s) reported success but the "
+                "screen barely changed (low confidence, marked '⚠unverified' in the history above). "
+                "You may be clicking the wrong target or the action may not actually be having an "
+                "effect. Verify the current screen state before continuing, and try a different "
+                "target or strategy instead of repeating the same action."
+            )
+
         return "\n".join(lines)
 
     def _record_action_outcome(self, parsed: Dict[str, Any], success: bool, result: str) -> None:
@@ -3544,7 +3566,8 @@ class TaskAgent:
             action = entry.get("action")
             result = entry.get("result", "")
             success = entry.get("success", False)
-            
+            unverified = entry.get("unverified", False)
+
             action_desc = "unknown"
             action_name = ""
             if action and isinstance(action, dict):
@@ -3555,6 +3578,8 @@ class TaskAgent:
                     action_desc += f" {json.dumps(params)}"
 
             status = "✓" if success else "✗"
+            if unverified:
+                status += " ⚠unverified"
             # Actions whose whole purpose is returning information the model
             # needs to read (an indexed element list, extracted page text)
             # get a much larger budget -- a flat 200-char cap would clip a
@@ -5560,6 +5585,18 @@ class TaskAgent:
                 except Exception:
                     confidence = 0.0
 
+            # A "successful" action (no error string) can still be an
+            # unverified no-op -- e.g. a click that didn't land on anything,
+            # where the screen barely changed. Track this distinctly from
+            # _consecutive_failures (which only counts explicit errors) so
+            # the LLM gets an explicit nudge before it silently repeats a
+            # shaky action for several iterations.
+            unverified = success and confidence < LOW_CONFIDENCE_THRESHOLD
+            if unverified:
+                self._consecutive_low_confidence += 1
+            else:
+                self._consecutive_low_confidence = 0
+
             step = AgentStep(
                 iteration=iteration,
                 screen_state_summary=state_text[:300],
@@ -5579,6 +5616,8 @@ class TaskAgent:
                 "action": parsed_action,
                 "result": result_str,
                 "success": success,
+                "confidence": confidence,
+                "unverified": unverified,
             })
 
             if self._emit:

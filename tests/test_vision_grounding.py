@@ -113,6 +113,7 @@ def _make_react_agent(*, vision_enabled: bool, screenshot_b64: str) -> TaskAgent
     agent._cancel_event = None
     agent._emit = None
     agent._vision_enabled = vision_enabled
+    agent._consecutive_low_confidence = 0
 
     fake_state = ScreenState(timestamp=time.time(), app_name="TestApp", screenshot_b64=screenshot_b64)
 
