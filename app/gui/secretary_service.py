@@ -237,14 +237,26 @@ class SecretaryService:
         self._task_agent_dedup_lock = threading.Lock()
         self._closing = False
 
-        self.ollama = OllamaClient(timeout=120)
+        # The automation/general local model is the biggest thing this app
+        # loads (OLLAMA_MODEL_NAME -- gpt-oss:20b is ~13GB), and it defaulted to
+        # OLLAMA_KEEP_ALIVE's 30m. chat_llm and coding_llm below were already
+        # shortened to 5m for exactly this reason, but the largest model was
+        # left squatting: on a 24GB machine 13GB held for half an hour after a
+        # single automation task leaves little room for anything else.
+        # Measured effect of the contention it causes: a chat turn goes 13.1s ->
+        # 18.1s (1.4x) when this model is resident, because Ollama has to evict
+        # and reload. Overridable via BIG_MODEL_KEEP_ALIVE.
+        _big_model_keep_alive = os.getenv("BIG_MODEL_KEEP_ALIVE", "5m").strip() or "5m"
+        self.ollama = OllamaClient(timeout=120, keep_alive=_big_model_keep_alive)
         self.llm = AssistantLLM()
         self._assistant_llm_mode = str(os.getenv("ASSISTANT_LLM_PROVIDER", "ollama")).strip().lower() or "ollama"
         self._assistant_cloud_provider = (
             str(os.getenv("ASSISTANT_LLM_CLOUD", "gemini")).strip().lower() or "gemini"
         )
         self._assistant_routing_debug = self._env_bool("ASSISTANT_ROUTING_DEBUG", False)
-        self.local_llm = AssistantLLM(provider="ollama")
+        # Same model as self.ollama above, so it needs the same short lease --
+        # otherwise whichever of the two is used last pins 13GB for 30 minutes.
+        self.local_llm = AssistantLLM(provider="ollama", keep_alive=_big_model_keep_alive)
         self.cloud_llm = AssistantLLM(provider=self._assistant_cloud_provider)
         # Dedicated local models for plain conversation and codegen requests
         # specifically -- benchmarked this session against the single
