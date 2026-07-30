@@ -26,6 +26,79 @@ class AssistantPostGenerationFlow:
     def __init__(self, host: Any) -> None:
         self._host = host
 
+    def _recover_empty_response(
+        self,
+        *,
+        prompt_for_llm: str,
+        selected_llm: Any,
+        system_context: Optional[str],
+        history: Optional[List[Dict[str, str]]],
+        privacy_mode: str,
+    ) -> str:
+        """
+        Try to salvage a reply after the model returned nothing. Returns the
+        recovered text, or "" if every attempt also came back empty. Never
+        raises -- callers decide what an unrecoverable empty means.
+
+        Sets ``_recovered_via_cloud`` so the caller can relabel the execution
+        info when the reply actually came from the cloud.
+        """
+        h = self._host
+        self._recovered_via_cloud = False
+
+        h._append_activity(
+            f"Empty response from {getattr(selected_llm, 'model', 'model')}; attempting recovery.",
+            level="warning",
+        )
+
+        # 1. Cloud, if it's available and privacy mode permits leaving the box.
+        try:
+            if (
+                selected_llm is not h.cloud_llm
+                and h.cloud_llm.is_configured()
+                and privacy_mode != "strict"
+            ):
+                payload = h._prepare_cloud_payload(prompt_for_llm, system_context, history)
+                if payload:
+                    replacements = dict(payload.get("replacements") or {})
+                    chunks: List[str] = []
+                    for chunk in h.cloud_llm.generate_response(
+                        str(payload.get("prompt") or ""),
+                        system_context=payload.get("system_context"),
+                        history=payload.get("history"),
+                        cancel_event=h._assistant_cancel_event,
+                    ):
+                        chunks.append(chunk)
+                    recovered = "".join(chunks).strip()
+                    if recovered:
+                        for entity, code in replacements.items():
+                            recovered = recovered.replace(code, entity)
+                        self._recovered_via_cloud = True
+                        h._append_activity("Recovered empty response via cloud.", level="info")
+                        return recovered
+        except Exception as exc:
+            h._append_activity(f"Cloud recovery failed: {exc}", level="warning")
+
+        # 2. One local retry. A re-ask often succeeds when the first attempt
+        #    lost its generation slot to a model swap.
+        try:
+            chunks = []
+            for chunk in selected_llm.generate_response(
+                prompt_for_llm,
+                system_context=system_context,
+                history=history,
+                cancel_event=h._assistant_cancel_event,
+            ):
+                chunks.append(chunk)
+            recovered = "".join(chunks).strip()
+            if recovered:
+                h._append_activity("Recovered empty response on local retry.", level="info")
+                return recovered
+        except Exception as exc:
+            h._append_activity(f"Local retry failed: {exc}", level="warning")
+
+        return ""
+
     def run(
         self,
         *,
@@ -57,10 +130,31 @@ class AssistantPostGenerationFlow:
         h = self._host
 
         if not interrupted and not response_text:
-            raise RuntimeError(
-                "LLM returned an empty response. "
-                f"Verify LLM service/model (provider={selected_llm.base_url}, model={selected_llm.model})."
+            # An empty completion used to be a hard, user-facing crash with no
+            # recovery -- a live test lost a calendar question this way after
+            # 160s. The trigger is not always knowable from here (model swap
+            # under memory pressure is one real cause on a machine that keeps a
+            # 13GB automation model and a 3GB chat model in play), so recover
+            # cause-agnostically instead of diagnosing: try the cloud once if
+            # it's configured and privacy allows, then one local retry, and
+            # only fail if both come back empty too.
+            response_text = self._recover_empty_response(
+                prompt_for_llm=prompt_for_llm,
+                selected_llm=selected_llm,
+                system_context=system_context,
+                history=history,
+                privacy_mode=privacy_mode,
             )
+            if response_text:
+                if selected_llm is not h.cloud_llm and getattr(self, "_recovered_via_cloud", False):
+                    selected_llm = h.cloud_llm
+                    execution_info = h._assistant_execution_info(selected_llm=selected_llm)
+            else:
+                raise RuntimeError(
+                    "LLM returned an empty response, and both the cloud fallback and a "
+                    f"local retry also returned nothing (provider={selected_llm.base_url}, "
+                    f"model={selected_llm.model})."
+                )
 
         if (
             not interrupted
