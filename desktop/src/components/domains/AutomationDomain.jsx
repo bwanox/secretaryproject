@@ -1832,7 +1832,7 @@ function AutomationDomain({
               </div>
             </div>
 
-            <div style={{ marginBottom: "18px", border: "1px solid var(--amber)", padding: "12px", borderRadius: "4px", backgroundColor: "rgba(255, 191, 0, 0.05)" }}>
+            <div style={{ marginBottom: "18px", border: "1px solid var(--amber)", padding: "12px", borderRadius: "4px", backgroundColor: "rgba(200, 235, 255, 0.05)" }}>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: "8px" }}>
                 <div style={{ fontSize: "13px", color: "var(--amber)", fontWeight: "bold" }}>🧠 SMART BUILDER</div>
                 <div style={{ fontSize: "11px", color: "var(--dim)" }}>AI-Assisted Workflow</div>

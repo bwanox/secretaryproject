@@ -8,6 +8,7 @@ function MemoryDomain({
   onReinforceMemory,
   onWeakenMemory,
   onMarkOutdated,
+  onDeleteMemoryEntry,
   onReflectMemory,
   memoryInsight,
   activeInsights,
@@ -66,7 +67,7 @@ function MemoryDomain({
 
   const getConfidenceStyle = (confidence) => {
     const conf = parseFloat(confidence) || 0.5;
-    if (conf >= 0.9) return { border: '1px solid var(--amber)', boxShadow: '0 0 10px rgba(255, 191, 0, 0.3)' };
+    if (conf >= 0.9) return { border: '1px solid var(--amber)', boxShadow: '0 0 10px var(--lume-glow)' };
     if (conf <= 0.3) return { opacity: 0.6 };
     return {};
   };
@@ -105,25 +106,18 @@ function MemoryDomain({
           </div>
         </div>
         <div style={{ display: 'flex', gap: '12px', alignItems: 'center' }}>
-          <button onClick={onGetInnerDialogue} style={{ border: '1px solid var(--amber)', color: 'var(--amber)', padding: '4px 12px', fontSize: '11px' }}>
-            [INNER DIALOGUE]
-          </button>
-          <button onClick={onGetActiveInsights} style={{ border: '1px solid var(--amber)', color: 'var(--amber)', padding: '4px 12px', fontSize: '11px' }}>
-            [ANALYZE]
-          </button>
-          <button onClick={onReflectMemory} style={{ border: '1px solid var(--amber)', color: 'var(--amber)', padding: '4px 12px', fontSize: '11px' }}>
-            [REFLECT]
-          </button>
-          <button onClick={onApplyMemoryDecay} style={{ border: '1px solid var(--dim)', color: 'var(--dim)', padding: '4px 12px', fontSize: '11px' }}>
-            [CLEANUP]
-          </button>
-          <input 
+          <button className="quiet" onClick={onGetInnerDialogue}>Inner dialogue</button>
+          <button className="quiet" onClick={onGetActiveInsights}>Analyze</button>
+          <button className="quiet" onClick={onReflectMemory}>Reflect</button>
+          <button className="quiet" onClick={onApplyMemoryDecay}>Clean up</button>
+          <input
             value={memorySearch}
             onChange={(e) => setMemorySearch(e.target.value)}
-            placeholder="[SEARCH]"
-            style={{ background: 'transparent', border: 'none', color: 'var(--bright)', fontFamily: 'var(--font-mono)', textAlign: 'right' }}
+            onKeyDown={(e) => { if (e.key === 'Enter') onRefreshMemory(); }}
+            placeholder="Search"
+            style={{ background: 'transparent', border: 'none', borderBottom: '1px solid var(--seam)', color: 'var(--bright)', fontFamily: 'var(--font-mono)', fontSize: '11px', padding: '4px 2px', width: '150px' }}
           />
-          <button onClick={onRefreshMemory} style={{ border: '1px solid var(--seam)', padding: '6px 8px' }}>[APPLY]</button>
+          <button className="engage" onClick={onRefreshMemory}>Apply</button>
         </div>
       </div>
 
@@ -167,16 +161,16 @@ function MemoryDomain({
               setStateDraft({ mentally: "", emotionally: "", physically: "" });
             }}
             disabled={!stateDraft.mentally && !stateDraft.emotionally && !stateDraft.physically}
-            style={{ border: '1px solid var(--amber)', color: 'var(--amber)', padding: '4px 10px', fontSize: '11px', background: 'transparent' }}
+            className="quiet"
           >
-            [UPDATE STATE]
+            Update state
           </button>
         </div>
       </div>
 
       {/* Inner Dialogue Layer */}
       {innerDialogue && (
-        <div className="inner-dialogue-layer" style={{ marginBottom: '24px', padding: '20px', border: '1px solid var(--amber)', background: 'rgba(255, 191, 0, 0.03)', borderRadius: '4px', fontStyle: 'italic' }}>
+        <div className="inner-dialogue-layer" style={{ marginBottom: '24px', padding: '20px', border: '1px solid var(--amber)', background: 'rgba(200, 235, 255, 0.04)', borderRadius: '4px', fontStyle: 'italic' }}>
           <div style={{ color: 'var(--amber)', fontSize: '11px', marginBottom: '12px', fontFamily: 'var(--font-mono)', fontStyle: 'normal' }}>🧠 INNER DIALOGUE</div>
           <div style={{ color: 'var(--bright)', fontSize: '14px', lineHeight: '1.6', whiteSpace: 'pre-wrap' }}>{innerDialogue}</div>
         </div>
@@ -184,7 +178,7 @@ function MemoryDomain({
 
       {/* Active Insight Layer */}
       {activeInsights?.emerging_insight && memoryIntensity !== 'minimal' && (
-        <div className="active-insight-layer" style={{ marginBottom: '24px', padding: '16px', border: '1px solid var(--amber)', background: 'linear-gradient(45deg, rgba(255, 191, 0, 0.1), transparent)', borderRadius: '4px', animation: 'pulse 2s infinite' }}>
+        <div className="active-insight-layer" style={{ marginBottom: '24px', padding: '16px', border: '1px solid var(--amber)', background: 'linear-gradient(45deg, rgba(200, 235, 255, 0.10), transparent)', borderRadius: '4px', animation: 'pulse 2s infinite' }}>
           <div style={{ color: 'var(--amber)', fontSize: '11px', marginBottom: '8px', fontFamily: 'var(--font-mono)', display: 'flex', justifyContent: 'space-between' }}>
             <span>🔥 ACTIVE INSIGHT</span>
             <span style={{ opacity: 0.6 }}>EMERGENT PATTERN DETECTED</span>
@@ -228,7 +222,7 @@ function MemoryDomain({
       )}
 
       {memoryInsight && (
-        <div className="memory-insight" style={{ marginBottom: '24px', padding: '16px', border: '1px solid var(--amber)', backgroundColor: 'rgba(255, 191, 0, 0.05)', borderRadius: '4px' }}>
+        <div className="memory-insight" style={{ marginBottom: '24px', padding: '16px', border: '1px solid var(--amber)', backgroundColor: 'rgba(200, 235, 255, 0.05)', borderRadius: '4px' }}>
           <div style={{ color: 'var(--amber)', fontSize: '11px', marginBottom: '8px', fontFamily: 'var(--font-mono)' }}>[AI REFLECTION]</div>
           <div style={{ color: 'var(--bright)', fontSize: '13px', lineHeight: '1.6', whiteSpace: 'pre-wrap' }}>{memoryInsight}</div>
         </div>
@@ -245,17 +239,17 @@ function MemoryDomain({
             <input
               value={chatPrompt}
               onChange={(e) => setChatPrompt(e.target.value)}
-              placeholder="[TYPE PERSONAL DETAIL(S) TO SAVE]"
+              placeholder="Type a personal detail to save"
               style={{ gridColumn: 'span 1', background: 'transparent', border: '1px solid var(--seam)', color: 'var(--bright)', fontFamily: 'var(--font-mono)', padding: '6px 8px' }}
             />
-            <button onClick={onCaptureChat} style={{ border: '1px solid var(--seam)', padding: '6px 8px' }}>[CAPTURE]</button>
+            <button className="quiet" onClick={onCaptureChat}>Capture</button>
           </>
         ) : (
           <>
             <input
               value={chatPrompt}
               onChange={(e) => setChatPrompt(e.target.value)}
-              placeholder={currentQuestion ? currentQuestion.question : "[ANSWER THE QUESTION]"}
+              placeholder={currentQuestion ? currentQuestion.question : "Answer the question"}
               style={{ gridColumn: 'span 1', background: 'transparent', border: '1px solid var(--seam)', color: 'var(--bright)', fontFamily: 'var(--font-mono)', padding: '6px 8px' }}
               onKeyPress={(e) => {
                 if (e.key === 'Enter' && chatPrompt.trim()) {
@@ -263,7 +257,7 @@ function MemoryDomain({
                 }
               }}
             />
-            <button onClick={onContinueMemorySession} style={{ border: '1px solid var(--seam)', padding: '6px 8px' }}>[ANSWER]</button>
+            <button className="quiet" onClick={onContinueMemorySession}>Answer</button>
           </>
         )}
         <span className="mono" style={{ color: 'var(--dim)' }}>{chatStatus}</span>
@@ -273,7 +267,7 @@ function MemoryDomain({
       <div className="memory-session-controls" style={{ display: 'flex', gap: '8px', marginBottom: '16px', alignItems: 'center' }}>
         {sessionMode === "manual" ? (
           <button onClick={onStartMemorySession} style={{ border: '1px solid var(--amber)', background: 'transparent', color: 'var(--amber)', padding: '6px 12px', fontFamily: 'var(--font-mono)', fontSize: '11px' }}>
-            [START AI SESSION]
+            Start AI session
           </button>
         ) : (
           <>
@@ -281,7 +275,7 @@ function MemoryDomain({
               AI LEARNING SESSION ACTIVE
             </span>
             <button onClick={onEndMemorySession} style={{ border: '1px solid var(--danger)', background: 'transparent', color: 'var(--danger)', padding: '6px 12px', fontFamily: 'var(--font-mono)', fontSize: '11px' }}>
-              [END SESSION]
+              End session
             </button>
           </>
         )}
@@ -373,13 +367,22 @@ function MemoryDomain({
                       >
                         👎 WEAKEN
                       </button>
-                      <button 
-                        onClick={() => onMarkOutdated(row.id)} 
+                      <button
+                        onClick={() => onMarkOutdated(row.id)}
                         title="Mark as outdated"
                         style={{ background: 'transparent', border: '1px solid var(--seam)', color: 'var(--dim)', fontSize: '9px', padding: '2px 6px', cursor: 'pointer' }}
                       >
                         ⌛ OUTDATED
                       </button>
+                      {onDeleteMemoryEntry && row.id && (
+                        <button
+                          onClick={() => onDeleteMemoryEntry(row.id)}
+                          title="Delete this memory permanently"
+                          style={{ background: 'transparent', border: '1px solid var(--seam)', color: 'var(--red-err)', fontSize: '9px', padding: '2px 6px', cursor: 'pointer', marginLeft: 'auto' }}
+                        >
+                          ✕ DELETE
+                        </button>
+                      )}
                     </div>
 
                     <div style={{ fontFamily: 'var(--font-mono)', fontSize: '10px', color: 'var(--dim)', marginTop: '4px', textTransform: 'uppercase' }}>

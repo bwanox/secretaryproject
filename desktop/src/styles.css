@@ -171,10 +171,14 @@ input, textarea, select {
   height: 100%;
 }
 
+/* Park the core low and off the left edge — present, not centred. It has to
+   drop below the docked canopy: centred in this column its bright nucleus sat
+   directly behind the labels and swallowed them. */
 .stage[data-mode="domain"] .orb-canvas {
-  /* Park the core so it bleeds off the left edge — present, not centred. */
-  left: -46%;
-  width: 190%;
+  left: -64%;
+  top: 42%;
+  width: 205%;
+  height: 125%;
 }
 
 .orb-layer {
@@ -182,6 +186,40 @@ input, textarea, select {
   inset: 0;
   pointer-events: none;
 }
+
+/* Hit target over the visible arc of the parked core — the only route back to
+   the home field, so it carries a visible label rather than being a bare
+   invisible region the user has to discover. */
+.core-home {
+  position: absolute;
+  z-index: 3;
+  bottom: 34px;
+  left: 30px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 0 4px;
+  background: transparent;
+  cursor: pointer;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  letter-spacing: 0.2em;
+  text-transform: uppercase;
+  color: var(--dim);
+  transition: color 0.25s ease;
+}
+
+.core-home::before {
+  content: "";
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  border: 1px solid var(--seam-strong);
+  transition: background 0.25s ease, box-shadow 0.25s ease;
+}
+
+.core-home:hover { color: var(--lume); }
+.core-home:hover::before { background: var(--lume); box-shadow: 0 0 12px var(--lume-glow); }
 
 /* --- the canopy of domains ------------------------------------------------ */
 
@@ -197,6 +235,9 @@ input, textarea, select {
 }
 
 .node .bead {
+  /* Must be block: as an inline span, width/height are ignored and the bead
+     collapses into a sliver beside the label instead of a dot above it. */
+  display: block;
   width: 9px;
   height: 9px;
   margin: 0 auto 9px;
@@ -231,11 +272,14 @@ input, textarea, select {
   height: 100%;
   display: flex;
   flex-direction: column;
-  justify-content: center;
+  justify-content: flex-start;
   gap: 22px;
-  padding-left: 30px;
+  padding: 52px 0 0 30px;
   pointer-events: auto;
 }
+
+/* Belt-and-braces against the core's glow drifting behind the list. */
+.canopy-docked .node .name { text-shadow: 0 1px 6px rgba(4, 10, 18, 0.9); }
 
 .canopy-docked .node {
   position: static;
@@ -266,6 +310,7 @@ input, textarea, select {
 
 .vital i {
   display: block;
+  flex-shrink: 0;
   width: 5px;
   height: 5px;
   border-radius: 50%;
@@ -293,19 +338,24 @@ input, textarea, select {
   font-size: 13px;
   letter-spacing: 0.4em;
   text-transform: uppercase;
-  color: var(--lume);
+  color: #ffffff;
   margin-bottom: 9px;
+  text-shadow: 0 0 14px rgba(4, 12, 22, 0.9), 0 1px 3px rgba(4, 12, 22, 0.8);
 }
 
+/* This text sits on the nucleus bloom — a soft translucent gradient, not a
+   solid ground — so neither plain --dim nor dark-on-light is reliable. Light
+   text with a dark halo stays legible wherever the bloom happens to fall. */
 .core-read .sub {
   font-family: var(--font-mono);
   font-size: 10.5px;
   line-height: 1.55;
   letter-spacing: 0.05em;
-  color: var(--dim);
+  color: rgba(233, 245, 255, 0.92);
+  text-shadow: 0 0 12px rgba(4, 12, 22, 0.95), 0 1px 2px rgba(4, 12, 22, 0.9);
 }
 
-.core-read .sub b { color: var(--body); font-weight: 500; }
+.core-read .sub b { color: #ffffff; font-weight: 500; }
 
 /* --- ambient telemetry ---------------------------------------------------- */
 
@@ -415,11 +465,12 @@ input, textarea, select {
 
 /* --- setup prompt (services down) ---------------------------------------- */
 
+/* Top-right, not top-centre: centred it sat directly on the topmost canopy
+   label and hid it whenever a service was down. */
 .core-setup {
   position: absolute;
-  top: 26px;
-  left: 50%;
-  transform: translateX(-50%);
+  top: 22px;
+  right: 26px;
   display: flex;
   align-items: center;
   gap: 16px;

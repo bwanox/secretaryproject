@@ -16,9 +16,21 @@ const REDUCED = typeof window !== "undefined" && window.matchMedia
   : false;
 
 /* Angles (degrees, 0 = east, clockwise on screen) placing the canopy as an arc
-   across the top so the lower field stays clear for telemetry and the command
-   seam. Extra domains beyond these fall back to an even spread. */
+   that runs up over the top and back down, deliberately leaving the lower
+   ~150° clear for telemetry, the command seam and the field controls.
+   "overview" never appears here — the core itself is the way home — which is
+   what keeps the count at 8 and every position on the arc. */
 const CANOPY_ANGLES = [200, 226, 252, 278, 304, 330, 356, 22];
+
+/* Vitals hug the rim down the left flank. Kept well away from vertical: at
+   radii this large an angle near 90° lands directly on the command seam. */
+const VITAL_ANGLES = [140, 158, 176, 194];
+
+/* Radial layering, in multiples of the core radius. The canopy has to clear
+   the field's vertical bounds — at 1.72 the canopy circle was as tall as the
+   field itself and the topmost label sat off-screen. */
+const RIM_R = 1.18;
+const CANOPY_R = 1.5;
 
 function drawOrb(ctx, geom, rings, motes, t) {
   const { w, h, cx, cy, R } = geom;
@@ -76,7 +88,7 @@ function drawOrb(ctx, geom, rings, motes, t) {
   ctx.strokeStyle = "rgba(170,212,245,0.16)";
   ctx.lineWidth = 1;
   ctx.beginPath();
-  ctx.arc(cx, cy, R * 1.28, 0, Math.PI * 2);
+  ctx.arc(cx, cy, R * 1.18, 0, Math.PI * 2);
   ctx.stroke();
 }
 
@@ -185,15 +197,11 @@ function OrbitalCore({
 
   /* --- derived readouts --------------------------------------------------- */
   const vitals = [
-    { label: "LLM", state: health?.LLM ? "ok" : "bad", angle: 128 },
-    { label: "Postgres", state: health?.PostgreSQL ? "ok" : "bad", angle: 152 },
-    { label: "Qdrant", state: health?.Qdrant ? "ok" : "bad", angle: 176 },
-    {
-      label: `Queue ${runtime?.queue_depth ?? 0}`,
-      state: (runtime?.queue_depth ?? 0) > 0 ? "warn" : "ok",
-      angle: 70,
-    },
-  ];
+    { label: `Queue ${runtime?.queue_depth ?? 0}`, state: (runtime?.queue_depth ?? 0) > 0 ? "warn" : "ok" },
+    { label: "LLM", state: health?.LLM ? "ok" : "bad" },
+    { label: "Postgres", state: health?.PostgreSQL ? "ok" : "bad" },
+    { label: "Qdrant", state: health?.Qdrant ? "ok" : "bad" },
+  ].map((v, i) => ({ ...v, angle: VITAL_ANGLES[i] }));
 
   const needsSetup = !health?.LLM || !health?.PostgreSQL || !health?.Qdrant;
   const busy = Boolean(assistant?.assistantBusy);
@@ -231,7 +239,7 @@ function OrbitalCore({
 
   /* --- canopy ------------------------------------------------------------- */
   const entries = (Array.isArray(navEntries) ? navEntries : []).filter(
-    (e) => Array.isArray(e) && e[0]
+    (e) => Array.isArray(e) && e[0] && e[0] !== "overview"
   );
 
   const canopy = entries.map(([id, label], i) => {
@@ -245,8 +253,8 @@ function OrbitalCore({
         style={
           isCore
             ? {
-                left: `${geom.cx + Math.cos((angle * Math.PI) / 180) * geom.R * 1.72}px`,
-                top: `${geom.cy + Math.sin((angle * Math.PI) / 180) * geom.R * 1.72}px`,
+                left: `${geom.cx + Math.cos((angle * Math.PI) / 180) * geom.R * CANOPY_R}px`,
+                top: `${geom.cy + Math.sin((angle * Math.PI) / 180) * geom.R * CANOPY_R}px`,
               }
             : undefined
         }
@@ -260,6 +268,19 @@ function OrbitalCore({
   return (
     <div className="orbital" ref={wrapRef}>
       <canvas className="orb-canvas" ref={canvasRef} />
+
+      {/* The core is the way home, which is why "overview" is not a canopy
+          node. In domain mode it's the only way back. */}
+      {!isCore && (
+        <button
+          type="button"
+          className="core-home"
+          onClick={() => onSelectDomain?.("overview")}
+          title="Back to the core"
+        >
+          Core
+        </button>
+      )}
 
       {isCore ? (
         <>
@@ -276,8 +297,8 @@ function OrbitalCore({
                 key={v.label}
                 className={`vital${v.state === "warn" ? " is-warn" : v.state === "bad" ? " is-bad" : ""}`}
                 style={{
-                  left: `${geom.cx + Math.cos((v.angle * Math.PI) / 180) * geom.R * 1.46}px`,
-                  top: `${geom.cy + Math.sin((v.angle * Math.PI) / 180) * geom.R * 1.46}px`,
+                  left: `${geom.cx + Math.cos((v.angle * Math.PI) / 180) * geom.R * RIM_R}px`,
+                  top: `${geom.cy + Math.sin((v.angle * Math.PI) / 180) * geom.R * RIM_R}px`,
                 }}
               >
                 <i />
