@@ -4860,6 +4860,7 @@ class SecretaryService:
                 request_id=request_id,
                 history=history,
                 respond_with_tool_payload=_respond_with_tool_payload,
+                analysis=prompt_analysis,
             )
             stage_latencies_ms["routing_ms"] = int((time.perf_counter() - stage_started_at) * 1000)
             if tool_outcome.handled_result is not None:

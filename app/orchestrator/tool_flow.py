@@ -42,8 +42,35 @@ class AssistantToolFlow:
         request_id: Optional[str],
         history: Optional[List[Dict[str, str]]],
         respond_with_tool_payload: Callable[..., Dict[str, Any]],
+        analysis: Optional[Any] = None,
     ) -> ToolFlowOutcome:
         h = self._host
+
+        # Safety before tools. Tool routing used to run ahead of any support
+        # check, so a message like "honestly I'm pretty burnt out and behind on
+        # everything" could be swallowed by the quick-automation matcher and
+        # answered with a bare "Failed." -- while the real distress handling in
+        # reflection.py (support_intensity / high_risk_mental / empathy checks)
+        # never got to see it. Someone in distress must never be routed into
+        # desktop automation, so bail out here and let the conversational path
+        # own the reply.
+        if analysis is not None and (
+            getattr(analysis, "high_risk_mental", False)
+            or getattr(analysis, "mental_support_request", False)
+            or str(getattr(analysis, "support_intensity", "none")) in ("high", "crisis")
+        ):
+            h._append_activity(
+                "[routing] support/distress detected — skipping tool routing entirely",
+                level="info",
+            )
+            return ToolFlowOutcome(
+                handled_result=None,
+                router_result={},
+                scores={},
+                decision={},
+                privacy_mode=h._assistant_privacy_mode,
+                is_complex=False,
+            )
 
         intent_hint = classify_high_level_intent_lightweight(prompt_for_llm, file_refs)
         intent_min_conf = h._env_float("SECRETARY_INTENT_ROUTE_MIN_CONF", 0.7)
