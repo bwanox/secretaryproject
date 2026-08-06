@@ -40,6 +40,7 @@ def test_fetch_pending_reminders_parses_and_caps_output(monkeypatch) -> None:
 
 
 def test_fetch_returns_real_calendar_context_shape(monkeypatch) -> None:
+    monkeypatch.setattr(fetchers_module.platform, "system", lambda: "Darwin")
     monkeypatch.setattr(
         CalendarContextFetcher,
         "_fetch_today_events",
