@@ -75,6 +75,54 @@ _VISION_SIGNALS = (
 )
 
 
+# ---------------------------------------------------------------------------
+# Automation signals, split by how ambiguous each one is in ordinary English.
+# ---------------------------------------------------------------------------
+# STRONG: automation vocabulary that rarely means anything else, so a single
+# hit is enough to route. Entries with a trailing space keep that space
+# deliberately -- it guards against matching inside a longer word ("open "
+# must not fire on "opener").
+_STRONG_AUTOMATION_SIGNALS = (
+    "open ", "close ", "quit ", "exit ", "search ",
+    "click", "hotkey", "screenshot", "browser", "volume", "mute", "unmute",
+    "scroll", "select all", "move mouse", "sign in", "reset password",
+    "fill form", "send email", "post message", "remind", "reminder",
+    "calendar", "schedule", "timer", "alarm", "countdown", "weather",
+    "forecast", "pdf", "turn into", "convert to", "save as", "export",
+)
+
+# WEAK: ordinary English words far more often than commands. These were
+# previously matched as raw substrings, which routed plain sentences into
+# desktop automation -- "depressed" and "pressure" contain "press", "display"
+# contains "play", "copyrighted" contains "copy", "eventually" contains
+# "event". Now they require a word-boundary match AND corroboration (a second
+# signal, or non-question phrasing) before they count as automation intent.
+_WEAK_AUTOMATION_SIGNALS = (
+    "type", "press", "play", "stop", "copy", "paste", "drag", "drop", "event",
+)
+
+_QUESTION_OPENER_RE = re.compile(
+    r"^\s*(?:how|what|why|when|where|which|who|should|shall|could|would|do|does|did|is|are|am|was|were)\b",
+    re.IGNORECASE,
+)
+
+_POLITE_REQUEST_RE = re.compile(
+    r"^\s*(?:(?:please|pls|plz|hey|hi|hello|yo)\s+)*(?:can|could|would|will)\s+(?:you|u)\b",
+    re.IGNORECASE,
+)
+
+
+def _signal_hit(text: str, signal: str) -> bool:
+    """
+    Multi-word and trailing-space signals keep substring semantics (the space is
+    itself the guard). Bare words match on a word boundary so they can never
+    fire from inside a longer, unrelated word.
+    """
+    if " " in signal:
+        return signal in text
+    return re.search(rf"\b{re.escape(signal)}\b", text) is not None
+
+
 def _is_time_query(p: str) -> bool:
     """Return True if prompt is a lightweight time/date query."""
     return any(sig in p for sig in _TIME_SIGNALS)
@@ -249,57 +297,64 @@ def classify_high_level_intent_lightweight(prompt: str, _file_refs: Optional[Any
     if _is_vision_query(lower):
         return {"route": "reasoning", "confidence": 0.85, "intent": "reasoning", "vision": True}
 
-    automation_signals = (
-        "open ",
-        "close ",
-        "quit ",
-        "exit ",
-        "click",
-        "type",
-        "press",
-        "hotkey",
-        "screenshot",
-        "search ",
-        "browser",
-        "volume",
-        "mute",
-        "unmute",
-        "play",
-        "stop",
-        "copy",
-        "paste",
-        "select all",
-        "scroll",
-        "drag",
-        "drop",
-        "move mouse",
-        "sign in",
-        "reset password",
-        "fill form",
-        "send email",
-        "post message",
-        "remind",
-        "reminder",
-        "calendar",
-        "schedule",
-        "event",
-        "timer",
-        "alarm",
-        "countdown",
-        "weather",
-        "forecast",
-        "pdf",
-        "turn into",
-        "convert to",
-        "save as",
-        "export",
+    # --- Document analysis, system control, and web search each have a
+    # real handler (_run_document_analysis/_run_system_control/
+    # _run_web_search in secretary_service.py) but none of their trigger
+    # phrases were ever checked here, so they were unreachable. Checked
+    # before automation_signals below (which already contains overlapping
+    # words like "pdf"/"volume"/"mute"/"search ") deliberately, so these
+    # more specific intents take priority over the generic automation
+    # fallback for prompts that actually mean this. Kept narrow (verb
+    # phrases, not bare keywords like "pdf" or "volume" alone) to avoid
+    # hijacking existing working automation routing for e.g. "export as
+    # pdf" or "open Google Chrome".
+    document_analysis_signals = (
+        "@file(", "summarize this document", "summarize the document",
+        "summarize this pdf", "summarize the pdf",
     )
-    if any(sig in lower for sig in automation_signals):
+    if any(sig in lower for sig in document_analysis_signals) or (
+        ".pdf" in lower and any(v in lower for v in ("summarize", "analyze", "what does", "read this"))
+    ):
+        return {"route": "document_analysis", "confidence": 0.75}
+
+    system_control_signals = (
+        "mute my", "unmute my", "volume up", "volume down", "raise the volume",
+        "lower the volume", "brightness", "turn on wifi", "turn off wifi",
+        "turn on bluetooth", "turn off bluetooth", "airplane mode",
+        "do not disturb", "lock my screen", "lock the screen",
+        "restart the computer", "shut down the computer", "put my mac to sleep",
+        "sleep the computer",
+    )
+    if any(sig in lower for sig in system_control_signals):
+        return {"route": "system_control", "confidence": 0.75}
+
+    web_search_signals = ("search for", "search the web for", "look up", "find online")
+    if any(sig in lower for sig in web_search_signals):
+        return {"route": "web_search", "confidence": 0.72}
+
+    strong_hits = [sig for sig in _STRONG_AUTOMATION_SIGNALS if _signal_hit(lower, sig)]
+    weak_hits = [sig for sig in _WEAK_AUTOMATION_SIGNALS if _signal_hit(lower, sig)]
+
+    # "can you copy this?" is an instruction wearing a question mark, so polite
+    # request forms are deliberately NOT treated as inquiry.
+    is_polite_request = bool(_POLITE_REQUEST_RE.match(lower))
+    looks_like_question = not is_polite_request and (
+        bool(_QUESTION_OPENER_RE.match(lower)) or "?" in lower
+    )
+
+    # A single ambiguous word inside a genuine question is nearly always
+    # conversation, not a command: "how should I decide what to drop?" is asking
+    # for advice, not a drag-and-drop. Strong signals are exempt -- "can you
+    # take a screenshot?" really is automation.
+    if weak_hits and not strong_hits and looks_like_question and len(weak_hits) < 2:
+        return {"route": "chat", "confidence": 0.6}
+
+    if strong_hits or weak_hits:
         multi_step = bool(
             re.search(r"\b(and then|after that|afterwards|next|then)\b", lower)
             or re.search(r"\band\b.*\band\b", lower)
         )
-        verb_hits = sum(1 for sig in automation_signals if sig in lower)
+        verb_hits = len(strong_hits) + len(weak_hits)
         if multi_step or verb_hits >= 2:
             return {"route": "task_agent", "confidence": 0.75}
         return {"route": "automation", "confidence": 0.7}

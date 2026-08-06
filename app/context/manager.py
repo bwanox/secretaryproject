@@ -102,8 +102,15 @@ class ContextManager:
         if not force_refresh and history is None and self._is_cache_valid():
             snapshot = self._context_cache
         else:
-            # Collect fresh context
-            snapshot = self._collect_context(history=history)
+            # Real callers always pass history, so this branch runs on
+            # every single request -- only fetch the types actually asked
+            # for here (avoids paying for a slow fetcher, e.g. calendar's
+            # AppleScript round-trip, on requests that never wanted it).
+            # The cacheable path (history is None) still collects
+            # everything, since the cached snapshot is reused across
+            # differently-typed requests and must stay complete.
+            fetch_types = context_types if history is not None else None
+            snapshot = self._collect_context(history=history, context_types=fetch_types)
             if history is None:  # Only cache if no specific history was provided (general context)
                 self._context_cache = snapshot
                 self._cache_timestamp = datetime.utcnow()
@@ -141,47 +148,62 @@ class ContextManager:
         return snapshot.to_prompt_text(max_items or self.max_context_items)
 
     
-    def _collect_context(self, history: Optional[List[Dict[str, Any]]] = None) -> ContextSnapshot:
-        """Collect context from all enabled fetchers."""
+    def _collect_context(
+        self,
+        history: Optional[List[Dict[str, Any]]] = None,
+        context_types: Optional[Set[ContextType]] = None,
+    ) -> ContextSnapshot:
+        """
+        Collect context from enabled fetchers.
+
+        context_types=None means "fetch from every enabled fetcher"
+        (unchanged original behavior, used for the cacheable snapshot so it
+        stays complete regardless of what any one caller asked for). When a
+        set is provided, only fetchers for those types run -- needed now
+        that calendar_fetcher can be genuinely slow (a real AppleScript
+        round-trip), so it shouldn't run on every request that never wanted
+        calendar context in the first place.
+        """
         snapshot = ContextSnapshot()
-        
+        want = context_types
+
         # Temporal context (always available)
-        if self.temporal_fetcher:
+        if self.temporal_fetcher and (want is None or ContextType.TEMPORAL in want):
             try:
                 snapshot.temporal = self.temporal_fetcher.fetch()
             except Exception as e:
                 logger.warning(f"Failed to fetch temporal context: {e}")
-        
+
         # Calendar context
-        if self.calendar_fetcher:
+        if self.calendar_fetcher and (want is None or ContextType.CALENDAR in want):
             try:
                 calendar_context = self.calendar_fetcher.fetch()
                 if calendar_context:
                     snapshot.calendar = calendar_context
             except Exception as e:
                 logger.warning(f"Failed to fetch calendar context: {e}")
-        
+
         # File context
-        if self.file_fetcher:
+        if self.file_fetcher and (want is None or ContextType.FILE in want):
             try:
                 snapshot.file = self.file_fetcher.fetch()
             except Exception as e:
                 logger.warning(f"Failed to fetch file context: {e}")
-        
+
         # Conversation context
-        if self.conversation_fetcher:
+        if self.conversation_fetcher and (want is None or ContextType.CONVERSATION in want):
             try:
                 snapshot.conversation = self.conversation_fetcher.fetch(history=history)
             except Exception as e:
                 logger.warning(f"Failed to fetch conversation context: {e}")
-        
+
         # System state context
-        if self.system_state_fetcher:
+        if self.system_state_fetcher and (want is None or ContextType.SYSTEM_STATE in want):
             try:
                 snapshot.system_state = self.system_state_fetcher.fetch()
             except Exception as e:
                 logger.warning(f"Failed to fetch system state context: {e}")
-        
+
         return snapshot
 
     

@@ -142,6 +142,7 @@ class AgentStep:
     time: str = ""  # formatted time string (HH:MM:SS)
     duration_ms: float = 0.0
     timeline: Dict[str, Any] = field(default_factory=dict)
+    confidence: float = 0.0
 
 
 @dataclass
@@ -166,7 +167,6 @@ DEFAULT_VISION_ENABLED = os.getenv("SECRETARY_VISION_ENABLED", "true").lower() i
     "true", "1", "yes", "on",
 )
 DEFAULT_FULL_CAPTURE_INTERVAL = int(os.getenv("TASK_AGENT_FULL_CAPTURE_INTERVAL", "3") or "3")
-REPAIR_MAX_ATTEMPTS = 2
 SEMANTIC_MIN_SCORE = float(os.getenv("TASK_AGENT_SEMANTIC_MIN_SCORE", "0.12"))
 APP_FOCUS_CONFIDENCE_SECONDS = float(os.getenv("TASK_AGENT_FOCUS_CONFIDENCE_SECONDS", "8.0"))
 SCREEN_CHANGE_MIN_DELTA = float(os.getenv("TASK_AGENT_SCREEN_CHANGE_MIN_DELTA", "0.08"))
@@ -174,6 +174,12 @@ DEFAULT_PLANNING_ENABLED = os.getenv("TASK_AGENT_PLANNING_ENABLED", "true").lowe
     "true", "1", "yes", "on",
 )
 REPLAN_MAX_ATTEMPTS = int(os.getenv("TASK_AGENT_REPLAN_MAX", "1") or "1")
+# Threshold below which a "successful" (no error string) action is still
+# flagged as unverified -- matches the confidence gate _ui_cache already
+# uses for its own click-override reuse, so both subsystems agree on what
+# "low confidence" means.
+LOW_CONFIDENCE_THRESHOLD = float(os.getenv("TASK_AGENT_LOW_CONFIDENCE_THRESHOLD", "0.2"))
+CONSECUTIVE_LOW_CONFIDENCE_WARN_AT = int(os.getenv("TASK_AGENT_LOW_CONFIDENCE_WARN_AT", "2") or "2")
 
 ALLOWED_ACTIONS: Tuple[str, ...] = (
     "open_app",
@@ -2055,6 +2061,11 @@ class TaskAgent:
         self._consecutive_dupes: int = 0
         self._last_action_key: str = ""
         self._consecutive_failures: int = 0
+        # Track consecutive "reported success but low confidence" actions --
+        # distinct from _consecutive_failures (no error string) and from
+        # _is_stuck() (needs 3 full iterations of identical screen state).
+        # This catches a single low-confidence action immediately.
+        self._consecutive_low_confidence: int = 0
         self._stuck_recovery_attempted: bool = False
         self._target_app_lock: str = ""
         self._last_action_time: float = 0.0
@@ -2076,6 +2087,14 @@ class TaskAgent:
                 try:
                     vx, vy, vconf, method = self._desktop._ai_locate_complex_element(name_to_find)
                     if vx is not None and vy is not None and float(vconf or 0) >= 0.1:
+                        # This calls self._desktop.click_at directly, bypassing
+                        # self._execute/dispatcher.dispatch's own governor
+                        # check -- gate it the same way dispatcher gates
+                        # moderate-risk actions.
+                        if self._governor is not None and not self._governor.ask_permission(
+                            f"Click at ({vx},{vy}) to find '{name_to_find}' (vision-located, self-healing)"
+                        ):
+                            return False, ""
                         self._desktop.click_at(vx, vy)
                         return True, f"Self-healing success: Vision found '{name_to_find}' at ({vx},{vy}) conf={vconf:.2f}."
                 except Exception:
@@ -2150,11 +2169,13 @@ class TaskAgent:
         # --- Phase 5: Try procedure replay first ---
         replay_result = self._try_procedure_replay(goal)
         if replay_result is not None:
+            self._record_episode(goal, replay_result)
             return replay_result
 
         # --- Deterministic shortcuts for known apps (Hybrid path) ---
         shortcut_result = self._try_deterministic_shortcut(goal)
         if shortcut_result is not None:
+            self._record_episode(goal, shortcut_result)
             return shortcut_result
 
         # --- Planner → Executor pipeline ---
@@ -2165,6 +2186,7 @@ class TaskAgent:
         self._failed_action_keys = set()
         self._consecutive_dupes = 0
         self._consecutive_non_interactive = 0
+        self._consecutive_low_confidence = 0
         self._last_action_key = ""
         self._stuck_recovery_attempted = False
         self._target_app_lock = self._extract_primary_app(goal) or self._resolve_preferred_browser(goal)
@@ -2224,12 +2246,15 @@ class TaskAgent:
     # LLM interaction
     # ------------------------------------------------------------------
 
-    def _call_llm(self, prompt: str) -> str:
+    def _call_llm(self, prompt: str, images: Optional[List[str]] = None) -> str:
         """Call the LLM generator and return the response text."""
         try:
-            response = self._llm(prompt, None, format="json")
+            response = self._llm(prompt, None, format="json", images=images)
         except TypeError:
-            response = self._llm(prompt, None)
+            try:
+                response = self._llm(prompt, None, format="json")
+            except TypeError:
+                response = self._llm(prompt, None)
         return str(response or "").strip()
 
     # ------------------------------------------------------------------
@@ -2731,6 +2756,15 @@ class TaskAgent:
             # Safety: block dangerous commands (shared with dispatcher/smart_fallback)
             if is_dangerous_text(cmd_text):
                 return f"Error: shell.run blocked dangerous command: {cmd_text}"
+            # This path executes arbitrary shell commands directly, bypassing
+            # self._execute/dispatcher.dispatch (which does its own governor
+            # check downstream) -- the blocklist above is not a substitute
+            # for real user approval, so gate it the same way dispatcher
+            # gates severe-hazard actions.
+            if self._governor is not None and not self._governor.ask_permission_strict(
+                f"Run shell command: {cmd_text}"
+            ):
+                return f"Denied by user: shell.run blocked (no approval): {cmd_text}"
             try:
                 result = _sp.run(
                     cmd_text,
@@ -3289,6 +3323,16 @@ class TaskAgent:
                 lines.append(f"  ✗ {desc}")
             lines.append("Use keyboard shortcuts, click_at with coordinates, or a different strategy instead.")
 
+        if self._consecutive_low_confidence >= CONSECUTIVE_LOW_CONFIDENCE_WARN_AT:
+            lines.append("")
+            lines.append(
+                f"⚠️ Your last {self._consecutive_low_confidence} action(s) reported success but the "
+                "screen barely changed (low confidence, marked '⚠unverified' in the history above). "
+                "You may be clicking the wrong target or the action may not actually be having an "
+                "effect. Verify the current screen state before continuing, and try a different "
+                "target or strategy instead of repeating the same action."
+            )
+
         return "\n".join(lines)
 
     def _record_action_outcome(self, parsed: Dict[str, Any], success: bool, result: str) -> None:
@@ -3522,7 +3566,8 @@ class TaskAgent:
             action = entry.get("action")
             result = entry.get("result", "")
             success = entry.get("success", False)
-            
+            unverified = entry.get("unverified", False)
+
             action_desc = "unknown"
             action_name = ""
             if action and isinstance(action, dict):
@@ -3533,6 +3578,8 @@ class TaskAgent:
                     action_desc += f" {json.dumps(params)}"
 
             status = "✓" if success else "✗"
+            if unverified:
+                status += " ⚠unverified"
             # Actions whose whole purpose is returning information the model
             # needs to read (an indexed element list, extracted page text)
             # get a much larger budget -- a flat 200-char cap would clip a
@@ -3546,28 +3593,6 @@ class TaskAgent:
             result_short = str(result or "")[:result_cap]
             lines.append(
                 f"  Step {iteration}: [Thought: {thought}] [{status}] {action_desc} → {result_short}"
-            )
-        return "\n".join(lines)
-
-    @staticmethod
-    def _format_history(steps: List[AgentStep]) -> str:
-        """Format previous steps as context for LLM."""
-        if not steps:
-            return ""
-        lines: List[str] = []
-        for step in steps[-10:]:  # last 10 steps for better context
-            action_desc = "unknown"
-            if step.parsed_action:
-                action_desc = step.parsed_action.get("action", "unknown")
-                params = {k: v for k, v in step.parsed_action.items()
-                          if k != "action" and v}
-                if params:
-                    action_desc += f" {json.dumps(params)}"
-            status = "✓" if step.success else "✗"
-            result_short = (step.action_result or "")[:200]
-            screen_ctx = step.screen_state_summary or ""
-            lines.append(
-                f"  Step {step.iteration} {screen_ctx}: [{status}] {action_desc} → {result_short}"
             )
         return "\n".join(lines)
 
@@ -3869,67 +3894,6 @@ class TaskAgent:
                 return self._canonicalize_application_name(fallback)
         return ""
 
-    def _violates_target_app_lock(self, parsed: Dict[str, Any], goal: str) -> bool:
-        if not self._target_app_lock:
-            return False
-        action = parsed.get("action", "")
-        if isinstance(action, str) and "." in action:
-            prefix = action.split(".", 1)[0].strip().lower()
-            implied = prefix
-            if implied == "browser":
-                if self._target_app_lock.lower() in ("safari", "google chrome", "chrome", "firefox"):
-                    return False
-            if implied == "chrome":
-                implied = "google chrome"
-            if implied == "settings":
-                implied = "system settings"
-            if implied and implied != self._target_app_lock.lower():
-                if implied in self._goal_stem_for_lock(goal).lower():
-                    return False
-                return True
-        if action in ("open_app", "focus_app", "close_app", "wait_for_app", "assert_app", "play_music", "stop_music"):
-            app = parsed.get("application") or parsed.get("app") or parsed.get("app_name") or parsed.get("target") or ""
-            if app and not self._app_names_equivalent(str(app), self._target_app_lock):
-                stem = self._goal_stem_for_lock(goal).lower()
-                if app.lower() in stem:
-                    return False
-                return True
-        # Opening a URL implicitly targets a browser; treat as violation if lock is a non-browser app
-        if action == "open_url" and self._target_app_lock and self._target_app_lock.lower() not in ("safari", "google chrome", "chrome", "firefox"):
-            return True
-        return False
-
-    def _attempt_repair_and_retry(self, prev_response: str, goal: str, history: str, screen_state_text: str) -> Optional[Dict[str, Any]]:
-        for _ in range(REPAIR_MAX_ATTEMPTS):
-            driver_actions: List[str] = []
-            try:
-                driver_actions = self._driver_router.list_actions()
-            except Exception:
-                driver_actions = []
-            repair_prompt = (
-                "Your previous response violated the strict JSON action schema.\n"
-                f"Valid action types are: {sorted(ALLOWED_ACTIONS_SET)}\n"
-                f"Driver action types are also allowed: {driver_actions[:30]}\n"
-                'Return ONLY a single JSON object with an "action" field and required parameters. No markdown.\n'
-                f"Previous invalid response:\n{prev_response}\n"
-                "Reissue a corrected JSON now."
-            )
-            try:
-                candidate = self._call_llm(repair_prompt)
-            except Exception:
-                candidate = ""
-            parsed = self._parse_action(candidate)
-            if parsed is not None:
-                if parsed.get("action") in ALLOWED_ACTIONS_SET:
-                    return parsed
-                try:
-                    if self._driver_router.supports(parsed, goal, self._target_app_lock):
-                        return parsed
-                except Exception:
-                    pass
-            prev_response = candidate
-        return None
-
     def _request_reconsideration(self, reason: str, goal: str, history: str, screen_state_text: str) -> Optional[Dict[str, Any]]:
         driver_actions: List[str] = []
         try:
@@ -4091,20 +4055,6 @@ class TaskAgent:
             "and", "then", "first", "result", "item", "search",
         }
         return {tok for tok in tokens if tok not in stop_words}
-
-    def _ground_parameters(self, parsed: Dict[str, Any], state: ScreenState, goal: str) -> Dict[str, Any]:
-        action = parsed.get("action", "")
-        if action == "click_text":
-            target = str(parsed.get("text", "")).strip()
-            if state.visible_text and all(target != t for t in state.visible_text):
-                candidates = difflib.get_close_matches(target, state.visible_text, n=1, cutoff=0.6)
-                if candidates:
-                    parsed["text"] = candidates[0]
-        if action in ("open_app", "focus_app") and self._target_app_lock:
-            app = parsed.get("application", "")
-            if app and self._app_names_equivalent(str(app), self._target_app_lock):
-                parsed["application"] = self._target_app_lock
-        return parsed
 
     def _apply_cached_click_override(self, parsed: Dict[str, Any], state: ScreenState) -> Dict[str, Any]:
         action = parsed.get("action", "")
@@ -4336,7 +4286,11 @@ class TaskAgent:
         action = str(parsed.get("action", "")).strip().lower()
         if action in ("click_text", "browser.click_text"):
             text = str(parsed.get("text", "")).strip().lower()
-            if "first video" in text or "first result" in text:
+            # Only worth scrolling for more content if the page actually has
+            # a meaningful amount of visible text already -- on a sparse/
+            # still-loading page, scrolling won't reveal anything a wait
+            # wouldn't, so don't waste the attempt.
+            if ("first video" in text or "first result" in text) and len(state.visible_text or []) >= 5:
                 return {"action": "scroll", "amount": -250}
             if WAIT_CONDITIONS_AVAILABLE:
                 return {"action": "wait_for_change", "timeout": 2}
@@ -4348,6 +4302,14 @@ class TaskAgent:
             if WAIT_CONDITIONS_AVAILABLE:
                 return {"action": "wait_for_change", "timeout": 2}
         if action.startswith("browser.") and self._target_app_lock:
+            # If state already shows the target app focused, another
+            # focus_app would just get coerced into a no-op "already
+            # focused" wait by the repeat-protection system -- go straight
+            # to waiting for the page itself to change instead.
+            if self._app_names_equivalent(state.app_name or "", self._target_app_lock):
+                if WAIT_CONDITIONS_AVAILABLE:
+                    return {"action": "wait_for_change", "timeout": 2}
+                return {"action": "wait", "seconds": 1.2}
             return {"action": "focus_app", "application": self._target_app_lock}
         return None
 
@@ -4619,6 +4581,25 @@ class TaskAgent:
         except Exception:
             pass  # Don't let storage failures break the agent
 
+    def _record_episode(self, goal: str, result: AgentResult) -> None:
+        """
+        Log this run's outcome (success/failure, steps, duration) into the
+        procedure-memory performance trend -- unlike _store_procedure, this
+        runs regardless of success so the trend reflects failures too, not
+        just the runs worth keeping as a reusable procedure.
+        """
+        if not PROCEDURE_MEMORY_AVAILABLE or self._procedure_memory is None:
+            return
+        try:
+            self._procedure_memory.record_episode(
+                goal=goal,
+                steps_count=len(result.steps) or result.total_iterations or 1,
+                duration_ms=result.total_duration_ms,
+                success=result.success,
+            )
+        except Exception:
+            pass
+
     def _try_procedure_replay(self, goal: str) -> Optional[AgentResult]:
         """
         Phase 5: Try to recall and replay a stored procedure.
@@ -4804,6 +4785,7 @@ class TaskAgent:
                     learned_procedure=self._extract_procedure(steps),
                 )
                 self._store_procedure(goal, result_obj)
+                self._record_episode(goal, result_obj)
                 return result_obj
             except Exception:
                 return None
@@ -4906,6 +4888,7 @@ class TaskAgent:
                     learned_procedure=self._extract_procedure(steps),
                 )
                 self._store_procedure(goal, result_obj)
+                self._record_episode(goal, result_obj)
                 return result_obj
             except Exception:
                 return None
@@ -5037,6 +5020,7 @@ class TaskAgent:
                         learned_procedure=self._extract_procedure(steps),
                     )
                     self._store_procedure(goal, result_obj)
+                    self._record_episode(goal, result_obj)
                     return result_obj
             except Exception:
                 # Fallback to full agent loop
@@ -5104,7 +5088,9 @@ class TaskAgent:
             state: ScreenState = ScreenState(timestamp=time.time())
             try:
                 state = self._screen_capture.capture()
-                state_text = state.to_agent_context()
+                state_text = state.to_prompt_context()
+                self._state_hashes.append(self._hash_state(state))
+                self._state_hashes = self._state_hashes[-10:]
             except Exception as exc:
                 state_text = f"[Screen capture failed: {exc}]"
             history_text = self._format_history_from_dicts(history)
@@ -5141,14 +5127,15 @@ class TaskAgent:
                         "remaining_plan_steps": len(self._planned_actions),
                     })
             else:
-                # 3. Call LLM (optionally with vision)
-                screenshot_b64: Optional[str] = None
-                if vision_enabled:
-                    try:
-                        screenshot_b64 = self._screen_capture.capture_screenshot_b64()
-                    except Exception:
-                        screenshot_b64 = None
-                raw_response = self._vision_aware_call(filtered_prompt, screenshot_b64)
+                # 3. Call LLM -- attach the actual screenshot (not just the
+                # pre-summarized ai_description text already folded into
+                # state_text) so the decision call is genuinely multimodal
+                # when vision is enabled and a screenshot was captured.
+                images = [state.screenshot_b64] if (self._vision_enabled and state.screenshot_b64) else None
+                try:
+                    raw_response = self._llm(filtered_prompt, None, images=images)
+                except TypeError:
+                    raw_response = self._llm(filtered_prompt, None)
 
                 # 4. Parse ReAct output → extract JSON action
                 thought, action_json_str = self._parse_thought_action(raw_response)
@@ -5264,6 +5251,24 @@ class TaskAgent:
 
             # 6. Check terminal states
             action_name = str(parsed_action.get("action", "")).strip().lower()
+            # Stuck detection: wait/wait_for_* are exempt from the general
+            # repeat-protection system (legitimately repeatable while
+            # something loads), so nothing was ever stopping a weaker model
+            # from calling wait_for_change forever against an unchanging
+            # screen. If the screen genuinely hasn't changed for 3
+            # consecutive iterations AND the model is still choosing another
+            # non-productive wait-type action (not trying anything actually
+            # different), redirect into the existing clean "stuck"
+            # termination below rather than let it spin until the outer
+            # iteration/timeout limit.
+            if self._is_stuck() and action_name in (
+                "wait", "wait_for_change", "wait_for_app", "wait_for_text", "screenshot",
+            ):
+                parsed_action = {
+                    "action": "stuck",
+                    "reason": "Screen has not changed for 3 consecutive iterations despite waiting; unable to make further progress this way.",
+                }
+                action_name = "stuck"
             if action_name == "done":
                 summary = str(parsed_action.get("summary", "Task completed"))
                 if self._emit:
@@ -5329,6 +5334,15 @@ class TaskAgent:
             # 6.4 Deterministic targeting and state verification before action.
             try:
                 parsed_action = self._apply_deterministic_targeting(parsed_action, state)
+            except Exception:
+                pass
+            # If this exact click target was already located here before,
+            # skip the OCR/vision lookup and go straight to the cached
+            # coordinates -- deterministic targeting above already cleaned
+            # up the target text, so the cache key it produces matches.
+            try:
+                parsed_action = self._apply_cached_click_override(parsed_action, state)
+                action_name = str(parsed_action.get("action", "")).strip().lower()
             except Exception:
                 pass
             try:
@@ -5542,9 +5556,46 @@ class TaskAgent:
             if success:
                 self._consecutive_failures = 0
                 self._consume_planned_action_if_matched(parsed_action)
+                try:
+                    self._update_ui_cache_from_state(parsed_action, state)
+                except Exception:
+                    pass
             else:
                 self._consecutive_failures += 1
             self._record_action_outcome(parsed_action, success, result_str)
+
+            # Post-action state, captured ahead of AgentStep construction
+            # (moved up from just before the goal-completion check below,
+            # which still reuses this same capture) so confidence scoring
+            # -- which needs both pre- and post-action state -- can run
+            # before the step is built and emitted.
+            post_state: Optional[ScreenState] = None
+            try:
+                post_state = self._screen_capture.capture_lightweight()
+            except Exception:
+                post_state = None
+
+            confidence = 0.0
+            if post_state is not None:
+                try:
+                    change_delta = self._screen_change_confidence(state, post_state)
+                    confidence = self._compute_action_confidence(
+                        state, post_state, parsed_action, result_str, change_delta
+                    )
+                except Exception:
+                    confidence = 0.0
+
+            # A "successful" action (no error string) can still be an
+            # unverified no-op -- e.g. a click that didn't land on anything,
+            # where the screen barely changed. Track this distinctly from
+            # _consecutive_failures (which only counts explicit errors) so
+            # the LLM gets an explicit nudge before it silently repeats a
+            # shaky action for several iterations.
+            unverified = success and confidence < LOW_CONFIDENCE_THRESHOLD
+            if unverified:
+                self._consecutive_low_confidence += 1
+            else:
+                self._consecutive_low_confidence = 0
 
             step = AgentStep(
                 iteration=iteration,
@@ -5556,6 +5607,7 @@ class TaskAgent:
                 time=datetime.now().strftime("%H:%M:%S"),
                 duration_ms=(time.time() - iter_start) * 1000,
                 timeline={"thought": thought},
+                confidence=confidence,
             )
             steps.append(step)
             history.append({
@@ -5564,6 +5616,8 @@ class TaskAgent:
                 "action": parsed_action,
                 "result": result_str,
                 "success": success,
+                "confidence": confidence,
+                "unverified": unverified,
             })
 
             if self._emit:
@@ -5572,14 +5626,10 @@ class TaskAgent:
                     "action": action_name,
                     "result": result_str,
                     "success": success,
+                    "confidence": confidence,
                 })
 
             # Goal-completion check after each step.
-            post_state: Optional[ScreenState] = None
-            try:
-                post_state = self._screen_capture.capture_lightweight()
-            except Exception:
-                post_state = None
             goal_done, done_reason = self._goal_completed(goal, post_state)
             if goal_done:
                 summary = f"Goal completed ({done_reason})"
@@ -5595,6 +5645,7 @@ class TaskAgent:
                     learned_procedure=self._extract_procedure(steps),
                 )
                 self._store_procedure(goal, result_obj)
+                self._record_episode(goal, result_obj)
                 return result_obj
 
             # Heuristic completion for "click first search result" goals when the
@@ -5630,6 +5681,7 @@ class TaskAgent:
                     learned_procedure=self._extract_procedure(steps),
                 )
                 self._store_procedure(goal, result_obj)
+                self._record_episode(goal, result_obj)
                 return result_obj
 
             # Heuristic completion for "...tell me a summary / what it says"
@@ -5669,6 +5721,7 @@ class TaskAgent:
                     learned_procedure=self._extract_procedure(steps),
                 )
                 self._store_procedure(goal, result_obj)
+                self._record_episode(goal, result_obj)
                 return result_obj
 
             # Clean exit when repeated failures indicate a loop.
@@ -5697,44 +5750,6 @@ class TaskAgent:
             total_duration_ms=(time.time() - start_ts) * 1000,
             goal=goal,
         )
-
-    def _vision_aware_call(
-        self,
-        prompt: str,
-        screenshot_b64: Optional[str] = None,
-    ) -> str:
-        """
-        Call the LLM with an optional screenshot image attached.
-
-        When *screenshot_b64* is provided and the configured LLM supports
-        multimodal input (e.g. Gemini), the image is embedded in the request
-        as inline base64 data.  If vision is unavailable or fails, the call
-        falls back transparently to text-only.
-
-        Parameters
-        ----------
-        prompt : str
-            The text prompt / system message.
-        screenshot_b64 : str, optional
-            Base-64 encoded PNG screenshot.
-
-        Returns
-        -------
-        str
-            Raw LLM text response.
-        """
-        if screenshot_b64:
-            # Try multimodal call via VisionPayloadBuilder (if available at runtime)
-            try:
-                from app.core.vision_payload import VisionPayloadBuilder
-                _payload = VisionPayloadBuilder.from_b64(screenshot_b64, prompt, "image/png")
-                # _payload is available for cloud LLM injection; for now we annotate the prompt
-                augmented = f"[Vision context attached — screenshot embedded]\n{prompt}"
-                return self._llm(augmented, None)
-            except Exception:
-                pass  # fall through to text-only
-
-        return self._llm(prompt, None)
 
     def _parse_thought_action(self, raw_text: str) -> tuple[str, str]:
         """

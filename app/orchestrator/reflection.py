@@ -102,6 +102,7 @@ class AssistantReflectionEngine:
             response=response,
             analysis=analysis,
             original_response_text=original_response_text,
+            plan=plan,
         )
         overquestioning_ok = self._is_overquestioning_ok(response=response, analysis=analysis)
 
@@ -209,6 +210,7 @@ class AssistantReflectionEngine:
         response: str,
         analysis: PromptAnalysis,
         original_response_text: Optional[str],
+        plan: Optional[ExecutionPlan] = None,
     ) -> bool:
         response_bucket = self._style_bucket(response)
         if analysis.support_intensity in ("high", "crisis"):
@@ -221,6 +223,14 @@ class AssistantReflectionEngine:
         if analysis.support_intensity == "mild" and self._sentence_count(response) > 8:
             return False
         if analysis.cognitive_load == "low" and self._sentence_count(response) > 8:
+            return False
+        # plan.constraints can carry "concise_response" from profile.name
+        # == "micro" alone, a source analysis.is_short doesn't cover --
+        # tightening-only, catches a case the checks above can't see.
+        # getattr-guarded: some callers (tests, lightweight stand-ins) pass
+        # a plan-like object without a constraints attribute.
+        plan_constraints = getattr(plan, "constraints", None) or []
+        if "concise_response" in plan_constraints and self._sentence_count(response) > 8:
             return False
         if not original_response_text:
             return True

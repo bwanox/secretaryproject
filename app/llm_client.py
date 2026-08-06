@@ -3,6 +3,8 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any, Dict, Generator, List, Optional, Union
 
+from app.core.vision_payload import VisionPayloadBuilder
+
 try:
     import requests  # type: ignore
 except Exception:
@@ -363,9 +365,10 @@ class OllamaClient:
         cancel_event: Optional[threading.Event] = None,
         format: Optional[str] = None,
         tools: Optional[List[Dict[str, Any]]] = None,
+        images: Optional[List[str]] = None,
     ) -> Generator[str, None, None]:
         url = f"{self.base_url.rstrip('/')}/api/chat"
-        messages: List[Dict[str, str]] = []
+        messages: List[Dict[str, Any]] = []
         if system_context:
             messages.append({"role": "system", "content": system_context})
         if history:
@@ -374,10 +377,23 @@ class OllamaClient:
                 content = str(item.get("content", "")).strip()
                 if role in ("user", "assistant", "system") and content:
                     messages.append({"role": role, "content": content})
-        messages.append({"role": "user", "content": prompt})
+        user_message: Dict[str, Any] = {"role": "user", "content": prompt}
+        effective_model = self.model
+        if images:
+            user_message["images"] = images
+            # self.model is usually a text-only model (e.g. OLLAMA_MODEL_NAME);
+            # attaching images to it is silently ignored by non-multimodal
+            # models, which would make "vision" a no-op in practice. Route to
+            # a vision-capable model instead whenever one is configured --
+            # same env var and fallback precedent as screen_state.py's
+            # _describe_screen.
+            vision_model = os.getenv("OLLAMA_VISION_MODEL", "").strip()
+            if vision_model:
+                effective_model = vision_model
+        messages.append(user_message)
 
         payload: Dict[str, Any] = {
-            "model": self.model,
+            "model": effective_model,
             "messages": messages,
             "stream": True,
             "keep_alive": self.keep_alive,
@@ -470,17 +486,25 @@ class GeminiClient:
         self.model = model or os.getenv("GEMINI_MODEL", "gemini-1.5-flash").strip() or "gemini-1.5-flash"
         self.timeout = timeout
 
-    def generate_text(self, prompt: str, system_context: Optional[str] = None) -> str:
+    def generate_text(
+        self,
+        prompt: str,
+        system_context: Optional[str] = None,
+        images: Optional[List[str]] = None,
+    ) -> str:
         if not self.api_key:
             raise RuntimeError("GEMINI_API_KEY is not configured.")
         url = (
             "https://generativelanguage.googleapis.com/v1beta/models/"
             f"{self.model}:generateContent?key={self.api_key}"
         )
-        parts: List[Dict[str, str]] = []
+        parts: List[Dict[str, Any]] = []
         if system_context:
             parts.append({"text": system_context})
-        parts.append({"text": prompt})
+        if images:
+            parts.extend(VisionPayloadBuilder.from_b64(images[0], prompt, "image/jpeg"))
+        else:
+            parts.append({"text": prompt})
         payload = {"contents": [{"role": "user", "parts": parts}]}
         response = requests.post(url, json=payload, timeout=self.timeout)
         response.raise_for_status()
@@ -505,7 +529,13 @@ class OpenAIClient:
         self.model = model or os.getenv("OPENAI_MODEL", "gpt-4o").strip() or "gpt-4o"
         self.timeout = timeout
 
-    def generate_text(self, prompt: str, system_context: Optional[str] = None, history: Optional[List[Dict[str, str]]] = None) -> str:
+    def generate_text(
+        self,
+        prompt: str,
+        system_context: Optional[str] = None,
+        history: Optional[List[Dict[str, str]]] = None,
+        images: Optional[List[str]] = None,
+    ) -> str:
         if not self.api_key:
             raise RuntimeError("OPENAI_API_KEY is not configured.")
         url = "https://api.openai.com/v1/chat/completions"
@@ -513,7 +543,7 @@ class OpenAIClient:
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
         }
-        messages = []
+        messages: List[Dict[str, Any]] = []
         if system_context:
             messages.append({"role": "system", "content": system_context})
         if history:
@@ -522,7 +552,21 @@ class OpenAIClient:
                 content = str(item.get("content", "")).strip()
                 if role in ("user", "assistant", "system") and content:
                     messages.append({"role": role, "content": content})
-        messages.append({"role": "user", "content": prompt})
+        if images:
+            messages.append(
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:image/jpeg;base64,{images[0]}"},
+                        },
+                    ],
+                }
+            )
+        else:
+            messages.append({"role": "user", "content": prompt})
         payload = {
             "model": self.model,
             "messages": messages,
@@ -584,6 +628,7 @@ class AssistantLLM:
         history: Optional[List[Dict[str, str]]] = None,
         cancel_event: Optional[threading.Event] = None,
         fallback_to_local: bool = True,
+        images: Optional[List[str]] = None,
     ) -> Generator[str, None, None]:
         try:
             def _run_cloud_call(fn: Any) -> str:
@@ -617,6 +662,7 @@ class AssistantLLM:
                     lambda: self.client.generate_text(
                         prompt=prompt,
                         system_context=system_context,
+                        images=images,
                     )
                 )
                 if response_text:
@@ -628,6 +674,7 @@ class AssistantLLM:
                         prompt=prompt,
                         system_context=system_context,
                         history=history,
+                        images=images,
                     )
                 )
                 if response_text:
@@ -638,6 +685,7 @@ class AssistantLLM:
                 system_context=system_context,
                 history=history,
                 cancel_event=cancel_event,
+                images=images,
             )
         except Exception as exc:
             if isinstance(exc, GenerationInterrupted):
@@ -651,6 +699,7 @@ class AssistantLLM:
                     system_context=system_context,
                     history=history,
                     cancel_event=cancel_event,
+                    images=images,
                 )
             else:
                 raise

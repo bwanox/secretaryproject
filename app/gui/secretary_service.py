@@ -21,6 +21,7 @@ from app.automation.registry import set_threshold_override, clear_threshold_over
 from app.automation.safety import is_dangerous_text
 from app.check_bedrock import check_database, check_llm, check_vector_store
 from app.core.event_bus import EventBus
+from app.core.notifications import Notifier
 from app.database import AssistantMemory, AssistantSetting, AssistantBelief, TemporalPattern, Log, get_sync_session, log_event
 from app.llm_client import AssistantLLM, GenerationInterrupted, OllamaClient, ToolCallResponse
 from app.memory_config import (
@@ -153,7 +154,7 @@ def _jaccard_similarity(a: "set[str]", b: "set[str]") -> float:
 
 
 class SecretaryService:
-    DEFAULT_EVENT_TYPES = ("USER_SPOKE", "LLM_REPLIED", "ACTION_EXECUTED")
+    DEFAULT_EVENT_TYPES = ("USER_SPOKE", "LLM_REPLIED", "ACTION_EXECUTED", "USER_NOTIFICATION")
     ASSISTANT_HISTORY_LIMIT = 200
     ASSISTANT_CONTEXT_WINDOW = 32
     ASSISTANT_UI_HISTORY_WINDOW = 60
@@ -210,7 +211,7 @@ class SecretaryService:
     TTS_STREAM_MIN_CHARS = 60
     TTS_STREAM_MAX_CHARS = 220
     TTS_STREAM_MIN_SECONDS = 1.2
-    MEMORY_KIND_VALUES = ("moment", "trait", "pattern", "belief")
+    MEMORY_KIND_VALUES = ("moment", "trait", "pattern", "belief", "state")
     MEMORY_SOURCE_VALUES = ("gui", "voice", "memory")
     MEMORY_UNRESTRICTED_SETTING_KEY = "assistant_memory_unrestricted"
     MEMORY_CATEGORY_ORDER = MEMORY_CATEGORY_ORDER
@@ -236,14 +237,26 @@ class SecretaryService:
         self._task_agent_dedup_lock = threading.Lock()
         self._closing = False
 
-        self.ollama = OllamaClient(timeout=120)
+        # The automation/general local model is the biggest thing this app
+        # loads (OLLAMA_MODEL_NAME -- gpt-oss:20b is ~13GB), and it defaulted to
+        # OLLAMA_KEEP_ALIVE's 30m. chat_llm and coding_llm below were already
+        # shortened to 5m for exactly this reason, but the largest model was
+        # left squatting: on a 24GB machine 13GB held for half an hour after a
+        # single automation task leaves little room for anything else.
+        # Measured effect of the contention it causes: a chat turn goes 13.1s ->
+        # 18.1s (1.4x) when this model is resident, because Ollama has to evict
+        # and reload. Overridable via BIG_MODEL_KEEP_ALIVE.
+        _big_model_keep_alive = os.getenv("BIG_MODEL_KEEP_ALIVE", "5m").strip() or "5m"
+        self.ollama = OllamaClient(timeout=120, keep_alive=_big_model_keep_alive)
         self.llm = AssistantLLM()
         self._assistant_llm_mode = str(os.getenv("ASSISTANT_LLM_PROVIDER", "ollama")).strip().lower() or "ollama"
         self._assistant_cloud_provider = (
             str(os.getenv("ASSISTANT_LLM_CLOUD", "gemini")).strip().lower() or "gemini"
         )
         self._assistant_routing_debug = self._env_bool("ASSISTANT_ROUTING_DEBUG", False)
-        self.local_llm = AssistantLLM(provider="ollama")
+        # Same model as self.ollama above, so it needs the same short lease --
+        # otherwise whichever of the two is used last pins 13GB for 30 minutes.
+        self.local_llm = AssistantLLM(provider="ollama", keep_alive=_big_model_keep_alive)
         self.cloud_llm = AssistantLLM(provider=self._assistant_cloud_provider)
         # Dedicated local models for plain conversation and codegen requests
         # specifically -- benchmarked this session against the single
@@ -556,6 +569,9 @@ class SecretaryService:
             except Exception as exc:
                 self._append_activity(f"Event bus auto-start failed: {exc}", level="error")
         threading.Thread(target=self.run_health_check, daemon=True).start()
+        self._notifier: Optional[Notifier] = None
+        self._notifier_bus_ref: Any = None
+        self._start_proactive_notifications()
         self._append_activity("Electron bridge service initialized.")
         self._avg_local_latency = 0.0
         self._avg_cloud_latency = 0.0
@@ -2243,6 +2259,82 @@ class SecretaryService:
 
     def clear_assistant_memory(self) -> Dict[str, Any]:
         return self._memory_service.clear_assistant_memory()
+
+    def list_learned_procedures(self) -> Dict[str, Any]:
+        """Learned desktop-automation procedures, mirroring list_assistant_memory's shape."""
+        if not PROCEDURE_MEMORY_AVAILABLE:
+            return {"procedures": [], "available": False}
+        try:
+            return {"procedures": ProcedureMemory().list_procedures(), "available": True}
+        except Exception as exc:
+            return {"procedures": [], "available": False, "error": str(exc)}
+
+    def delete_learned_procedure(self, procedure_id: str) -> Dict[str, Any]:
+        if not PROCEDURE_MEMORY_AVAILABLE:
+            return {"deleted": False, "available": False}
+        try:
+            deleted = ProcedureMemory().delete_procedure(str(procedure_id or ""))
+            return {"deleted": bool(deleted)}
+        except Exception as exc:
+            return {"deleted": False, "error": str(exc)}
+
+    def get_procedure_performance_trend(self) -> Dict[str, Any]:
+        """
+        Rolling success-rate/reward trend across recent TaskAgent runs
+        (procedure replays, deterministic shortcuts, and freshly-learned
+        runs alike) -- surfaces record_episode()'s previously write-only
+        log so it's actually queryable.
+        """
+        if not PROCEDURE_MEMORY_AVAILABLE:
+            return {"available": False}
+        try:
+            trend = ProcedureMemory().get_performance_trend()
+            trend["available"] = True
+            return trend
+        except Exception as exc:
+            return {"available": False, "error": str(exc)}
+
+    def get_calendar_summary(self) -> Dict[str, Any]:
+        """
+        On-demand snapshot of today's calendar events + pending reminders,
+        for the frontend's Overview "Next Up" section -- reuses the
+        already-real, live-verified CalendarContextFetcher rather than
+        building a separate on-demand path.
+        """
+        try:
+            from app.context.fetchers import CalendarContextFetcher
+
+            ctx = CalendarContextFetcher.fetch()
+            next_item = None
+            if ctx.today_events:
+                next_item = ctx.today_events[0]
+            elif ctx.upcoming_meetings:
+                next_item = ctx.upcoming_meetings[0]
+            return {
+                "available": True,
+                "next": next_item,
+                "today_event_count": len(ctx.today_events),
+                "reminder_count": len(ctx.upcoming_meetings),
+                "free_busy_status": ctx.free_busy_status,
+            }
+        except Exception as exc:
+            return {"available": False, "error": str(exc)}
+
+    def list_chrome_procedures(self) -> Dict[str, Any]:
+        """Learned Chrome browsing procedures (a separate store from desktop automation's)."""
+        try:
+            from app.automation import chrome_procedure_memory
+            return {"procedures": chrome_procedure_memory.list_procedures(), "available": True}
+        except Exception as exc:
+            return {"procedures": [], "available": False, "error": str(exc)}
+
+    def delete_chrome_procedure(self, procedure_id: str) -> Dict[str, Any]:
+        try:
+            from app.automation import chrome_procedure_memory
+            deleted = chrome_procedure_memory.delete_procedure(str(procedure_id or ""))
+            return {"deleted": bool(deleted)}
+        except Exception as exc:
+            return {"deleted": False, "error": str(exc)}
 
     def reset_assistant_session(self) -> Dict[str, Any]:
         return self._assistant_service.reset_assistant_session()
@@ -3962,32 +4054,8 @@ class SecretaryService:
         if app_name:
             analyzer.add_window_event({"app_name": app_name, "timestamp": datetime.now().isoformat()})
 
-    def _get_coqui_engine(self) -> Optional[Any]:
-        return self._voice_service._get_coqui_engine()
-
-    def _run_tts_process(self, cmd: List[str]) -> bool:
-        return self._voice_service._run_tts_process(cmd)
-
-    def _play_audio_file(self, path: str) -> bool:
-        return self._voice_service._play_audio_file(path)
-
-    def _speak_with_system_tts(self, payload: str) -> bool:
-        return self._voice_service._speak_with_system_tts(payload)
-
-    def _speak_with_coqui_tts(self, payload: str) -> bool:
-        return self._voice_service._speak_with_coqui_tts(payload)
-
-    def _speak_with_coqui_cli(self, payload: str, output_path: str) -> bool:
-        return self._voice_service._speak_with_coqui_cli(payload, output_path)
-
-    def _ensure_tts_worker(self) -> None:
-        self._voice_service._ensure_tts_worker()
-
     def _drain_tts_queue_locked(self) -> None:
         self._voice_service._drain_tts_queue_locked()
-
-    def _stop_tts_playback(self) -> None:
-        self._voice_service._stop_tts_playback()
 
     def _is_tts_active(self) -> bool:
         return self._voice_service._is_tts_active()
@@ -4290,6 +4358,28 @@ class SecretaryService:
         else:
             style_guidance.append("[Pacing] Direct and efficient.")
 
+        # execution_plan itself (with the real use_memory) isn't built until
+        # after this point, so this is a memory-blind preview of its
+        # constraints -- good enough for attachment_grounding, which is
+        # known now. Supplementary only: the is_short+has_attachment_context
+        # combination above already has its own specific guidance; this
+        # covers the gap that combination doesn't -- a longer message with
+        # attachment context, which nothing above currently addresses at all.
+        try:
+            preview_constraints = self._assistant_execution_planner._constraints_from_analysis(
+                analysis=prompt_analysis,
+                profile=execution_profile,
+                has_attachment_context=has_attachment_context,
+                use_memory=False,
+            )
+        except Exception:
+            preview_constraints = []
+        if "attachment_grounding" in preview_constraints and not is_short:
+            task_guidance.append(
+                "[Constraint] Attached-file context is available. Read it and ground your response in "
+                "what it actually says rather than answering generically."
+            )
+
         stage_started_at = time.perf_counter()
         memory_context = None
         if (
@@ -4546,7 +4636,14 @@ class SecretaryService:
             elif normalized == "rag_reply":
                 local_decision = {"route": "local", "reason": "execution_plan_rag"}
             elif normalized == "hybrid_reply":
-                routing_plan = self._assistant_routing_engine.decide(
+                # Reuse the RoutingPlan build_plan() already computed (to
+                # derive execution_plan.use_cloud accurately) instead of
+                # calling decide() a second time -- classify_intent() can
+                # itself fall back to a real LLM call on low lexical
+                # confidence, so recomputing would double that cost for
+                # every hybrid_reply request.
+                cached_plan = getattr(execution_plan, "cached_routing_plan", None)
+                routing_plan = cached_plan if cached_plan is not None else self._assistant_routing_engine.decide(
                     prompt_for_llm,
                     user_fast_mode=False,
                 )
@@ -4775,6 +4872,7 @@ class SecretaryService:
                 request_id=request_id,
                 history=history,
                 respond_with_tool_payload=_respond_with_tool_payload,
+                analysis=prompt_analysis,
             )
             stage_latencies_ms["routing_ms"] = int((time.perf_counter() - stage_started_at) * 1000)
             if tool_outcome.handled_result is not None:
@@ -5912,13 +6010,18 @@ class SecretaryService:
         # --- LLM generator callable ---
         # The TaskAgent expects a callable (prompt_text, system_context) -> str.
         # We collect the streaming chunks from the chosen provider into a single string.
-        def llm_generator(prompt_text: str, system_context: Optional[str] = None, format: Optional[str] = None) -> str:
+        def llm_generator(
+            prompt_text: str,
+            system_context: Optional[str] = None,
+            format: Optional[str] = None,
+            images: Optional[List[str]] = None,
+        ) -> str:
             chunks: List[str] = []
-            
+
             # Use cloud LLM if preferred via config or if global provider is cloud
             use_cloud = (cloud_pref == "prefer") or (self._assistant_llm_mode != "ollama" and cloud_pref != "avoid")
             provider = self.cloud_llm if use_cloud else self.ollama
-            
+
             # Add a one-time log for the provider being used in this loop
             if not getattr(llm_generator, "_logged_provider", False):
                 provider_name = self._assistant_cloud_provider if use_cloud else "Ollama (local)"
@@ -5942,12 +6045,20 @@ class SecretaryService:
                     prompt=prompt_text,
                     system_context=system_context,
                     format=format,
+                    images=images,
                 )
             except TypeError:
-                gen = provider.generate_response(
-                    prompt=prompt_text,
-                    system_context=system_context,
-                )
+                try:
+                    gen = provider.generate_response(
+                        prompt=prompt_text,
+                        system_context=system_context,
+                        format=format,
+                    )
+                except TypeError:
+                    gen = provider.generate_response(
+                        prompt=prompt_text,
+                        system_context=system_context,
+                    )
             for chunk in gen:
                 chunks.append(chunk)
                 if len("".join(chunks)) > max_chars:
@@ -6316,6 +6427,27 @@ class SecretaryService:
         )
         return any(term in text for term in file_terms)
 
+    @staticmethod
+    def _task_agent_needs_calendar_context(prompt: str) -> bool:
+        text = str(prompt or "").strip().lower()
+        if not text:
+            return False
+        calendar_terms = (
+            "calendar",
+            "schedule",
+            "meeting",
+            "appointment",
+            "event",
+            "reminder",
+            "agenda",
+            "am i free",
+            "am i busy",
+            "what's on my",
+            "whats on my",
+            "free time",
+        )
+        return any(term in text for term in calendar_terms)
+
     def _task_agent_context_text(
         self,
         prompt: str,
@@ -6331,6 +6463,8 @@ class SecretaryService:
             context_types.add(ContextType.CONVERSATION)
         if self._task_agent_needs_file_context(prompt):
             context_types.add(ContextType.FILE)
+        if self._task_agent_needs_calendar_context(prompt):
+            context_types.add(ContextType.CALENDAR)
         try:
             return cm.get_context_text(
                 goal=prompt,
@@ -6340,6 +6474,85 @@ class SecretaryService:
             )
         except Exception:
             return ""
+
+    def _get_notifier(self) -> Optional[Notifier]:
+        """
+        Lazily builds/reuses a Notifier bound to the current event_bus.
+        event_bus can be stopped/restarted independently (start_event_bus/
+        stop_event_bus), which would swap in a brand new EventBus instance --
+        re-create the Notifier if that's happened so it isn't left holding a
+        dead reference, but otherwise reuse the same instance so its
+        cooldown state persists across calls.
+        """
+        if self.event_bus is None:
+            return None
+        if self._notifier is None or self._notifier_bus_ref is not self.event_bus:
+            self._notifier = Notifier(self.event_bus, cooldown_seconds=60)
+            self._notifier_bus_ref = self.event_bus
+        return self._notifier
+
+    def _start_proactive_notifications(self) -> None:
+        """
+        Starts the background calendar/reminders watcher that lets the
+        assistant notice an imminent event and say so unprompted, instead of
+        only ever answering when asked. Gated by a single master flag so it
+        costs nothing when disabled.
+        """
+        if not self._env_bool("SECRETARY_PROACTIVE_NOTIFICATIONS_ENABLED", True):
+            return
+        self._proactive_notified_keys: set = set()
+        threading.Thread(target=self._proactive_notification_worker, daemon=True).start()
+
+    def _proactive_notification_worker(self) -> None:
+        interval = max(30, int(os.getenv("PROACTIVE_CHECK_INTERVAL_SEC", "300") or "300"))
+        lookahead = max(1, int(os.getenv("PROACTIVE_LOOKAHEAD_MIN", "15") or "15"))
+        voice_enabled = self._env_bool("SECRETARY_PROACTIVE_VOICE_ENABLED", True)
+        while True:
+            try:
+                self._check_proactive_calendar(lookahead_minutes=lookahead, voice_enabled=voice_enabled)
+            except Exception:
+                pass
+            time.sleep(interval)
+
+    def _check_proactive_calendar(self, *, lookahead_minutes: int, voice_enabled: bool) -> None:
+        from app.context.fetchers import CalendarContextFetcher
+
+        items = CalendarContextFetcher.fetch_imminent(lookahead_minutes=lookahead_minutes)
+        for item in items:
+            title = str(item.get("title", "")).strip()
+            kind = str(item.get("kind", "event")).strip() or "event"
+            if not title:
+                continue
+            key = f"{kind}:{title}"
+            if key in self._proactive_notified_keys:
+                continue
+            self._proactive_notified_keys.add(key)
+
+            try:
+                minutes = int(item.get("minutes_until", 0))
+            except Exception:
+                minutes = 0
+            verb = "due" if kind == "reminder" else "starts"
+            plural = "" if minutes == 1 else "s"
+            message = f"Heads up — '{title}' {verb} in about {minutes} minute{plural}."
+
+            self._append_activity(message, level="info")
+            notifier = self._get_notifier()
+            if notifier is not None:
+                try:
+                    notifier.notify_user(message, channel="proactive", level="info")
+                except Exception:
+                    pass
+            if voice_enabled and not self._is_tts_active():
+                try:
+                    self._speak_text_async(message)
+                except Exception:
+                    pass
+
+        # Bound memory growth for a long-running process -- an occasional
+        # repeat notification after this clears is an acceptable tradeoff.
+        if len(self._proactive_notified_keys) > 500:
+            self._proactive_notified_keys.clear()
 
     def _run_task_agent(self, prompt: str, agent: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
         """
@@ -6458,13 +6671,18 @@ class SecretaryService:
         # --- LLM generator callable ---
         # The TaskAgent expects a callable (prompt_text, system_context) -> str.
         # We collect the streaming chunks from the chosen provider into a single string.
-        def llm_generator(prompt_text: str, system_context: Optional[str] = None, format: Optional[str] = None) -> str:
+        def llm_generator(
+            prompt_text: str,
+            system_context: Optional[str] = None,
+            format: Optional[str] = None,
+            images: Optional[List[str]] = None,
+        ) -> str:
             chunks: List[str] = []
-            
+
             # Use cloud LLM if preferred via config or if global provider is cloud
             use_cloud = (cloud_pref == "prefer") or (self._assistant_llm_mode != "ollama" and cloud_pref != "avoid")
             provider = self.cloud_llm if use_cloud else self.ollama
-            
+
             # Add a one-time log for the provider being used in this loop
             if not getattr(llm_generator, "_logged_provider", False):
                 provider_name = self._assistant_cloud_provider if use_cloud else "Ollama (local)"
@@ -6479,13 +6697,22 @@ class SecretaryService:
                     system_context=system_context,
                     cancel_event=cancel_event,
                     format=format,
+                    images=images,
                 )
             except TypeError:
-                gen = provider.generate_response(
-                    prompt=prompt_text,
-                    system_context=system_context,
-                    cancel_event=cancel_event,
-                )
+                try:
+                    gen = provider.generate_response(
+                        prompt=prompt_text,
+                        system_context=system_context,
+                        cancel_event=cancel_event,
+                        format=format,
+                    )
+                except TypeError:
+                    gen = provider.generate_response(
+                        prompt=prompt_text,
+                        system_context=system_context,
+                        cancel_event=cancel_event,
+                    )
             for chunk in gen:
                 chunks.append(chunk)
                 # Cloud responses can be more detailed, so we allow a larger buffer
@@ -6715,7 +6942,22 @@ class SecretaryService:
         except Exception as exc:
             self._append_activity(f"[_run_task_agent] agent.run() raised: {exc}", level="error")
             _release_task_agent_goal()
-            return None
+            # Return a well-formed failure payload instead of None -- None
+            # tells the caller to fall through to the legacy quick-automation
+            # path, which was never designed to recover from a mid-run agent
+            # crash and can itself hang with no clear result reaching the
+            # user. An unexpected exception here should surface as a clean,
+            # immediate failure, not a second, unrelated attempt.
+            return {
+                "action_name": "Task agent automation",
+                "success": False,
+                "result": f"Automation failed: {exc}",
+                "steps": [],
+                "source": "task_agent",
+                "total_iterations": 0,
+                "total_duration_ms": 0.0,
+                "goal": prompt,
+            }
 
         if agent_result is None:
             self._append_activity("[_run_task_agent] agent.run() returned None", level="warning")
@@ -7317,6 +7559,13 @@ class SecretaryService:
         try:
             if self.dispatcher and self.dispatcher.browser:
                 self.dispatcher.browser.close()
+        except Exception:
+            pass
+
+        try:
+            from app.automation.chrome_agent_driver import shutdown_chrome_agent_session
+
+            shutdown_chrome_agent_session()
         except Exception:
             pass
 
@@ -11291,6 +11540,13 @@ Return ONLY the JSON, no explanation.'''
             dispatcher = self._svc._get_dispatcher()
             if dispatcher and dispatcher.browser:
                 dispatcher.browser.close()
+        except Exception:
+            pass
+
+        try:
+            from app.automation.chrome_agent_driver import shutdown_chrome_agent_session
+
+            shutdown_chrome_agent_session()
         except Exception:
             pass
 

@@ -3,14 +3,14 @@ import AutomationDomain from "./domains/AutomationDomain.jsx";
 import EventBusDomain from "./domains/EventBusDomain.jsx";
 import LogsDomain from "./domains/LogsDomain.jsx";
 import MemoryDomain from "./domains/MemoryDomain.jsx";
-import OverviewDomain from "./domains/OverviewDomain.jsx";
 import PersonaDomain from "./domains/PersonaDomain.jsx";
+import ProceduresDomain from "./domains/ProceduresDomain.jsx";
 import VoiceDomain from "./domains/VoiceDomain.jsx";
 
 function DomainRouter({ activeDomain, domains, compact = false }) {
   switch (activeDomain) {
-    case "overview":
-      return <OverviewDomain {...domains.overview} />;
+    // "overview" is intentionally absent: it renders as the orbital core in
+    // App.jsx rather than as a panel here.
     case "assistant":
       return <AssistantDomain {...domains.assistant} compact={compact} />;
     case "automation":
@@ -21,6 +21,8 @@ function DomainRouter({ activeDomain, domains, compact = false }) {
       return <PersonaDomain {...domains.persona} />;
     case "memory":
       return <MemoryDomain {...domains.memory} />;
+    case "procedures":
+      return <ProceduresDomain {...domains.procedures} />;
     case "logs":
       return <LogsDomain {...domains.logs} />;
     case "voice":

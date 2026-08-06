@@ -5,6 +5,7 @@ export const DOMAIN_ORDER = [
   ["event_bus", "Event Bus"],
   ["persona", "Persona Engine"],
   ["memory", "Memory"],
+  ["procedures", "Procedures"],
   ["logs", "Logs"],
   ["voice", "Voice"],
 ];

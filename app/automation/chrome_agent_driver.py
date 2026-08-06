@@ -121,14 +121,21 @@ class ChromeAgentSession:
         if self._browser is None:
             from browser_use import Browser
 
+            # keep_alive=True is required -- Browser defaults to closing
+            # itself when the owning Agent.run() completes naturally, which
+            # would silently kill this supposedly-persistent session after
+            # the very first successful task (breaking every subsequent
+            # call, including replay, which depends on reusing this same
+            # browser across calls).
             self._browser = Browser(
                 user_data_dir=CHROME_PROFILE_DIR,
                 channel="chrome",
                 headless=False,
+                keep_alive=True,
             )
         return self._browser
 
-    async def _run_task(self, task: str) -> str:
+    async def _run_task(self, task: str):
         from browser_use import Agent
 
         browser = await self._ensure_browser()
@@ -142,10 +149,36 @@ class ChromeAgentSession:
             result = history.final_result()
         except Exception:
             result = None
-        return str(result) if result else str(history)
+        return (str(result) if result else str(history)), history
 
-    def run_task(self, task: str, timeout: float = DEFAULT_TASK_TIMEOUT) -> str:
+    async def _replay_history(self, history_path: str) -> Optional[str]:
+        from browser_use import Agent
+        from browser_use.agent.views import AgentHistoryList
+
+        browser = await self._ensure_browser()
+        llm = _build_llm()
+        agent = Agent(task="(replay)", llm=llm, browser=browser, use_vision=True)
+        # Must use this Agent instance's own dynamically-built AgentOutput
+        # (agent.AgentOutput = AgentOutput.type_with_custom_actions(...) in
+        # browser-use's own __init__), not the generic imported AgentOutput
+        # class -- the stored history's per-step action shape only validates
+        # against the tool-specific model an Agent actually built it with.
+        history = AgentHistoryList.load_from_file(history_path, output_model=agent.AgentOutput)
+        # skip_failures deliberately left at its default (False): if a step's
+        # element can't be re-located, this should fail cleanly so the
+        # caller falls back to a full fresh run, rather than silently
+        # continuing past a broken step and returning a wrong cached answer.
+        results = await agent.rerun_history(history)
+        for r in reversed(results):
+            if getattr(r, "extracted_content", None):
+                return str(r.extracted_content)
+        return None
+
+    def run_task(self, task: str, timeout: float = DEFAULT_TASK_TIMEOUT):
         return self._submit(self._run_task(task), timeout=timeout)
+
+    def replay_task(self, history_path: str, timeout: float = DEFAULT_TASK_TIMEOUT) -> Optional[str]:
+        return self._submit(self._replay_history(history_path), timeout=timeout)
 
     def close(self) -> None:
         async def _stop() -> None:
@@ -183,9 +216,27 @@ def run_chrome_browser_task(task: str, timeout: float = DEFAULT_TASK_TIMEOUT) ->
     clean_task = str(task or "").strip()
     if not clean_task:
         return "Error: chrome.browser_agent requires a task describing what to do."
+
+    from app.automation import chrome_procedure_memory
+
+    session = _get_session()
+
+    history_path = chrome_procedure_memory.recall(clean_task)
+    if history_path is not None:
+        try:
+            replayed = session.replay_task(history_path, timeout=timeout)
+            if replayed and replayed.strip():
+                return replayed.strip()
+        except Exception:
+            pass  # fall through to a fresh run below
+
     try:
-        session = _get_session()
-        result = session.run_task(clean_task, timeout=timeout)
+        result, history = session.run_task(clean_task, timeout=timeout)
+        try:
+            if history.is_successful():
+                chrome_procedure_memory.store(clean_task, history)
+        except Exception:
+            pass  # storing a procedure should never fail the actual task
         return result.strip() if result and result.strip() else "(no result returned)"
     except _FuturesTimeoutError:
         return f"Error: chrome browser-use task timed out after {timeout:.0f}s."

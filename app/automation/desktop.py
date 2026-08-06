@@ -277,7 +277,7 @@ class DesktopFileService:
             if system_name == "Darwin":
                 if target_browser == "safari" or "safari" in clean_query.lower():
                     # Native Safari search
-                    self.open_application("Safari")
+                    self._host.open_application("Safari")
                     time.sleep(0.5)
                     # Open new window if requested or just use current
                     subprocess.run(["osascript", "-e", 'tell application "Safari" to make new document'], check=False, timeout=10)
@@ -986,14 +986,46 @@ class DesktopController:
             ys, xs = np.nonzero(mask)
             if ys.size == 0:
                 return "Error: corner color region not found."
-                
+
             anchor_y = 0 if corner_key.startswith("top") else (h - 1)
             anchor_x = 0 if corner_key.endswith("left") else (w - 1)
             dists = (ys - anchor_y) ** 2 + (xs - anchor_x) ** 2
-            nearest_idx = np.argmin(dists)
-            cy = int(ys[nearest_idx])
-            cx = int(xs[nearest_idx])
-            
+            # Walk candidate pixels nearest-to-farthest and flood-fill each
+            # into its connected component, skipping components smaller than
+            # min_area -- a lone noise pixel of the right color would
+            # otherwise win over a genuine, larger UI element further away
+            # (same BFS approach already used in move_to_shape_hint).
+            order = np.argsort(dists)
+            visited = np.zeros(mask.shape, dtype=bool)
+            cx: Optional[int] = None
+            cy: Optional[int] = None
+            for idx in order[:2000]:
+                sy, sx = int(ys[idx]), int(xs[idx])
+                if visited[sy, sx] or not mask[sy, sx]:
+                    continue
+                comp_pixels = []
+                queue = [(sy, sx)]
+                visited[sy, sx] = True
+                while queue and len(comp_pixels) < max(min_area * 4, 5000):
+                    py, px = queue.pop()
+                    comp_pixels.append((py, px))
+                    for dy in (-1, 0, 1):
+                        for dx in (-1, 0, 1):
+                            ny, nx = py + dy, px + dx
+                            if 0 <= ny < mask.shape[0] and 0 <= nx < mask.shape[1]:
+                                if not visited[ny, nx] and mask[ny, nx]:
+                                    visited[ny, nx] = True
+                                    queue.append((ny, nx))
+                if len(comp_pixels) < max(1, min_area):
+                    continue
+                ys_c = [p[0] for p in comp_pixels]
+                xs_c = [p[1] for p in comp_pixels]
+                cy = int(sum(ys_c) / len(ys_c))
+                cx = int(sum(xs_c) / len(xs_c))
+                break
+            if cx is None or cy is None:
+                return f"Error: no color region of at least {min_area}px found near corner {corner_key}."
+
             pyautogui.moveTo(cx, cy, duration=0.25)
             if click:
                 pyautogui.click()
@@ -1041,6 +1073,84 @@ class DesktopController:
             except Exception:
                 return None
         return model
+
+    def _detect_ui_elements(self, screenshot: Any) -> List[Dict[str, Any]]:
+        """
+        Run YOLO UI-element detection directly against this controller's own
+        model (mirrors ScreenStateCapture._detect_ui_elements, which instead
+        delegates back to self._desktop._get_yolo_model() -- this is the
+        equivalent for callers, like _clip_locate_element, that live on
+        DesktopController itself and have no ScreenStateCapture reference).
+        """
+        try:
+            model = self._get_yolo_model()
+            if model is None:
+                return []
+            device = self.SECRETARY_YOLO_DEVICE or None
+            conf = self.SECRETARY_YOLO_CONF
+            results = model.predict(screenshot, device=device, conf=conf, verbose=False)
+            if not results or not getattr(results[0], "boxes", None):
+                return []
+            boxes = results[0].boxes
+            elements: List[Dict[str, Any]] = []
+            xyxy = boxes.xyxy
+            if hasattr(xyxy, "cpu"):
+                xyxy = xyxy.cpu().numpy()
+            elif hasattr(xyxy, "numpy"):
+                xyxy = xyxy.numpy()
+            confs = boxes.conf
+            if hasattr(confs, "cpu"):
+                confs = confs.cpu().numpy()
+            elif hasattr(confs, "numpy"):
+                confs = confs.numpy()
+            cls_ids = boxes.cls
+            if hasattr(cls_ids, "cpu"):
+                cls_ids = cls_ids.cpu().numpy()
+            elif hasattr(cls_ids, "numpy"):
+                cls_ids = cls_ids.numpy()
+            names = getattr(results[0], "names", {}) or {}
+            max_boxes = self.SECRETARY_YOLO_MAX_BOXES
+            ocr_enabled = str(os.getenv("SECRETARY_ELEMENT_OCR_ENABLED", "true")).strip().lower() in ("true", "1", "yes", "on")
+            try:
+                import pytesseract  # type: ignore
+            except Exception:
+                pytesseract = None
+            w, h = (screenshot.size if hasattr(screenshot, "size") else (0, 0))
+            for idx in range(min(len(xyxy), max_boxes)):
+                x1, y1, x2, y2 = [int(v) for v in xyxy[idx][:4]]
+                cx = (x1 + x2) // 2
+                cy = (y1 + y2) // 2
+                c = float(confs[idx]) if idx < len(confs) else 0.0
+                cls_id = int(cls_ids[idx]) if idx < len(cls_ids) else -1
+                nm = str(names.get(cls_id, "element"))
+                elem: Dict[str, Any] = {
+                    "class": nm,
+                    "label": nm,
+                    "x": cx,
+                    "y": cy,
+                    "x1": x1,
+                    "y1": y1,
+                    "x2": x2,
+                    "y2": y2,
+                    "confidence": c,
+                }
+                if ocr_enabled and Image is not None and pytesseract is not None and w and h:
+                    rx1 = max(0, min(x1, w - 1))
+                    ry1 = max(0, min(y1, h - 1))
+                    rx2 = max(0, min(x2, w))
+                    ry2 = max(0, min(y2, h))
+                    if rx2 > rx1 and ry2 > ry1:
+                        try:
+                            crop = screenshot.crop((rx1, ry1, rx2, ry2))
+                            text = pytesseract.image_to_string(crop).strip()
+                            if text:
+                                elem["text"] = text[:80]
+                        except Exception:
+                            pass
+                elements.append(elem)
+            return elements
+        except Exception:
+            return []
 
     @staticmethod
     def _normalize_text(text: str) -> str:
@@ -1477,17 +1587,6 @@ class DesktopController:
             if len(out) >= max(1, int(max_candidates)):
                 break
         return out, "yolo_ocr"
-
-    def _yolo_text_lookup(self, text: str, corner: Optional[str] = None, color: Optional[str] = None):
-        candidates, status = self._yolo_text_candidates(text, corner=corner, color=color, max_candidates=1)
-        if not candidates:
-            return None, None, 0.0, status
-        x, y, conf, method = candidates[0]
-        return x, y, conf, method
-    @staticmethod
-    def _truthy_env(name: str) -> bool:
-        value = os.getenv(name, "")
-        return str(value).strip().lower() in ("1", "true", "yes", "on")
 
     @staticmethod
     def _extract_json_object(text: str) -> Optional[dict]:
@@ -3379,114 +3478,6 @@ class DesktopController:
                     return f"Error getting weather (fallback): {e2}"
                 return f"Error getting weather (fallback): {e}"
 
-        def _geo_from_text(name: str):
-            try:
-                from urllib.parse import quote_plus
-                from urllib.request import Request, urlopen
-                import json
-                q = quote_plus(str(name or "").strip())
-                url = f"https://geocoding-api.open-meteo.com/v1/search?name={q}&count=1&language=en&format=json"
-                req = Request(url, headers={"User-Agent": "curl/7.79.1"})
-                with urlopen(req, timeout=8) as resp:
-                    raw = resp.read().decode("utf-8", "ignore")
-                    j = json.loads(raw)
-                    items = j.get("results") or []
-                    if items:
-                        it = items[0]
-                        lat = float(it.get("latitude"))
-                        lon = float(it.get("longitude"))
-                        name = str(it.get("name") or "").strip()
-                        cc = str(it.get("country_code") or "").strip()
-                        disp = f"{name}, {cc}" if name and cc else (name or "")
-                        return lat, lon, disp
-            except Exception:
-                return None
-            return None
-
-        def _geo_from_ip():
-            try:
-                from urllib.request import Request, urlopen
-                import json
-                req = Request("https://ipapi.co/json", headers={"User-Agent": "curl/7.79.1"})
-                with urlopen(req, timeout=6) as resp:
-                    raw = resp.read().decode("utf-8", "ignore")
-                    j = json.loads(raw)
-                    lat = float(j.get("latitude"))
-                    lon = float(j.get("longitude"))
-                    city = str(j.get("city") or "").strip()
-                    cc = str(j.get("country_code") or "").strip()
-                    disp = f"{city}, {cc}" if city and cc else (city or "")
-                    return lat, lon, disp
-            except Exception:
-                return None
-            return None
-
-        def _open_meteo_current(lat: float, lon: float, name_hint: str) -> str:
-            try:
-                from urllib.request import Request, urlopen
-                import json
-                url = f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&current=temperature_2m,weather_code"
-                req = Request(url, headers={"User-Agent": "curl/7.79.1"})
-                with urlopen(req, timeout=8) as resp:
-                    raw = resp.read().decode("utf-8", "ignore")
-                    j = json.loads(raw)
-                    cur = j.get("current") or {}
-                    temp = cur.get("temperature_2m")
-                    code = cur.get("weather_code")
-                    desc_map = {
-                        0: "Clear sky",
-                        1: "Mainly clear",
-                        2: "Partly cloudy",
-                        3: "Overcast",
-                        45: "Fog",
-                        48: "Rime fog",
-                        51: "Light drizzle",
-                        53: "Moderate drizzle",
-                        55: "Dense drizzle",
-                        56: "Light freezing drizzle",
-                        57: "Dense freezing drizzle",
-                        61: "Slight rain",
-                        63: "Moderate rain",
-                        65: "Heavy rain",
-                        66: "Light freezing rain",
-                        67: "Heavy freezing rain",
-                        71: "Slight snow",
-                        73: "Moderate snow",
-                        75: "Heavy snow",
-                        77: "Snow grains",
-                        80: "Slight rain showers",
-                        81: "Moderate rain showers",
-                        82: "Violent rain showers",
-                        85: "Slight snow showers",
-                        86: "Heavy snow showers",
-                        95: "Thunderstorm",
-                        96: "Thunderstorm with slight hail",
-                        99: "Thunderstorm with heavy hail",
-                    }
-                    desc = desc_map.get(int(code or -1), "")
-                    name = str(name_hint or "").strip()
-                    parts = []
-                    if name:
-                        parts.append(f"Weather now in {name}:")
-                    else:
-                        parts.append("Weather now:")
-                    d = []
-                    if desc:
-                        d.append(desc)
-                    if temp is not None:
-                        try:
-                            t = float(temp)
-                            d.append(f"{t:.0f}°C")
-                        except Exception:
-                            d.append(f"{temp}°C")
-                    parts.append(" ".join(d).strip())
-                    text = " ".join(parts).strip()
-                    if text:
-                        return text
-                    return "Error getting weather (fallback): invalid response"
-            except Exception as e:
-                return f"Error getting weather (fallback): {e}"
-
         try:
             system_name = platform.system()
             loc = (location or "").strip()
@@ -3698,6 +3689,12 @@ class DesktopController:
 
     def create_directory(self, name: str, path: str = "~/Desktop") -> str:
         return self._file_service.create_directory(name, path=path)
+
+    def open_url(self, url: str) -> str:
+        return self._file_service.open_url(url)
+
+    def search(self, query: str, browser: Optional[str] = None) -> str:
+        return self._file_service.search(query, browser=browser)
 
     def take_picture(self, application: Optional[str] = None, open_after: bool = True) -> str:
         """
@@ -3963,18 +3960,29 @@ class DesktopController:
         
         return None
 
+    _MUSIC_URL_SCHEME_VERBS = {
+        "play": "play",
+        "pause": "pause",
+        "playpause": "playpause",
+        "next": "next track",
+        "previous": "previous track",
+    }
+
     def _music_url_scheme(self, app_hint: str, action: str = "play", query: str = "") -> Optional[str]:
         """Use URL schemes to control music apps."""
         if platform.system() != "Darwin":
             return None
-        
+
         lowered = (app_hint or "").lower()
-        
+        clean_action = str(action or "play").strip().lower()
+        verb = self._MUSIC_URL_SCHEME_VERBS.get(clean_action, "play")
+
         # Spotify URL schemes
         if not app_hint or "spotify" in lowered:
             try:
-                # If we have a search query, use Spotify search URI
-                if query:
+                # If we have a search query, use Spotify search URI -- only
+                # meaningful for starting playback, not for pause/next/etc.
+                if query and clean_action == "play":
                     result = self._spotify_search_and_play(query)
                     if result and not result.startswith("Error"):
                         return result
@@ -3983,8 +3991,9 @@ class DesktopController:
                     # generic "tell Spotify to play" which would resume the
                     # old song.
                     return None
-                
-                # No specific query — just activate Spotify and resume
+
+                # No specific query — just activate Spotify and issue the
+                # requested transport command.
                 subprocess.run(
                     ["open", "spotify:"],
                     check=True,
@@ -3992,14 +4001,13 @@ class DesktopController:
                     timeout=3,
                 )
                 time.sleep(0.5)  # Wait for app to activate
-                
-                # Now try AppleScript play command
-                script = 'tell application "Spotify" to play'
+
+                script = f'tell application "Spotify" to {verb}'
                 subprocess.run(["osascript", "-e", script], check=True, capture_output=True, timeout=3)
-                return "Started music in Spotify via URL scheme."
+                return f"Sent '{clean_action}' to Spotify via URL scheme."
             except Exception:
                 pass
-        
+
         # Apple Music URL scheme
         if not app_hint or lowered in ("music", "apple music"):
             try:
@@ -4010,12 +4018,12 @@ class DesktopController:
                     timeout=3,
                 )
                 time.sleep(0.5)
-                script = 'tell application "Music" to play'
+                script = f'tell application "Music" to {verb}'
                 subprocess.run(["osascript", "-e", script], check=True, capture_output=True, timeout=3)
-                return "Started music in Music via URL scheme."
+                return f"Sent '{clean_action}' to Music via URL scheme."
             except Exception:
                 pass
-        
+
         return None
 
     def _spotify_play_via_applescript(self) -> bool:
@@ -4039,19 +4047,6 @@ class DesktopController:
             return "playing" in (result.stdout or "").strip().lower()
         except Exception:
             return False
-
-    def _spotify_current_track_uri(self) -> str:
-        """Return the Spotify URI of the currently loaded track (or empty string)."""
-        try:
-            # 'current track' gives us the track object; 'id' is the spotify URI
-            result = subprocess.run(
-                ["osascript", "-e",
-                 'tell application "Spotify" to return (id of current track) as string'],
-                check=True, capture_output=True, text=True, timeout=3,
-            )
-            return (result.stdout or "").strip()
-        except Exception:
-            return ""
 
     def _spotify_current_context(self) -> str:
         """Return a fingerprint of what Spotify is currently playing/loaded.
@@ -4214,137 +4209,6 @@ class DesktopController:
         )
 
     # ------------------------------------------------------------------
-    # AI‑vision helper for Spotify search‑and‑play
-    # ------------------------------------------------------------------
-    def _spotify_vision_click_result(self, query: str, steps: Optional[List[str]] = None) -> Optional[str]:
-        """
-        Use AI vision to locate the top matching search result in Spotify,
-        click it to open the playlist/album/artist page, then locate and
-        click the large green Play button.  Returns a detailed success
-        message or None if vision could not complete the action.
-
-        *steps* is a mutable list that accumulates human-readable step
-        descriptions for the caller.
-        """
-        if steps is None:
-            steps = []
-        min_conf = self.SECRETARY_VISION_MIN_CONF
-
-        # Record context before vision navigation
-        context_before = self._spotify_current_context()
-
-        def _build(final: str) -> str:
-            steps.append(final)
-            numbered = [f"step {i}: {s}" for i, s in enumerate(steps, 1)]
-            return "; ".join(numbered)
-
-        def _verify_playback_changed() -> bool:
-            """Check that playback started AND the context actually changed."""
-            if not self._spotify_is_playing():
-                return False
-            context_after = self._spotify_current_context()
-            # If context changed, we're playing new content
-            if context_after != context_before and context_after:
-                return True
-            # If we can match the query in the now-playing info, accept it
-            return self._spotify_is_playing_query(query)
-
-        # --- Phase A: Find and click the top search result ---
-        result_prompts = [
-            (
-                f"the first/top search result in the Spotify search results page "
-                f"that best matches '{query}'. It could be a playlist card, album "
-                f"card, artist card, or song row. Click the title or the card "
-                f"thumbnail—not the search bar itself."
-            ),
-            (
-                f"the top result section or first item in the Spotify search "
-                f"results list for '{query}'. Look for the largest or most "
-                f"prominent card near the top of the content area."
-            ),
-        ]
-
-        clicked_result = False
-        for prompt in result_prompts:
-            x, y, conf, method = self._ai_locate_point(prompt)
-            if x is not None and y is not None and conf >= min_conf:
-                steps.append(
-                    f"AI vision located top result for '{query}' at ({x},{y}) "
-                    f"with {conf:.0%} confidence"
-                )
-                pyautogui.moveTo(x, y, duration=0.25)
-                time.sleep(0.15)
-                pyautogui.click()
-                time.sleep(2.5)  # Wait for the playlist/album page to load
-                steps.append("Clicked top search result — loading page")
-                clicked_result = True
-                break
-
-        if not clicked_result:
-            # Try double-click on the top result (sometimes needed for song rows)
-            x, y, conf, method = self._ai_locate_point(
-                f"the first song or top result row in Spotify search results for '{query}'. "
-                f"Look for the song title text or album artwork in the main content area."
-            )
-            if x is not None and y is not None and conf >= min_conf:
-                steps.append(
-                    f"AI vision found song row for '{query}' at ({x},{y}) "
-                    f"with {conf:.0%} confidence"
-                )
-                pyautogui.moveTo(x, y, duration=0.25)
-                time.sleep(0.15)
-                pyautogui.doubleClick()
-                time.sleep(1.5)
-                steps.append("Double-clicked song row to start playback")
-                # A double-click on a song row starts playback immediately
-                if _verify_playback_changed():
-                    return _build(f"Now playing '{query}' in Spotify (AI vision)")
-            else:
-                steps.append("AI vision could not locate a search result")
-                return None  # Vision couldn't find anything
-
-        # --- Phase B: Find and click the green Play / shuffle-play button ---
-        play_prompts = [
-            (
-                "the large green circular Play button on the Spotify playlist or "
-                "album page. It is usually a bright green circle with a white "
-                "triangle/play icon, located near the top of the track list."
-            ),
-            (
-                "the green Play or Shuffle Play button on this Spotify page. "
-                "It is a prominent green button above the song list."
-            ),
-        ]
-
-        for prompt in play_prompts:
-            px, py, pconf, pmethod = self._ai_locate_point(prompt)
-            if px is not None and py is not None and pconf >= min_conf:
-                steps.append(
-                    f"AI vision located green Play button at ({px},{py}) "
-                    f"with {pconf:.0%} confidence"
-                )
-                pyautogui.moveTo(px, py, duration=0.25)
-                time.sleep(0.15)
-                pyautogui.click()
-                time.sleep(1.5)
-                steps.append("Clicked Play button")
-
-                if _verify_playback_changed():
-                    return _build(f"Now playing '{query}' in Spotify (AI vision)")
-                steps.append("Playback not confirmed after clicking Play button")
-
-        # --- Phase C: AppleScript play as last resort after vision navigation ---
-        # We navigated to the right page via vision, so AppleScript play should
-        # now start the correct content (not the old song).
-        steps.append("Triggering playback via AppleScript on the navigated page")
-        self._spotify_play_via_applescript()
-        time.sleep(1.0)
-        if _verify_playback_changed():
-            return _build(f"Now playing '{query}' in Spotify (AI vision + AppleScript)")
-
-        return None
-
-    # ------------------------------------------------------------------
     # OCR-based helper for Spotify search-and-play
     # ------------------------------------------------------------------
     def _spotify_ocr_click_result(self, query: str, search_uri: str, steps: Optional[List[str]] = None) -> Optional[str]:
@@ -4384,82 +4248,91 @@ class DesktopController:
                 return True
             return self._spotify_is_playing_query(query)
 
-        # --- Take screenshot and OCR it ---
-        try:
-            shot = pyautogui.screenshot().convert("RGB")
-        except Exception:
-            steps.append("OCR: could not take screenshot")
-            return None
-
-        try:
-            data = _tess.image_to_data(shot, output_type=_tess.Output.DICT)
-        except Exception:
-            steps.append("OCR: tesseract failed")
-            return None
-
-        # --- Find text regions matching the query ---
         query_lower = query.lower().strip()
         query_words = [w for w in query_lower.split() if len(w) > 2]
         if not query_words:
             query_words = query_lower.split()
 
-        n = len(data.get("text", []))
-        # Build phrase-level candidates by grouping adjacent words on the
-        # same line (Spotify search results often have multi-word titles).
-        line_groups: Dict[Tuple[int, int], List[Tuple[str, int, int, int, int, float]]] = {}
-        for i in range(n):
-            word = str(data["text"][i] or "").strip()
-            conf = float(data.get("conf", [0])[i] or 0)
-            if not word or conf < 30:
-                continue
-            line_key = (int(data.get("block_num", [0])[i] or 0),
-                        int(data.get("line_num", [0])[i] or 0))
-            x = int(data["left"][i])
-            y = int(data["top"][i])
-            w = int(data["width"][i])
-            h = int(data["height"][i])
-            line_groups.setdefault(line_key, []).append((word, x, y, w, h, conf))
+        def _scan_for_match() -> Optional[Tuple[float, int, int, str]]:
+            """Take a screenshot, OCR it, and return the best (score, x, y, phrase) match, or None."""
+            try:
+                shot = pyautogui.screenshot().convert("RGB")
+            except Exception:
+                steps.append("OCR: could not take screenshot")
+                return None
+            try:
+                data = _tess.image_to_data(shot, output_type=_tess.Output.DICT)
+            except Exception:
+                steps.append("OCR: tesseract failed")
+                return None
 
-        # Score each line-group by how well it matches the query
-        scored_lines: List[Tuple[float, int, int, str]] = []
-        screen_w, screen_h = shot.size
-        for _key, words_in_line in line_groups.items():
-            phrase = " ".join(w[0] for w in words_in_line).strip()
-            phrase_lower = phrase.lower()
-            if len(phrase) < 3:
-                continue
-            # Compute match score
-            matched_words = sum(1 for qw in query_words if qw in phrase_lower)
-            if matched_words == 0:
-                continue
-            score = matched_words / max(len(query_words), 1)
-            # Bonus for exact substring match
-            if query_lower in phrase_lower:
-                score += 0.5
-            # Compute center of the phrase's bounding box
-            x_min = min(w[1] for w in words_in_line)
-            y_min = min(w[2] for w in words_in_line)
-            x_max = max(w[1] + w[3] for w in words_in_line)
-            y_max = max(w[2] + w[4] for w in words_in_line)
-            cx = (x_min + x_max) // 2
-            cy = (y_min + y_max) // 2
-            # Penalize items in the very top (menu bar) or very bottom
-            if cy < 60 or cy > screen_h - 40:
-                continue
-            # Penalize items in the extreme left sidebar if too narrow
-            # (sidebar items are usually navigation, not search results)
-            if x_max < 220 and screen_w > 800:
-                score -= 0.2
-            scored_lines.append((score, cx, cy, phrase))
+            n = len(data.get("text", []))
+            # Build phrase-level candidates by grouping adjacent words on the
+            # same line (Spotify search results often have multi-word titles).
+            line_groups: Dict[Tuple[int, int], List[Tuple[str, int, int, int, int, float]]] = {}
+            for i in range(n):
+                word = str(data["text"][i] or "").strip()
+                conf = float(data.get("conf", [0])[i] or 0)
+                if not word or conf < 30:
+                    continue
+                line_key = (int(data.get("block_num", [0])[i] or 0),
+                            int(data.get("line_num", [0])[i] or 0))
+                x = int(data["left"][i])
+                y = int(data["top"][i])
+                w = int(data["width"][i])
+                h = int(data["height"][i])
+                line_groups.setdefault(line_key, []).append((word, x, y, w, h, conf))
 
-        if not scored_lines:
+            # Score each line-group by how well it matches the query
+            scored_lines: List[Tuple[float, int, int, str]] = []
+            screen_w, screen_h = shot.size
+            for _key, words_in_line in line_groups.items():
+                phrase = " ".join(w[0] for w in words_in_line).strip()
+                phrase_lower = phrase.lower()
+                if len(phrase) < 3:
+                    continue
+                matched_words = sum(1 for qw in query_words if qw in phrase_lower)
+                if matched_words == 0:
+                    continue
+                score = matched_words / max(len(query_words), 1)
+                if query_lower in phrase_lower:
+                    score += 0.5
+                x_min = min(w[1] for w in words_in_line)
+                y_min = min(w[2] for w in words_in_line)
+                x_max = max(w[1] + w[3] for w in words_in_line)
+                y_max = max(w[2] + w[4] for w in words_in_line)
+                cx = (x_min + x_max) // 2
+                cy = (y_min + y_max) // 2
+                if cy < 60 or cy > screen_h - 40:
+                    continue
+                if x_max < 220 and screen_w > 800:
+                    score -= 0.2
+                scored_lines.append((score, cx, cy, phrase))
+
+            if not scored_lines:
+                return None
+            scored_lines.sort(key=lambda t: -t[0])
+            return scored_lines[0]
+
+        match = _scan_for_match()
+        if match is None or match[0] < 0.3:
+            # Re-open the search page once in case it was still loading when
+            # we first screenshotted it, then retry the scan -- search_uri
+            # is otherwise unused, even though the caller already opened it
+            # before this call.
+            if search_uri:
+                steps.append("OCR: no confident match on first pass, reopening search page and retrying")
+                try:
+                    subprocess.run(["open", search_uri], check=True, capture_output=True, timeout=5)
+                except Exception:
+                    pass
+                time.sleep(1.5)
+                match = _scan_for_match()
+
+        if match is None:
             steps.append("OCR: no text matching the query found on screen")
             return None
-
-        # Sort by score descending, take the best match
-        scored_lines.sort(key=lambda t: -t[0])
-        best_score, best_cx, best_cy, best_phrase = scored_lines[0]
-
+        best_score, best_cx, best_cy, best_phrase = match
         if best_score < 0.3:
             steps.append(f"OCR: best match '{best_phrase}' score {best_score:.2f} too low")
             return None

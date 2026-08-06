@@ -216,42 +216,39 @@ class MemoryService:
                 break
         return {"items": items, "count": len(items), "persistent": True}
 
-    def apply_emotional_framing(self, content: str, tone: str = "supportive") -> str:
-        h = self._host
-        prompt = (
-            f"Rewrite the following insight to be {tone} and guided, rather than analytical. "
-            "Maintain the core truth but frame it as a collaborative observation.\n\n"
-            f"Insight: {content}"
-        )
-        try:
-            chunks = []
-            for chunk in h.local_llm.generate_response(prompt, system_context="You are an empathetic AI assistant framing insights supportively.", history=None, cancel_event=None):
-                chunks.append(chunk)
-            return "".join(chunks).strip()
-        except:
-            return content
-
     def apply_decay(self) -> Dict[str, Any]:
         """Manually trigger memory decay for unused entries."""
         session = get_sync_session()
         try:
-            # Decay facts not used in the last 7 days
+            # AssistantMemory has no memory_kind/last_used_at columns --
+            # memory_kind lives inside the extra_metadata JSON blob, and
+            # there's no last-used tracking at all for this model (that
+            # field belongs to the unrelated ProcedureMemory record type).
+            # Filter on the real created_at column at the DB level (the
+            # closest available proxy for "not used recently"), then read
+            # memory_kind/is_outdated/confidence in Python -- both
+            # extra_metadata and is_outdated are JSON columns, and
+            # comparing JSON values at the SQL level is its own source of
+            # subtle bugs, so keep that part simple and correct instead.
             week_ago = datetime.utcnow() - timedelta(days=7)
-            entries = session.query(AssistantMemory).filter(
-                AssistantMemory.memory_kind.in_(["fact", "belief"]),
-                AssistantMemory.is_outdated == False,
-                (AssistantMemory.last_used_at < week_ago) | (AssistantMemory.last_used_at == None)
+            candidates = session.query(AssistantMemory).filter(
+                AssistantMemory.created_at < week_ago
             ).all()
-            
+
             decayed_count = 0
-            for entry in entries:
-                # Basic decay logic: reduce confidence
-                current_conf = entry.confidence or 0.5
-                entry.confidence = max(0.0, current_conf - 0.05)
+            for entry in candidates:
+                if bool(entry.is_outdated):
+                    continue
+                metadata = entry.extra_metadata or {}
+                memory_kind = str(metadata.get("memory_kind", "")).strip().lower()
+                if memory_kind not in ("fact", "belief"):
+                    continue
+                current_conf = entry.confidence if entry.confidence is not None else 0.5
+                entry.confidence = max(0.0, float(current_conf) - 0.05)
                 if entry.confidence < 0.2:
                     entry.is_outdated = True
                 decayed_count += 1
-            
+
             session.commit()
             return {"success": True, "decayed_count": decayed_count}
         except Exception as exc:
@@ -289,10 +286,41 @@ class MemoryService:
             return {"dialogue": "I'm sensing some internal tension, but I can't quite put it into words yet. How are you feeling?"}
 
     def update_user_state(self, mentally: str, emotionally: str, physically: str) -> Dict[str, Any]:
-        # NOTE: no live state store is wired up for this yet -- the host never
-        # has a `memory_manager` attribute with a `state_lane`, so this always
-        # returned this error even before the dead-code path was removed.
-        return {"success": False, "error": "Memory manager not initialized"}
+        h = self._host
+        clean_mentally = (str(mentally or "").strip() or "balanced")[:60]
+        clean_emotionally = (str(emotionally or "").strip() or "neutral")[:60]
+        clean_physically = (str(physically or "").strip() or "neutral")[:60]
+
+        now = h._now_local()
+        content = (
+            f"Current user state -- mentally: {clean_mentally}, "
+            f"emotionally: {clean_emotionally}, physically: {clean_physically}"
+        )
+        try:
+            h._persist_assistant_memory(
+                role="system",
+                content=content,
+                source="memory",
+                memory_kind="state",
+                importance=1,
+                extra_metadata={
+                    "mentally": clean_mentally,
+                    "emotionally": clean_emotionally,
+                    "physically": clean_physically,
+                },
+            )
+        except Exception as exc:
+            return {"success": False, "error": str(exc)}
+
+        return {
+            "success": True,
+            "state": {
+                "mentally": clean_mentally,
+                "emotionally": clean_emotionally,
+                "physically": clean_physically,
+                "updated_at": now.isoformat(),
+            },
+        }
 
     def reinforce_memory(self, memory_id: str) -> Dict[str, Any]:
         return self._update_memory_state(memory_id, action="reinforce")

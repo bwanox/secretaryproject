@@ -118,7 +118,12 @@ class AutomationService:
         except Exception:
             dispatcher = None
 
-        def llm_generator(prompt_text: str, system_context: Optional[str] = None, format: Optional[str] = None) -> str:
+        def llm_generator(
+            prompt_text: str,
+            system_context: Optional[str] = None,
+            format: Optional[str] = None,
+            images: Optional[List[str]] = None,
+        ) -> str:
             chunks: List[str] = []
             max_chars = 6000
             try:
@@ -130,7 +135,7 @@ class AutomationService:
                     max_chars = 16000
             except Exception:
                 max_chars = 6000
-            for chunk in h.ollama.generate_response(prompt_text, system_context=system_context, format=format):
+            for chunk in h.ollama.generate_response(prompt_text, system_context=system_context, format=format, images=images):
                 chunks.append(chunk)
                 if len("".join(chunks)) > max_chars:
                     break

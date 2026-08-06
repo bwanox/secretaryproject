@@ -623,6 +623,52 @@ class ProcedureMemory:
         self._save_index()
         return reward
 
+    def get_performance_trend(self, recent_window: int = 20) -> Dict[str, Any]:
+        """
+        Summarize the rolling episode log recorded by record_episode() into
+        a trend a caller can act on or display, instead of leaving it as a
+        write-only log nothing ever reads back.
+        """
+        index = self._load_index()
+        episodes = list(index.get("episodes", []))
+        total = len(episodes)
+        if total == 0:
+            return {
+                "total_episodes": 0,
+                "overall_success_rate": None,
+                "avg_reward": None,
+                "recent_success_rate": None,
+                "recent_avg_reward": None,
+                "trend": "no_data",
+                "recent_episodes": [],
+            }
+
+        overall_success_rate = sum(1 for e in episodes if e.get("success")) / total
+        overall_avg_reward = sum(float(e.get("reward", 0.0)) for e in episodes) / total
+
+        window = episodes[-max(1, recent_window):]
+        recent_success_rate = sum(1 for e in window if e.get("success")) / len(window)
+        recent_avg_reward = sum(float(e.get("reward", 0.0)) for e in window) / len(window)
+
+        if total < recent_window * 2:
+            trend = "not_enough_data"
+        elif recent_avg_reward > overall_avg_reward * 1.05:
+            trend = "improving"
+        elif recent_avg_reward < overall_avg_reward * 0.95:
+            trend = "declining"
+        else:
+            trend = "stable"
+
+        return {
+            "total_episodes": total,
+            "overall_success_rate": overall_success_rate,
+            "avg_reward": overall_avg_reward,
+            "recent_success_rate": recent_success_rate,
+            "recent_avg_reward": recent_avg_reward,
+            "trend": trend,
+            "recent_episodes": window[-10:],
+        }
+
     # ------------------------------------------------------------------
     # Recall (Phase 4 — exact/fuzzy match)
     # ------------------------------------------------------------------
@@ -820,6 +866,17 @@ class ProcedureMemory:
         else:
             proc.avg_duration_ms = elapsed
         self._save_procedure(proc)
+        # Refresh the index's cached reliability too -- record_failure()
+        # does this on failure, but a successful replay previously only
+        # updated the procedure's own file, leaving the index's copy (what
+        # recall()'s fuzzy/template match path actually filters and ranks
+        # by) frozen at whatever it was after the last store()/failure.
+        # Without this, reliability could only ever decay, never recover
+        # from a streak of successful replays.
+        index = self._load_index()
+        if proc.id in index.get("procedures", {}):
+            index["procedures"][proc.id]["reliability"] = proc.reliability
+            self._save_index()
 
         if event_emitter:
             event_emitter("procedure_replay_done", {
@@ -918,17 +975,11 @@ class ProcedureMemory:
         # Sort by score ascending (worst first)
         scored.sort(key=lambda x: x[1])
 
-        # Remove excess
+        # Remove excess -- reuse delete_procedure so index+file removal go
+        # through one real, tested path instead of duplicating its logic.
         to_remove = len(procs) - MAX_STORED_PROCEDURES
         for pid, _ in scored[:to_remove]:
-            procs.pop(pid, None)
-            # Also remove the file
-            path = self._dir / f"{pid}.json"
-            try:
-                if path.exists():
-                    path.unlink()
-            except Exception:
-                pass
+            self.delete_procedure(pid)
 
     @staticmethod
     def _step_to_dispatcher_command(step: ProcedureStep) -> Optional[Dict[str, Any]]:

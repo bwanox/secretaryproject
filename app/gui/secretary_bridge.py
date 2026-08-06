@@ -39,6 +39,12 @@ class SecretaryBridge:
             "assistant_memory_delete": self._handle_assistant_memory_delete,
             "assistant_memory_clear": self._handle_assistant_memory_clear,
             "assistant_memory_capture": self._handle_assistant_memory_capture,
+            "procedure_list": self._handle_procedure_list,
+            "procedure_delete": self._handle_procedure_delete,
+            "procedure_performance_trend": self._handle_procedure_performance_trend,
+            "calendar_summary": self._handle_calendar_summary,
+            "chrome_procedure_list": self._handle_chrome_procedure_list,
+            "chrome_procedure_delete": self._handle_chrome_procedure_delete,
             "assistant_memory_session_start": self._handle_assistant_memory_session_start,
             "assistant_memory_session_continue": self._handle_assistant_memory_session_continue,
             "assistant_memory_session_end": self._handle_assistant_memory_session_end,
@@ -256,6 +262,24 @@ class SecretaryBridge:
 
     def _handle_assistant_memory_clear(self, _params: Dict[str, Any]) -> Dict[str, Any]:
         return self.service.clear_assistant_memory()
+
+    def _handle_procedure_list(self, _params: Dict[str, Any]) -> Dict[str, Any]:
+        return self.service.list_learned_procedures()
+
+    def _handle_procedure_delete(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        return self.service.delete_learned_procedure(params.get("procedure_id"))
+
+    def _handle_procedure_performance_trend(self, _params: Dict[str, Any]) -> Dict[str, Any]:
+        return self.service.get_procedure_performance_trend()
+
+    def _handle_calendar_summary(self, _params: Dict[str, Any]) -> Dict[str, Any]:
+        return self.service.get_calendar_summary()
+
+    def _handle_chrome_procedure_list(self, _params: Dict[str, Any]) -> Dict[str, Any]:
+        return self.service.list_chrome_procedures()
+
+    def _handle_chrome_procedure_delete(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        return self.service.delete_chrome_procedure(params.get("procedure_id"))
 
     def _handle_assistant_memory_capture(self, params: Dict[str, Any]) -> Dict[str, Any]:
         prompt = str(params.get("prompt", "")).strip()
