@@ -24,6 +24,7 @@ from app.core.event_bus import EventBus
 from app.core.notifications import Notifier
 from app.database import AssistantMemory, AssistantSetting, AssistantBelief, TemporalPattern, Log, get_sync_session, log_event
 from app.llm_client import AssistantLLM, GenerationInterrupted, OllamaClient, ToolCallResponse
+from app.brain import SecretaryBrain
 from app.memory_config import (
     CATEGORY_KEYWORDS,
     MEMORY_CATEGORY_ORDER,
@@ -257,7 +258,16 @@ class SecretaryService:
         # Same model as self.ollama above, so it needs the same short lease --
         # otherwise whichever of the two is used last pins 13GB for 30 minutes.
         self.local_llm = AssistantLLM(provider="ollama", keep_alive=_big_model_keep_alive)
-        self.cloud_llm = AssistantLLM(provider=self._assistant_cloud_provider)
+        default_fast_cloud_model = "gpt-4o-mini" if self._assistant_cloud_provider == "openai" else "gemini-1.5-flash"
+        default_strong_cloud_model = "gpt-4o" if self._assistant_cloud_provider == "openai" else "gemini-1.5-pro"
+        self.cloud_llm = AssistantLLM(
+            provider=self._assistant_cloud_provider,
+            model=os.getenv("ASSISTANT_LLM_CLOUD_FAST_MODEL", default_fast_cloud_model),
+        )
+        self.cloud_strong_llm = AssistantLLM(
+            provider=self._assistant_cloud_provider,
+            model=os.getenv("ASSISTANT_LLM_CLOUD_STRONG_MODEL", default_strong_cloud_model),
+        )
         # Dedicated local models for plain conversation and codegen requests
         # specifically -- benchmarked this session against the single
         # default local_llm model and found real wins (faster chat, no
@@ -364,6 +374,12 @@ class SecretaryService:
                 else None
             ),
             task_agent_available=bool(TASK_AGENT_AVAILABLE),
+        )
+        self.brain = SecretaryBrain(
+            self,
+            fast_cloud=self.cloud_llm,
+            strong_cloud=self.cloud_strong_llm,
+            execute_action=self._execute_brain_action,
         )
         self._assistant_generation_flow = AssistantGenerationFlow(self)
         self._assistant_post_generation_flow = AssistantPostGenerationFlow(self)
@@ -5834,6 +5850,17 @@ class SecretaryService:
             allow_decomposition=allow_decomposition,
         )
 
+    def _execute_brain_action(self, action: Dict[str, Any]) -> Dict[str, Any]:
+        action_name = str(action.get("action", "")).strip()
+        if action_name == "open_app":
+            command = {"tool": "open_app", "arguments": {"application": action.get("application", "")}}
+        elif action_name == "screenshot":
+            command = {"tool": "desktop", "action": "take_screenshot", "params": action}
+        else:
+            raise ValueError(f"Brain action is not wired for direct execution: {action_name}")
+        result = self._get_dispatcher().dispatch(command)
+        return {"success": not str(result).lower().startswith("error"), "result": result}
+
     def set_automation_policy(self, approval_mode: Optional[str] = None, risk_threshold: Optional[float] = None) -> Dict[str, Any]:
         return self._automation_service.set_automation_policy(approval_mode=approval_mode, risk_threshold=risk_threshold)
 
@@ -6124,6 +6151,7 @@ class SecretaryService:
                     replan_limit=replan_limit_cfg,
                     allowed_tools=effective_tools or None,
                     preferred_browser=getattr(self, "_preferred_browser", None),
+                    brain=self.brain,
                 )
                 st = agent_instance._observe()
                 ws = self._capture_world_state(lightweight=True)
@@ -6905,6 +6933,7 @@ class SecretaryService:
                 allowed_tools=self._effective_agent_tools(agent) if isinstance(agent, dict) else None,
                 cancel_event=cancel_event,
                 preferred_browser=getattr(self, "_preferred_browser", None),
+                brain=self.brain,
             )
             if cloud_pref == "avoid":
                 try:

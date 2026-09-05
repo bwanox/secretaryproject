@@ -605,11 +605,11 @@ class AssistantLLM:
         resolved = (provider or os.getenv("ASSISTANT_LLM_PROVIDER", "ollama")).strip().lower()
         self.provider = resolved or "ollama"
         if self.provider == "gemini":
-            self.client = GeminiClient()
+            self.client = GeminiClient(model=model)
             self.base_url = "gemini"
             self.model = self.client.model
         elif self.provider == "openai":
-            self.client = OpenAIClient()
+            self.client = OpenAIClient(model=model)
             self.base_url = "openai"
             self.model = self.client.model
         else:

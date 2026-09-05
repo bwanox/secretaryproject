@@ -71,6 +71,7 @@ from app.automation.screen_state import ScreenState, ScreenStateCapture
 from app.automation.capability_groups import (
     CapabilityGroup
 )
+from app.brain import BrainRequest, SecretaryBrain
 from app.cloud import CloudPlanner, PlanningMode, get_cloud_planner
 from app.routing import IntentRouter, IntentType, get_intent_router
 
@@ -2024,11 +2025,13 @@ class TaskAgent:
         allowed_tools: Optional[List[str]] = None,
         cancel_event: Optional[threading.Event] = None,
         preferred_browser: Optional[str] = None,
+        brain: Optional[SecretaryBrain] = None,
     ) -> None:
         self._llm = llm_generator
         self._execute = action_executor
         self._desktop = desktop_controller
         self._preferred_browser = str(preferred_browser or "").strip().lower()
+        self._brain = brain
         self._max_iterations = max_iterations
         self._step_delay = step_delay
         self._governor = governor
@@ -2166,6 +2169,8 @@ class TaskAgent:
                 total_duration_ms=0.0,
                 goal=goal,
             )
+        self._target_app_lock = self._extract_primary_app(goal) or self._resolve_preferred_browser(goal)
+        self._driver_router = DriverRouter(self)
         # --- Phase 5: Try procedure replay first ---
         replay_result = self._try_procedure_replay(goal)
         if replay_result is not None:
@@ -2200,7 +2205,6 @@ class TaskAgent:
 
         self._emit_event("task_agent_started", {"goal": goal})
 
-        planner_agent = PlannerAgent(self)
         self._driver_router = DriverRouter(self)
         self._current_goal = goal
 
@@ -2218,17 +2222,11 @@ class TaskAgent:
                 initial_state = ScreenState(timestamp=time.time())
 
         if initial_state is not None and self._planning_enabled and not self._planned_actions:
-            try:
-                plan = planner_agent.generate_plan(goal, initial_state.to_prompt_context())
-            except Exception:
-                plan = []
-            if plan:
-                self._planned_actions = list(plan)
-                self._emit_event("task_agent_plan_generated", {
-                    "goal": goal,
-                    "steps_count": len(plan),
-                    "plan": self._format_plan(self._planned_actions),
-                })
+            self._emit_event("task_agent_brain_mode", {
+                "goal": goal,
+                "mode": "single_next_action",
+                "planner": "secretary_brain" if self._brain is not None else "legacy",
+            })
         return self._run_react_loop(goal=goal, max_iterations=self._max_iterations, vision_enabled=self._vision_enabled)
 
     # ------------------------------------------------------------------
@@ -2673,7 +2671,7 @@ class TaskAgent:
             try:
                 replay_result = self._procedure_memory.generalize_and_replay(
                     goal=goal_text,
-                    action_executor=self._execute,
+                    action_executor=lambda cmd: self._execute_brain_candidate(cmd, goal_text),
                     event_emitter=self._emit,
                 )
             except Exception as exc:
@@ -2860,6 +2858,22 @@ class TaskAgent:
             return "Error: Agent reported as done."
         return f"Unknown agent action: {action}"
 
+    def _execute_brain_candidate(self, command: Dict[str, Any], goal: str) -> str:
+        brain = getattr(self, "_brain", None)
+        if brain is None:
+            return str(self._execute(command) or "")
+        action = dict(command.get("params") or command.get("arguments") or {})
+        action_name = str(command.get("action") or action.pop("action", "")).strip()
+        if command.get("tool") and str(command.get("tool")).strip().lower() not in ("desktop", ""):
+            action_name = f"{command.get('tool')}.{action_name}"
+        action["action"] = action_name
+        decision = brain.decide_candidate(action, text=goal, source="procedure_replay")
+        if decision.status != "action":
+            return f"Error: Brain blocked candidate ({decision.status}): {decision.answer or '; '.join(decision.validation_errors)}"
+        if decision.requires_approval:
+            return f"Error: Brain approval required before {action_name}"
+        return str(self._execute(command) or "")
+
     def _map_intent_to_planning_mode(self, intent_type: Optional[IntentType]) -> PlanningMode:
         if intent_type is None:
             return PlanningMode.GENERAL
@@ -2948,14 +2962,16 @@ class TaskAgent:
             try:
                 workflow_steps = lookup_workflow(goal)
                 if workflow_steps:
-                    self._emit_event("task_agent_workflow_library_hit", {
-                        "goal": goal,
-                        "steps_count": len(workflow_steps),
-                        "provider": "app_workflow_library",
-                    })
-                    return self._deduplicate_plan_actions(workflow_steps, goal)
-            except Exception:
-                pass
+                    raise RuntimeError(
+                        "Workflow-library execution is disabled until every step is routed through SecretaryBrain.decide_candidate()."
+                    )
+            except Exception as exc:
+                self._emit_event("task_agent_workflow_library_blocked", {
+                    "goal": goal,
+                    "reason": str(exc),
+                    "requires_brain_routing": True,
+                })
+                raise
 
         cloud_actions: List[Dict[str, Any]] = []
         capability_group: Optional[CapabilityGroup] = None
@@ -4618,7 +4634,7 @@ class TaskAgent:
             clean_goal = self._goal_stem_for_lock(goal) or goal
             replay_result = self._procedure_memory.generalize_and_replay(
                 goal=clean_goal,
-                action_executor=self._execute,
+                action_executor=lambda cmd: self._execute_brain_candidate(cmd, clean_goal),
                 event_emitter=self._emit,
             )
         except Exception:
@@ -4650,9 +4666,20 @@ class TaskAgent:
     def _try_deterministic_shortcut(self, goal: str) -> Optional[AgentResult]:
         g = self._goal_stem_for_lock(goal).lower()
         lock = getattr(self, "_target_app_lock", "")
+        candidate_blocked = False
 
         def _run_action(act: Dict[str, Any]) -> str:
+            nonlocal candidate_blocked
             try:
+                brain = getattr(self, "_brain", None)
+                if brain is not None:
+                    decision = brain.decide_candidate(act, text=goal, source="deterministic_safari")
+                    if decision.status != "action":
+                        candidate_blocked = True
+                        return f"Error: Brain blocked candidate ({decision.status}): {decision.answer or '; '.join(decision.validation_errors)}"
+                    if decision.requires_approval:
+                        candidate_blocked = True
+                        return f"Error: Brain approval required before {act.get('action', '')}"
                 if self._driver_router.supports(act, goal, lock):
                     return self._driver_router.execute(act, goal, lock)
             except Exception:
@@ -4720,6 +4747,8 @@ class TaskAgent:
                     t0 = time.time()
                     res = _run_action(act)
                     ok = self._is_success(str(res))
+                    if candidate_blocked:
+                        return None
                     steps.append(
                         AgentStep(
                             iteration=0,
@@ -4810,7 +4839,7 @@ class TaskAgent:
                 for act in scripted_actions:
                     t0 = time.time()
                     cmd = self._translate_to_dispatcher_command(act)
-                    res = self._execute(cmd) if cmd else self._handle_agent_action(act)
+                    res = _run_action(act)
                     steps.append(
                         AgentStep(
                             iteration=0,
@@ -4829,8 +4858,10 @@ class TaskAgent:
                 for act in click_attempts:
                     t0 = time.time()
                     cmd = self._translate_to_dispatcher_command(act)
-                    res = self._execute(cmd) if cmd else self._handle_agent_action(act)
+                    res = _run_action(act)
                     ok = self._is_success(str(res))
+                    if candidate_blocked:
+                        return None
                     steps.append(
                         AgentStep(
                             iteration=0,
@@ -5113,6 +5144,7 @@ class TaskAgent:
             filtered_prompt = self._filter_allowed_tools(system_prompt)
 
             parsed_action: Optional[Dict[str, Any]] = None
+            brain_decision: Optional[Any] = None
             thought = ""
             raw_response = ""
             planned_action = self._next_planned_action(goal)
@@ -5127,41 +5159,72 @@ class TaskAgent:
                         "remaining_plan_steps": len(self._planned_actions),
                     })
             else:
-                # 3. Call LLM -- attach the actual screenshot (not just the
+                # 3. Ask the brain for exactly one action from this observation.
+                brain = getattr(self, "_brain", None)
+                if brain is not None:
+                    brain_decision = brain.decide(BrainRequest(
+                        text=goal,
+                        source="task_agent",
+                        observation={
+                            "active_app": state.app_name,
+                            "window_title": state.window_title,
+                            "screen_text": state_text,
+                        },
+                        history=history,
+                        strict_privacy=getattr(getattr(brain, "_host", None), "_assistant_privacy_mode", "") == "strict",
+                    ))
+                    raw_response = brain_decision.raw_output or json.dumps(brain_decision.as_dict(), ensure_ascii=True)
+                    if brain_decision.status == "action" and brain_decision.action is not None:
+                        parsed_action = dict(brain_decision.action)
+                        thought = f"Brain selected one next action ({brain_decision.tier})"
+                    elif brain_decision.status == "clarify":
+                        parsed_action = {"action": "stuck", "reason": brain_decision.answer or "Brain requires clarification."}
+                        thought = "Brain requested clarification"
+                    else:
+                        parsed_action = {"action": "stuck", "reason": brain_decision.answer or "Brain could not select an action."}
+                        thought = f"Brain decision status: {brain_decision.status}"
+                    if self._emit:
+                        self._emit("task_agent_brain_decision", {
+                            "iteration": iteration,
+                            "decision": brain_decision.as_dict(),
+                        })
+                else:
+                    # Legacy fallback retained for callers that construct TaskAgent directly.
+                    # attach the actual screenshot (not just the
                 # pre-summarized ai_description text already folded into
                 # state_text) so the decision call is genuinely multimodal
                 # when vision is enabled and a screenshot was captured.
-                images = [state.screenshot_b64] if (self._vision_enabled and state.screenshot_b64) else None
-                try:
-                    raw_response = self._llm(filtered_prompt, None, images=images)
-                except TypeError:
-                    raw_response = self._llm(filtered_prompt, None)
+                    images = [state.screenshot_b64] if (self._vision_enabled and state.screenshot_b64) else None
+                    try:
+                        raw_response = self._llm(filtered_prompt, None, images=images)
+                    except TypeError:
+                        raw_response = self._llm(filtered_prompt, None)
 
-                # 4. Parse ReAct output → extract JSON action
-                thought, action_json_str = self._parse_thought_action(raw_response)
+                    # 4. Parse ReAct output → extract JSON action
+                    thought, action_json_str = self._parse_thought_action(raw_response)
 
-                if self._emit:
-                    self._emit("agent_react_thought", {
-                        "iteration": iteration,
-                        "thought": thought,
-                        "raw": raw_response[:400],
-                    })
+                    if self._emit:
+                        self._emit("agent_react_thought", {
+                            "iteration": iteration,
+                            "thought": thought,
+                            "raw": raw_response[:400],
+                        })
 
-                # 5. Parse JSON action
-                try:
-                    parsed_action = json.loads(action_json_str.strip()) if action_json_str.strip() else None
-                except Exception:
-                    parsed_action = None
+                    # 5. Parse JSON action
+                    try:
+                        parsed_action = json.loads(action_json_str.strip()) if action_json_str.strip() else None
+                    except Exception:
+                        parsed_action = None
 
-                if not parsed_action:
-                    # Try last JSON object in the raw response
-                    json_matches = re.findall(r"\{[^{}]*\}", raw_response, re.DOTALL)
-                    for candidate in reversed(json_matches):
-                        try:
-                            parsed_action = json.loads(candidate)
-                            break
-                        except Exception:
-                            continue
+                    if not parsed_action:
+                        # Try last JSON object in the raw response
+                        json_matches = re.findall(r"\{[^{}]*\}", raw_response, re.DOTALL)
+                        for candidate in reversed(json_matches):
+                            try:
+                                parsed_action = json.loads(candidate)
+                                break
+                            except Exception:
+                                continue
 
             if not parsed_action:
                 step = AgentStep(
@@ -5288,6 +5351,23 @@ class TaskAgent:
                 return AgentResult(
                     success=False,
                     summary=f"Stuck: {reason}",
+                    steps=steps,
+                    total_iterations=iteration,
+                    total_duration_ms=(time.time() - start_ts) * 1000,
+                    goal=goal,
+                )
+            if brain_decision is not None and brain_decision.requires_approval:
+                reason = f"Approval required before executing {action_name}."
+                if self._emit:
+                    self._emit("task_agent_approval_required", {
+                        "goal": goal,
+                        "iteration": iteration,
+                        "action": parsed_action,
+                        "decision": brain_decision.as_dict(),
+                    })
+                return AgentResult(
+                    success=False,
+                    summary=reason,
                     steps=steps,
                     total_iterations=iteration,
                     total_duration_ms=(time.time() - start_ts) * 1000,

@@ -543,6 +543,18 @@ class AutomationService:
                 proc = ProcedureMemory()
 
                 def _exec(cmd: Dict[str, Any]) -> str:
+                    brain = getattr(h, "brain", None)
+                    if brain is not None:
+                        action = dict(cmd.get("params") or cmd.get("arguments") or {})
+                        action_name = str(cmd.get("action") or action.pop("action", "")).strip()
+                        if cmd.get("tool") and str(cmd.get("tool")).strip().lower() not in ("desktop", ""):
+                            action_name = f"{cmd.get('tool')}.{action_name}"
+                        action["action"] = action_name
+                        decision = brain.decide_candidate(action, text=prompt, source="automation_procedure_replay")
+                        if decision.status != "action":
+                            return f"Error: Brain blocked candidate ({decision.status}): {decision.answer or '; '.join(decision.validation_errors)}"
+                        if decision.requires_approval:
+                            return f"Error: Brain approval required before {action_name}"
                     r = self.run_automation(action_name="Procedure step", command=cmd, agent=agent)
                     return str(r.get("result") or "")
 

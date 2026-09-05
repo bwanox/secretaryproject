@@ -136,6 +136,10 @@ class AssertApp(BaseAction):
     action: Literal["assert_app"]
     app: str = Field(..., description="Application expected to be active")
 
+class IsAppOpen(BaseAction):
+    action: Literal["is_app_open"]
+    app: str = Field(..., description="Application expected to be running")
+
 class ClickAt(BaseAction):
     action: Literal["click_at"]
     x: int = Field(..., description="X coordinate to click")
@@ -221,7 +225,7 @@ AutomationAction = Union[
     BrowserFillField, BrowserPressKey, BrowserSetFileInput, BrowserScrape, PlayMusic, StopMusic,
     N8nRunWorkflow,
     SetVolume, Wait, WaitForText, WaitForApp, WaitForChange,
-    AssertText, AssertApp, ClickAt, Screenshot,
+    AssertText, AssertApp, IsAppOpen, ClickAt, Screenshot,
     LoginToWebsite, DownloadFile, SendEmail, PostMessage,
     UploadFile, FillForm, ResetPassword,
     Done, Stuck, DriverAction

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional
 
+from app.brain import BrainRequest, SecretaryBrain
+
 from .analysis import AssistantPromptAnalyzer
 from .context_builder import AssistantContextBuilder
 from .intent_detector import IntentDetector
@@ -74,6 +76,27 @@ class AssistantOrchestrator:
         Keeps the active workflow intact by delegating to the existing service
         implementation after computing routing metadata.
         """
+        brain = getattr(self._service, "brain", None)
+        if isinstance(brain, SecretaryBrain) and SecretaryBrain._deterministic_candidate(prompt or "") is not None:
+            brain_decision = brain.decide(
+                BrainRequest(
+                    text=prompt or "",
+                    source=source,
+                    request_id=request_id,
+                    strict_privacy=getattr(self._service, "_assistant_privacy_mode", "") == "strict",
+                )
+            )
+            executed = brain.execute(brain_decision)
+            if executed.status == "action" and executed.execution:
+                outcome = executed.execution.get("result") or executed.execution.get("error") or executed.execution.get("status")
+                return {
+                    "response_text": str(outcome),
+                    "interrupted": False,
+                    "selected_llm": executed.model,
+                    "execution_info": executed.as_dict(),
+                    "brain_decision": executed.as_dict(),
+                }
+
         routing = self.route(prompt or "")
         result = self._service._run_assistant_request(
             prompt=prompt,
