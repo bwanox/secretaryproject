@@ -6,6 +6,7 @@ from app.automation.screen_state import ScreenState
 from app.automation.task_agent import DriverRouter, TaskAgent
 from app.brain import BrainDecision, BrainRequest, SecretaryBrain
 from app.gui.services.automation_service import AutomationService
+from app.llm_client import GeminiClient
 
 
 class FakeHost:
@@ -33,6 +34,43 @@ class FakeCloud:
     def generate_text(self, prompt, fallback_to_local=True):
         self.calls.append(fallback_to_local)
         return self.responses.pop(0)
+
+
+def test_gemini_client_sends_response_schema(monkeypatch):
+    captured = {}
+
+    class Response:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "candidates": [
+                    {"content": {"parts": [{"text": '{"kind":"answer","answer":"Ready","confidence":0.9}'}]}}
+                ]
+            }
+
+    def post(url, json, timeout):
+        captured["url"] = url
+        captured["json"] = json
+        captured["timeout"] = timeout
+        return Response()
+
+    schema = {"type": "OBJECT", "properties": {"answer": {"type": "STRING"}}}
+    monkeypatch.setattr("app.llm_client.requests.post", post)
+
+    result = GeminiClient(api_key="test-key", model="gemini-test", timeout=9).generate_text(
+        "Decide",
+        response_schema=schema,
+    )
+
+    assert result == '{"kind":"answer","answer":"Ready","confidence":0.9}'
+    assert "models/gemini-test:generateContent" in captured["url"]
+    assert captured["timeout"] == 9
+    assert captured["json"]["generationConfig"] == {
+        "responseMimeType": "application/json",
+        "responseSchema": schema,
+    }
 
 
 def test_noise_is_ignored_and_logged():
@@ -105,6 +143,71 @@ def test_transient_error_retries_once_then_succeeds():
     assert decision.status == "answer"
     assert decision.escalation == [{"tier": "fast_cloud", "status": "retried_transient_error", "retry_count": 1}]
     assert cloud.calls == [False, False]
+
+
+def test_brain_requests_structured_schema_from_cloud_client():
+    class SchemaCloud(FakeCloud):
+        def __init__(self):
+            super().__init__(['{"kind":"answer","answer":"Ready","confidence":0.9}'])
+            self.schema = None
+
+        def generate_text(self, prompt, fallback_to_local=True, response_schema=None):
+            self.calls.append(fallback_to_local)
+            self.schema = response_schema
+            return self.responses.pop(0)
+
+    cloud = SchemaCloud()
+    decision = SecretaryBrain(FakeHost(cloud)).decide(BrainRequest(text="What should I focus on?"))
+
+    assert decision.status == "answer"
+    assert cloud.schema["properties"]["kind"]["enum"] == ["answer", "clarification", "action"]
+
+
+def test_conversation_mode_answers_without_deterministic_automation():
+    cloud = FakeCloud(['{"kind":"answer","answer":"I can talk about Spotify without opening it.","confidence":0.9}'])
+    brain = SecretaryBrain(FakeHost(None), fast_cloud=cloud, strong_cloud=None)
+
+    decision = brain.decide(BrainRequest(text="open Spotify", mode="conversation"))
+
+    assert decision.status == "answer"
+    assert decision.action is None
+    assert cloud.calls == [False]
+
+
+def test_conversation_mode_accepts_clarification_field():
+    cloud = FakeCloud(['{"kind":"clarification","clarification":"Which calendar should I discuss?","confidence":0.85}'])
+    brain = SecretaryBrain(FakeHost(None), fast_cloud=cloud, strong_cloud=None)
+
+    decision = brain.decide(BrainRequest(text="Tell me about my calendar", mode="conversation"))
+
+    assert decision.status == "clarify"
+    assert decision.answer == "Which calendar should I discuss?"
+
+
+def test_conversation_mode_rejects_actions():
+    cloud = FakeCloud(['{"kind":"action","action":{"action":"open_app","application":"Spotify"},"confidence":0.95}'])
+    brain = SecretaryBrain(FakeHost(None), fast_cloud=cloud, strong_cloud=None)
+
+    decision = brain.decide(BrainRequest(text="open Spotify", mode="conversation"))
+
+    assert decision.status == "invalid"
+    assert "conversation mode" in decision.validation_errors[0]
+
+
+def test_repeated_transient_provider_failure_enters_cooldown():
+    class FailingCloud(FakeCloud):
+        def generate_text(self, prompt, fallback_to_local=True, response_schema=None):
+            self.calls.append(fallback_to_local)
+            raise RuntimeError("HTTP 503 service unavailable")
+
+    cloud = FailingCloud([])
+    brain = SecretaryBrain(FakeHost(cloud))
+    first = brain.decide(BrainRequest(text="Give me a difficult summary"))
+    second = brain.decide(BrainRequest(text="Give me another difficult summary"))
+
+    assert first.status == "cloud_cooldown"
+    assert second.status == "cloud_cooldown"
+    assert len(cloud.calls) == 2
 
 
 def test_invalid_json_does_not_retry_before_escalation():
@@ -240,6 +343,21 @@ def test_task_agent_halts_brain_approval_before_executor():
     assert result.success is False
     assert "Approval required" in result.summary
     assert calls == []
+
+
+def test_task_agent_is_app_open_is_read_only_and_platform_guarded(monkeypatch):
+    import app.automation.task_agent as task_agent_module
+
+    monkeypatch.setattr(task_agent_module.platform, "system", lambda: "Linux")
+    agent = TaskAgent(
+        llm_generator=lambda *_args, **_kwargs: "",
+        action_executor=lambda _command: "executed",
+        planning_enabled=False,
+    )
+
+    result = agent._handle_agent_action({"action": "is_app_open", "app": "Calendar"})
+
+    assert result == "Error: is_app_open is only implemented on macOS."
 
 
 def test_task_agent_preloop_procedure_replay_validates_candidate_before_executor():

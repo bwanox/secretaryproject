@@ -77,12 +77,18 @@ class AssistantOrchestrator:
         implementation after computing routing metadata.
         """
         brain = getattr(self._service, "brain", None)
+        # Recent in-session turns (last 4 user/assistant exchanges) so the brain
+        # can resolve deictic references like "now close it" against the prior
+        # turn's opened app. Without this, every request starts from zero and
+        # pronouns are unresolvable.
+        history_snapshot = self._recent_turns_for_brain(limit=4)
         if isinstance(brain, SecretaryBrain) and SecretaryBrain._deterministic_candidate(prompt or "") is not None:
             brain_decision = brain.decide(
                 BrainRequest(
                     text=prompt or "",
                     source=source,
                     request_id=request_id,
+                    history=history_snapshot,
                     strict_privacy=getattr(self._service, "_assistant_privacy_mode", "") == "strict",
                 )
             )
@@ -95,9 +101,19 @@ class AssistantOrchestrator:
                     "selected_llm": executed.model,
                     "execution_info": executed.as_dict(),
                     "brain_decision": executed.as_dict(),
+                    "history_used": len(history_snapshot),
                 }
 
         routing = self.route(prompt or "")
+        # Stash the snapshot on the service so downstream flows (tool_flow,
+        # task_agent) can read it instead of re-reading history themselves.
+        # This is the only way the history makes it into the planner prompt
+        # for the automation / tool_call route, which the brain's planner
+        # prompt now uses for deictic resolution.
+        try:
+            setattr(self._service, "_pending_brain_history", list(history_snapshot))
+        except Exception:
+            pass
         result = self._service._run_assistant_request(
             prompt=prompt,
             use_persona=use_persona,
@@ -106,7 +122,39 @@ class AssistantOrchestrator:
             request_id=request_id,
             publish_user_event=publish_user_event,
         )
+        try:
+            setattr(self._service, "_pending_brain_history", None)
+        except Exception:
+            pass
         if self._service._assistant_routing_debug and isinstance(result, dict):
             if "orchestration" not in result:
                 result["orchestration"] = routing
         return result
+
+    def _recent_turns_for_brain(self, *, limit: int) -> List[Dict[str, str]]:
+        """Return the last N user/assistant turns as plain {role, content}.
+
+        System notes (file context, attachments) are filtered out — only the
+        conversational turns are useful for deictic resolution. Falls back to
+        a snapshot from the assistant service if the in-memory list is empty.
+        """
+        try:
+            raw = self._service._get_assistant_history_snapshot()
+        except Exception:
+            raw = []
+        if not raw:
+            try:
+                raw = self._service._assistant_service.get_recent_assistant_history(limit=limit * 4)
+            except Exception:
+                raw = []
+        if not raw:
+            return []
+        # Keep last `limit` exchanges (each = 1 user + 1 assistant = 2 rows).
+        # We do not want system-only rows.
+        conversational: List[Dict[str, str]] = []
+        for row in raw:
+            role = str(row.get("role", "")).strip().lower()
+            content = str(row.get("content", "")).strip()
+            if role in ("user", "assistant") and content:
+                conversational.append({"role": role, "content": content[:1500]})
+        return conversational[-limit * 2:]

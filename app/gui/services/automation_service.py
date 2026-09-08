@@ -253,6 +253,7 @@ class AutomationService:
                         planning_enabled=planning_enabled_cfg,
                         replan_limit=replan_limit_cfg,
                         allowed_tools=effective_tools or None,
+                        brain=getattr(h, "brain", None),
                     )
                     if cloud_pref == "avoid":
                         try:

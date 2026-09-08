@@ -1,0 +1,94 @@
+{
+  "captured_at": "2026-09-07T14:19:11Z",
+  "model": "minimax/minimax-m2.7:free",
+  "request_prompt_excerpt": "Decide the single next step for this request. Return JSON only. Never return a plan or more than one action. Use exactly one of: {kind: answer, answer: string, confidence: number}, {kind: clarificatio",
+  "response_schema": {
+    "type": "OBJECT",
+    "properties": {
+      "kind": {
+        "type": "STRING",
+        "enum": [
+          "answer",
+          "clarification",
+          "action"
+        ]
+      },
+      "answer": {
+        "type": "STRING"
+      },
+      "clarification": {
+        "type": "STRING"
+      },
+      "question": {
+        "type": "STRING"
+      },
+      "action": {
+        "type": "OBJECT",
+        "properties": {
+          "action": {
+            "type": "STRING"
+          },
+          "name": {
+            "type": "STRING"
+          },
+          "application": {
+            "type": "STRING"
+          },
+          "app": {
+            "type": "STRING"
+          },
+          "app_name": {
+            "type": "STRING"
+          },
+          "url": {
+            "type": "STRING"
+          },
+          "text": {
+            "type": "STRING"
+          },
+          "key": {
+            "type": "STRING"
+          },
+          "keys": {
+            "type": "ARRAY",
+            "items": {
+              "type": "STRING"
+            }
+          },
+          "query": {
+            "type": "STRING"
+          },
+          "selector": {
+            "type": "STRING"
+          },
+          "summary": {
+            "type": "STRING"
+          },
+          "reason": {
+            "type": "STRING"
+          },
+          "to": {
+            "type": "STRING"
+          },
+          "subject": {
+            "type": "STRING"
+          },
+          "body": {
+            "type": "STRING"
+          }
+        }
+      },
+      "confidence": {
+        "type": "NUMBER",
+        "minimum": 0,
+        "maximum": 1
+      }
+    },
+    "required": [
+      "kind",
+      "confidence"
+    ]
+  },
+  "raw_response": "```json\n{\"kind\": \"action\", \"action\": {\"action\": \"open_app\", \"app\": \"Calculator\"}, \"confidence\": 1.0}\n```",
+  "elapsed_seconds": 4.329535961151123
+}

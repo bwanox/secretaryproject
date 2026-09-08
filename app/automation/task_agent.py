@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import re
 import subprocess
 import threading
@@ -211,6 +212,7 @@ ALLOWED_ACTIONS: Tuple[str, ...] = (
     "wait_for_change",
     "assert_text",
     "assert_app",
+    "is_app_open",
     "screenshot",
     "login_to_website",
     "download_file",
@@ -293,6 +295,7 @@ AVAILABLE ACTIONS:
 - Wait until screen changes: {{"action": "wait_for_change", "timeout": 5}}
 - Check if text is visible now: {{"action": "assert_text", "text": "Now Playing"}}
 - Check if an app is active now: {{"action": "assert_app", "app": "Chrome"}}
+- Check if an app is running now: {{"action": "is_app_open", "app": "Calendar"}}
 - Take a screenshot to observe: {{"action": "screenshot"}}
 - Browser click by text: {{"action": "browser.click_text", "text": "Sign in"}}
 - Browser click by selector: {{"action": "browser.click_selector", "selector": "button[type=submit]"}}
@@ -2645,7 +2648,7 @@ class TaskAgent:
         # Agent-internal actions
         if action in ("wait", "screenshot", "done", "stuck",
                        "wait_for_text", "wait_for_app", "wait_for_change",
-                       "assert_text", "assert_app", "ui.search_command",
+                       "assert_text", "assert_app", "is_app_open", "ui.search_command",
                        "shell.run", "run_procedure"):
             return None
 
@@ -2791,6 +2794,30 @@ class TaskAgent:
 
         if action == "screenshot":
             return "Screenshot captured (will be analyzed on next iteration)"
+
+        if action == "is_app_open":
+            app = str(parsed.get("app", "") or parsed.get("application", "")).strip()
+            if not app:
+                return "Error: is_app_open requires an app name."
+            helper = getattr(self._desktop, "is_application_running", None)
+            if callable(helper):
+                try:
+                    return str(helper(app))
+                except Exception as exc:
+                    return f"Error: could not inspect running applications: {exc}"
+            if platform.system() != "Darwin":
+                return "Error: is_app_open is only implemented on macOS."
+            try:
+                from AppKit import NSWorkspace  # type: ignore
+                target = app.casefold()
+                running = NSWorkspace.sharedWorkspace().runningApplications()
+                for application in running:
+                    name = str(application.localizedName() or "").strip()
+                    if name and (target == name.casefold() or target in name.casefold()):
+                        return f"Application is open: {name}"
+                return f"Application is not open: {app}"
+            except Exception as exc:
+                return f"Error: could not inspect running applications: {exc}"
 
         # --- Phase 3 wait/assert primitives ---
 
@@ -3126,7 +3153,7 @@ class TaskAgent:
             return "skill"
         if a.startswith("n8n."):
             return "n8n"
-        if a in ("open_app", "focus_app", "close_app", "click_text", "click_icon", "click_at", "type_text", "press_key", "press_hotkey", "scroll", "screenshot", "wait_for_text", "wait_for_app", "wait_for_change", "assert_text", "assert_app", "set_volume", "play_music", "stop_music"):
+        if a in ("open_app", "focus_app", "close_app", "click_text", "click_icon", "click_at", "type_text", "press_key", "press_hotkey", "scroll", "screenshot", "wait_for_text", "wait_for_app", "wait_for_change", "assert_text", "assert_app", "is_app_open", "set_volume", "play_music", "stop_music"):
             return "desktop"
         if a == "open_url":
             return "browser"
@@ -3231,7 +3258,7 @@ class TaskAgent:
         # Include the most distinctive parameter for each action type
         if action in ("open_app", "focus_app", "close_app"):
             return f"{action}:{parsed.get('application', '')}".lower()
-        if action in ("wait_for_app", "assert_app"):
+        if action in ("wait_for_app", "assert_app", "is_app_open"):
             return f"{action}:{parsed.get('app', '') or parsed.get('application', '')}".lower()
         if action == "open_url":
             return f"{action}:{parsed.get('url', '')}".lower()
@@ -3569,6 +3596,45 @@ class TaskAgent:
     # ------------------------------------------------------------------
     # History formatting
     # ------------------------------------------------------------------
+
+    def _collect_in_session_user_turns(self, limit: int = 4) -> List[Dict[str, str]]:
+        """Return the last `limit` user prompts from the same session.
+
+        Used to seed the brain's deictic resolution. We read from the host
+        service's `_assistant_history` (populated by `_append_assistant_history`
+        on every ask_secretary call) and return only the user-role rows. The
+        brain's planner prompt has explicit deictic-resolution rules that
+        consume this list.
+
+        Falls back to a `_pending_brain_history` stash placed there by the
+        orchestrator for non-service callers (e.g. tests). Returns an empty
+        list if neither source is available (e.g. test doubles without a
+        real SecretaryService host).
+        """
+        host = None
+        brain = getattr(self, "_brain", None)
+        if brain is not None:
+            host = getattr(brain, "_host", None)
+        rows: List[Dict[str, Any]] = []
+        if host is not None:
+            getter = getattr(host, "_get_assistant_history_snapshot", None)
+            if callable(getter):
+                try:
+                    rows = list(getter() or [])
+                except Exception:
+                    rows = []
+        if not rows:
+            stash = getattr(host, "_pending_brain_history", None) if host is not None else None
+            if isinstance(stash, list):
+                rows = list(stash)
+        # Filter to user-role only, last `limit` rows.
+        user_only: List[Dict[str, str]] = []
+        for row in rows:
+            role = str(row.get("role", "")).strip().lower()
+            content = str(row.get("content", "")).strip()
+            if role == "user" and content:
+                user_only.append({"role": "user", "content": content[:1000]})
+        return user_only[-limit:] if limit > 0 else []
 
     @staticmethod
     def _format_history_from_dicts(history: List[Dict[str, Any]]) -> str:
@@ -3949,7 +4015,7 @@ class TaskAgent:
         "safari.snapshot_elements", "safari.click_element", "safari.fill_element",
         "skill.safari_click_result", "skill.safari_read_page",
         "wait", "done", "stuck", "screenshot",
-        "wait_for_change", "wait_for_text", "wait_for_app",
+        "wait_for_change", "wait_for_text", "wait_for_app", "is_app_open",
     })
 
     def _is_action_semantically_relevant(self, goal: str, parsed: Dict[str, Any]) -> bool:
@@ -4158,7 +4224,7 @@ class TaskAgent:
         non_interactive = {
             "wait", "wait_for_text",
             "wait_for_app", "wait_for_change", "assert_text", "assert_app",
-            "screenshot", "done", "stuck",
+            "is_app_open", "screenshot", "done", "stuck",
         }
         if action in non_interactive:
             return True, None, "skip_verification_for_action"
@@ -5095,6 +5161,16 @@ class TaskAgent:
         """
         limit = max_iterations if max_iterations is not None else self._max_iterations
         history: List[Dict[str, Any]] = []
+        # In-session user-turn history (last few requests before this goal).
+        # Prepended to the per-iteration action history so the brain can
+        # resolve deictics like "now close it" against the prior user turn
+        # ("open Calculator") and not just the actions inside this loop.
+        # Wrapped in try/except so test doubles without a real host don't
+        # crash the agent loop.
+        try:
+            user_turn_history = self._collect_in_session_user_turns(limit=4)
+        except Exception:
+            user_turn_history = []
         steps: List[AgentStep] = []
         start_ts = time.time()
 
@@ -5162,6 +5238,9 @@ class TaskAgent:
                 # 3. Ask the brain for exactly one action from this observation.
                 brain = getattr(self, "_brain", None)
                 if brain is not None:
+                    # Combine in-session user turns (for deictic resolution)
+                    # with this loop's per-iteration action history.
+                    combined_history = list(user_turn_history) + list(history)
                     brain_decision = brain.decide(BrainRequest(
                         text=goal,
                         source="task_agent",
@@ -5170,8 +5249,9 @@ class TaskAgent:
                             "window_title": state.window_title,
                             "screen_text": state_text,
                         },
-                        history=history,
+                        history=combined_history,
                         strict_privacy=getattr(getattr(brain, "_host", None), "_assistant_privacy_mode", "") == "strict",
+                        mode="automation",
                     ))
                     raw_response = brain_decision.raw_output or json.dumps(brain_decision.as_dict(), ensure_ascii=True)
                     if brain_decision.status == "action" and brain_decision.action is not None:
@@ -5181,7 +5261,12 @@ class TaskAgent:
                         parsed_action = {"action": "stuck", "reason": brain_decision.answer or "Brain requires clarification."}
                         thought = "Brain requested clarification"
                     else:
-                        parsed_action = {"action": "stuck", "reason": brain_decision.answer or "Brain could not select an action."}
+                        # Surface the real reason so the user can act on it,
+                        # not a canned internal-failure string. The status
+                        # itself is often the most actionable hint
+                        # (e.g. "cloud_cooldown" -> retry shortly).
+                        reason = self._humanize_brain_failure(brain_decision)
+                        parsed_action = {"action": "stuck", "reason": reason}
                         thought = f"Brain decision status: {brain_decision.status}"
                     if self._emit:
                         self._emit("task_agent_brain_decision", {
@@ -5382,6 +5467,7 @@ class TaskAgent:
                 "wait_for_change",
                 "assert_text",
                 "assert_app",
+                "is_app_open",
             }
             if action_name in non_interactive_actions:
                 self._consecutive_non_interactive = getattr(self, "_consecutive_non_interactive", 0) + 1
@@ -5830,6 +5916,53 @@ class TaskAgent:
             total_duration_ms=(time.time() - start_ts) * 1000,
             goal=goal,
         )
+
+    @staticmethod
+    def _humanize_brain_failure(decision: Any) -> str:
+        """Translate a non-action brain decision into a user-readable reason.
+
+        The brain returns several non-action statuses (cloud_cooldown,
+        cloud_unavailable, privacy_blocked, ignored, invalid, answer). Without
+        translation the user sees the canned "Brain could not select an action"
+        even when the real cause is something they could act on (e.g. wait and
+        retry, switch privacy mode, give a clearer request).
+        """
+        status = str(getattr(decision, "status", "") or "")
+        answer = str(getattr(decision, "answer", "") or "").strip()
+        validation_errors = list(getattr(decision, "validation_errors", []) or [])
+        first_error = str(validation_errors[0]).strip() if validation_errors else ""
+
+        if status == "cloud_cooldown":
+            return (
+                "Cloud planner is temporarily rate-limited. "
+                "Wait a few seconds and try again, or use a local model."
+            )
+        if status == "cloud_unavailable":
+            return (
+                "No cloud model is configured for planning. "
+                "Check ASSISTANT_LLM_CLOUD and your API key."
+            )
+        if status == "privacy_blocked":
+            return (
+                "Strict privacy mode is enabled and this request needs cloud "
+                "planning. Approve a one-time exception or switch to balanced."
+            )
+        if status == "ignored":
+            reason = getattr(decision, "validation_errors", []) or ["request was filtered by the gate"]
+            return f"Request was ignored ({reason[0] if reason else 'gate filtered it'})."
+        if status == "answer":
+            # The LLM chose to answer rather than act — surface its answer
+            # instead of pretending an action is missing.
+            return answer or "The planner answered instead of producing an action."
+        if status == "invalid":
+            detail = first_error or "the planner's response didn't match the expected schema"
+            return f"Planner returned an invalid decision: {detail}"
+        # Unknown status — be honest about it
+        if answer:
+            return f"Planner returned status={status!r}: {answer}"
+        if first_error:
+            return f"Planner returned status={status!r}: {first_error}"
+        return f"Planner returned status={status!r} with no actionable reason."
 
     def _parse_thought_action(self, raw_text: str) -> tuple[str, str]:
         """

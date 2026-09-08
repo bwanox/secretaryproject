@@ -123,6 +123,24 @@ class DesktopAppService:
     def __init__(self, host: Any) -> None:
         self._host = host
 
+    def is_application_running(self, application: str) -> str:
+        clean_app = str(application or "").strip()
+        if not clean_app:
+            return "Error: is_app_open requires an app name."
+        if platform.system() != "Darwin":
+            return "Error: is_app_open is only implemented on macOS."
+        try:
+            from AppKit import NSWorkspace  # type: ignore
+
+            target = clean_app.casefold()
+            for app in NSWorkspace.sharedWorkspace().runningApplications():
+                name = str(app.localizedName() or "").strip()
+                if name and (target == name.casefold() or target in name.casefold()):
+                    return f"Application is open: {name}"
+            return f"Application is not open: {clean_app}"
+        except Exception as e:
+            return f"Error: could not inspect running applications: {e}"
+
     def open_application(self, application: str) -> str:
         if not application:
             return "Error opening application: missing application name."
@@ -2913,6 +2931,9 @@ class DesktopController:
 
     def open_application(self, application: str) -> str:
         return self._app_service.open_application(application)
+
+    def is_application_running(self, application: str) -> str:
+        return self._app_service.is_application_running(application)
 
     def focus_application(self, application: str) -> str:
         return self._app_service.focus_application(application)

@@ -1,5 +1,6 @@
 import os
 import threading
+import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, Generator, List, Optional, Union
 
@@ -491,6 +492,7 @@ class GeminiClient:
         prompt: str,
         system_context: Optional[str] = None,
         images: Optional[List[str]] = None,
+        response_schema: Optional[Dict[str, Any]] = None,
     ) -> str:
         if not self.api_key:
             raise RuntimeError("GEMINI_API_KEY is not configured.")
@@ -505,7 +507,12 @@ class GeminiClient:
             parts.extend(VisionPayloadBuilder.from_b64(images[0], prompt, "image/jpeg"))
         else:
             parts.append({"text": prompt})
-        payload = {"contents": [{"role": "user", "parts": parts}]}
+        payload: Dict[str, Any] = {"contents": [{"role": "user", "parts": parts}]}
+        if response_schema:
+            payload["generationConfig"] = {
+                "responseMimeType": "application/json",
+                "responseSchema": response_schema,
+            }
         response = requests.post(url, json=payload, timeout=self.timeout)
         response.raise_for_status()
         body = response.json()
@@ -594,6 +601,386 @@ class OpenAIClient:
         return choices[0].get("message", {}).get("content", "").strip()
 
 
+class OpenRouterClient:
+    """OpenAI-compatible client targeting OpenRouter's chat completions.
+
+    OpenRouter exposes a single endpoint, takes an OpenAI-shape request
+    body, and normalizes the response back to OpenAI shape. We get
+    cross-provider access (NVIDIA, Google, Cohere, MiniMax, etc.) without
+    a per-provider SDK. The default model is a free-tier NVIDIA MoE
+    that supports OpenRouter's strict structured-outputs mode; pass a
+    different id via OPENROUTER_MODEL to switch.
+
+    The brain's _cloud_decision keys the per-provider cooldown by
+    f"{getattr(client, 'provider', type_name)}:{model}", so this class
+    sets `self.provider = "openrouter"` explicitly to keep the cooldown
+    bucket separate from Gemini and OpenAI.
+    """
+
+    DEFAULT_BASE_URL = "https://openrouter.ai/api/v1/chat/completions"
+    # Default model: MiniMax-M2.7 free variant. Picked because it
+    # supports OpenRouter's response_format (json_object), has a
+    # generous context (196K), and -- in the audit window -- was not
+    # capped at the 50 RPD per-model limit that hits some other free
+    # models (NVIDIA Nemotron, Gemma). Operators should treat this as
+    # a starting point and set OPENROUTER_MODEL to a different id if
+    # this one becomes unreliable. Free-tier rate limits are per-model
+    # on OpenRouter, so a rotation strategy is straightforward.
+    DEFAULT_MODEL = "minimax/minimax-m2.7:free"
+
+    # Default rotation list when OPENROUTER_MODELS is unset but rotation
+    # is otherwise enabled. Three candidates observed to support
+    # structured outputs and at least intermittently available on free
+    # tier. If one is at its per-model daily cap, the client rotates to
+    # the next. Operators can set OPENROUTER_MODELS explicitly to
+    # override the default list.
+    DEFAULT_ROTATION_MODELS = (
+        "minimax/minimax-m2.7:free",
+        "minimax/minimax-m3:free",
+        "nvidia/nemotron-3-super-120b-a12b:free",
+    )
+
+    # Per-model cooldown after a transient failure. Stops us from
+    # hammering a model that just told us it's exhausted. Shorter than
+    # the brain's per-provider cooldown because this is per-model within
+    # one process; the next request to the same client should retry
+    # soon. Operators can override via OPENROUTER_MODEL_COOLDOWN_SEC.
+    DEFAULT_MODEL_COOLDOWN_SEC = 60.0
+
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        model: Optional[str] = None,
+        models: Optional[List[str]] = None,
+        base_url: Optional[str] = None,
+        timeout: int = 60,
+        site_url: Optional[str] = None,
+        site_name: Optional[str] = None,
+        model_cooldown_sec: Optional[float] = None,
+    ) -> None:
+        self.api_key = (api_key or os.getenv("OPENROUTER_API_KEY", "").strip())
+        self.base_url = (base_url or os.getenv("OPENROUTER_BASE_URL", "").strip() or self.DEFAULT_BASE_URL)
+        self.timeout = timeout
+        # Optional attribution headers (OpenRouter ranks apps in their
+        # marketplace by these; safe to omit but recommended). An
+        # explicit empty string from the constructor disables the
+        # default; an unset env var leaves the default in place.
+        if site_url is None:
+            self.site_url = os.getenv("OPENROUTER_SITE_URL", "").strip()
+        else:
+            self.site_url = str(site_url).strip()
+        if site_name is None:
+            self.site_name = (
+                os.getenv("OPENROUTER_SITE_NAME", "").strip() or "SecretaryProject"
+            )
+        else:
+            self.site_name = str(site_name).strip()
+        # The brain's cooldown key uses this string.
+        self.provider = "openrouter"
+        # Rotation list. OPENROUTER_MODELS (plural) wins; if absent we
+        # fall back to OPENROUTER_MODEL (singular) -- backward-compatible:
+        # a single string is treated as a one-element rotation list, no
+        # rotation behavior. This keeps existing deployments that only
+        # set OPENROUTER_MODEL behaving exactly as before.
+        if models is not None:
+            # Constructor arg wins over env.
+            rotation_list = [m for m in models if m and str(m).strip()]
+        else:
+            rotation_env = os.getenv("OPENROUTER_MODELS", "").strip()
+            if rotation_env:
+                rotation_list = [m.strip() for m in rotation_env.split(",") if m.strip()]
+            else:
+                singular = (model or os.getenv("OPENROUTER_MODEL", "").strip() or self.DEFAULT_MODEL)
+                rotation_list = [singular]
+        if not rotation_list:
+            rotation_list = [self.DEFAULT_MODEL]
+        self._rotation_list: List[str] = rotation_list
+        # The "current model" reflects either the constructor's `model`
+        # arg or the first rotation entry. After a successful call,
+        # this attribute is updated to the model that actually answered
+        # -- so the brain's cooldown key, and any telemetry that reads
+        # `client.model`, reflects reality.
+        self.model: str = rotation_list[0]
+        # Rotation telemetry. Reset on every generate_text call.
+        # Each entry: {"model": str, "status_code": int|None,
+        #               "transient": bool, "error": str|None,
+        #               "duration_ms": float, "tried_at": float}
+        # On success the last entry has status_code=200 and error=None.
+        self.last_rotation_attempts: List[Dict[str, Any]] = []
+        # Per-model cooldown, in-process. Keys are model ids. Values
+        # are monotonic timestamps after which the model may be retried.
+        # The brain's per-provider cooldown is keyed by client.model
+        # which we update to the last successful model; THIS cooldown
+        # is keyed per-model and lives on the client to keep OpenRouter
+        # rotation logic self-contained.
+        self._model_cooldown_until: Dict[str, float] = {}
+        cooldown_env = os.getenv("OPENROUTER_MODEL_COOLDOWN_SEC", "").strip()
+        if model_cooldown_sec is not None:
+            self._model_cooldown_sec = float(model_cooldown_sec)
+        elif cooldown_env:
+            try:
+                self._model_cooldown_sec = float(cooldown_env)
+            except Exception:
+                self._model_cooldown_sec = self.DEFAULT_MODEL_COOLDOWN_SEC
+        else:
+            self._model_cooldown_sec = self.DEFAULT_MODEL_COOLDOWN_SEC
+        # Whether the rotation list has more than one model. When
+        # False, generate_text skips the rotation loop entirely and
+        # behaves exactly like the previous single-model code path --
+        # this is the backward-compat guarantee.
+        self._rotation_enabled: bool = len(self._rotation_list) > 1
+
+    def _headers(self) -> Dict[str, str]:
+        h: Dict[str, str] = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+        if self.site_url:
+            h["HTTP-Referer"] = self.site_url
+        if self.site_name:
+            h["X-Title"] = self.site_name
+        return h
+
+    def _translate_response_schema(self, response_schema: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """Translate the brain's Gemini-shape schema into OpenRouter's shape.
+
+        The brain passes the same JSON Schema dict to every cloud client.
+        Gemini takes it under `responseSchema`; OpenAI silently ignores it.
+        OpenRouter takes it under `response_format.json_schema` with an
+        outer wrapper. We translate here so the same planner prompt
+        produces a strictly-schema-conforming response from any provider.
+        """
+        if not response_schema:
+            return None
+        # OpenRouter (and OpenAI) require a `name` for the json_schema wrapper.
+        # The brain's schemas don't carry one, so we synthesize a stable one.
+        return {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "brain_decision",
+                "strict": True,
+                "schema": response_schema,
+            },
+        }
+
+    def generate_text(
+        self,
+        prompt: str,
+        system_context: Optional[str] = None,
+        history: Optional[List[Dict[str, str]]] = None,
+        images: Optional[List[str]] = None,
+        fallback_to_local: bool = True,
+        response_schema: Optional[Dict[str, Any]] = None,
+    ) -> str:
+        if not self.api_key:
+            raise RuntimeError("OPENROUTER_API_KEY is not configured.")
+        # Reset rotation telemetry for this call. Every entry is
+        # appended as the call progresses. On success the final entry
+        # has status_code=200 and error=None. On rotation the list may
+        # have several failed attempts before the final success.
+        self.last_rotation_attempts = []
+        # If rotation is disabled (single-model deployment), the
+        # generation path is byte-for-byte equivalent to the previous
+        # code. This is the backward-compat guarantee.
+        if not self._rotation_enabled:
+            return self._generate_with_model(
+                self._rotation_list[0],
+                prompt=prompt,
+                system_context=system_context,
+                history=history,
+                images=images,
+                response_schema=response_schema,
+            )
+        # Rotation path: try each model in order. Skip models in
+        # cooldown. On transient failure, mark and try the next. On
+        # non-transient failure, raise immediately (config bugs don't
+        # benefit from a different model).
+        from app.llm_errors import is_transient_error
+        last_exc: Optional[Exception] = None
+        for model_id in self._rotation_list:
+            now = time.monotonic()
+            cooldown_until = self._model_cooldown_until.get(model_id, 0.0)
+            if cooldown_until > now:
+                # Skip; record as a "skipped (in cooldown)" attempt so
+                # the rotation history shows the full picture.
+                self.last_rotation_attempts.append({
+                    "model": model_id,
+                    "status_code": None,
+                    "transient": True,
+                    "error": f"in cooldown for {cooldown_until - now:.1f}s",
+                    "skipped": True,
+                    "tried_at": now,
+                })
+                continue
+            try:
+                result = self._generate_with_model(
+                    model_id,
+                    prompt=prompt,
+                    system_context=system_context,
+                    history=history,
+                    images=images,
+                    response_schema=response_schema,
+                )
+                # Success. Update self.model to the model that answered
+                # so the brain's per-provider cooldown key and any
+                # telemetry reads correctly. Also append a success
+                # entry to last_rotation_attempts so the rotation
+                # history shows the full picture, not just the failures.
+                self.model = model_id
+                self.last_rotation_attempts.append({
+                    "model": model_id,
+                    "status_code": 200,
+                    "transient": False,
+                    "error": None,
+                    "skipped": False,
+                    "tried_at": time.monotonic(),
+                })
+                return result
+            except Exception as exc:
+                last_exc = exc
+                transient = is_transient_error(exc)
+                status_code = self._extract_status_code(exc)
+                self.last_rotation_attempts.append({
+                    "model": model_id,
+                    "status_code": status_code,
+                    "transient": transient,
+                    "error": str(exc),
+                    "skipped": False,
+                    "tried_at": time.monotonic(),
+                })
+                if transient:
+                    # Mark this model in cooldown so subsequent
+                    # requests skip it without trying.
+                    self._model_cooldown_until[model_id] = (
+                        time.monotonic() + self._model_cooldown_sec
+                    )
+                    # Continue to the next model in the rotation list.
+                    continue
+                # Non-transient: 401, 403, 400, schema rejection, etc.
+                # Don't waste calls on other models; they won't help.
+                raise
+        # All models tried. Raise the LAST error. We don't wrap it in
+        # a new exception type because the brain's _is_transient_error
+        # already inspects str(exc) and matches on substrings like
+        # "429" / "5\d\d" / "rate limit". A "rate limit" message
+        # produced by the final attempt is what the brain wants to
+        # see anyway, and a "non-transient" message (e.g. 401) is
+        # already non-transient in the brain's view.
+        assert last_exc is not None
+        raise last_exc
+
+    def _generate_with_model(
+        self,
+        model_id: str,
+        *,
+        prompt: str,
+        system_context: Optional[str] = None,
+        history: Optional[List[Dict[str, str]]] = None,
+        images: Optional[List[str]] = None,
+        response_schema: Optional[Dict[str, Any]] = None,
+    ) -> str:
+        """Make one OpenRouter call against a specific model id.
+
+        Raises whatever requests/JSON parsing raises; the rotation
+        loop above catches and decides whether to continue.
+        """
+        messages: List[Dict[str, Any]] = []
+        if system_context:
+            messages.append({"role": "system", "content": system_context})
+        if history:
+            for item in history:
+                role = str(item.get("role", "")).strip().lower()
+                content = str(item.get("content", "")).strip()
+                if role in ("user", "assistant", "system") and content:
+                    messages.append({"role": role, "content": content})
+        if images:
+            messages.append(
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:image/jpeg;base64,{images[0]}"},
+                        },
+                    ],
+                }
+            )
+        else:
+            messages.append({"role": "user", "content": prompt})
+
+        payload: Dict[str, Any] = {
+            "model": model_id,
+            "messages": messages,
+        }
+        translated = self._translate_response_schema(response_schema)
+        if translated is not None:
+            payload["response_format"] = translated
+
+        try:
+            response = requests.post(
+                self.base_url, json=payload, headers=self._headers(), timeout=self.timeout
+            )
+            response.raise_for_status()
+        except Exception as exc:
+            # Wrap the HTTPError with a uniform RuntimeError so the
+            # error message has the status code embedded for the brain's
+            # transient-error classifier. The brain's _safe_error
+            # redacts any API key that may appear (it doesn't currently
+            # but defense-in-depth matters).
+            if hasattr(exc, "response") and exc.response is not None:
+                status_code = getattr(exc.response, "status_code", 0)
+                try:
+                    body = exc.response.json() or {}
+                except Exception:
+                    body = {}
+                err = body.get("error") or {}
+                msg = str(err.get("message") or "").strip()
+                if status_code == 429:
+                    raise RuntimeError(
+                        f"OpenRouter rate limit (429): {msg or 'too many requests'}"
+                    ) from exc
+                if status_code == 401:
+                    raise RuntimeError("OpenRouter API key is invalid (401).") from exc
+                if status_code == 402:
+                    raise RuntimeError(
+                        f"OpenRouter payment required (402): {msg or 'insufficient credits'}"
+                    ) from exc
+                if msg:
+                    raise RuntimeError(f"OpenRouter {status_code}: {msg}") from exc
+            # Not an HTTP error (e.g. connection error). Re-raise as-is
+            # so the shared is_transient_error helper sees the original
+            # exception text.
+            raise
+
+        body = response.json()
+        choices = body.get("choices") or []
+        if not choices:
+            return ""
+        msg = choices[0].get("message") or {}
+        return str(msg.get("content", "") or "").strip()
+
+    @staticmethod
+    def _extract_status_code(exc: Exception) -> Optional[int]:
+        """Best-effort status code extraction from a wrapped HTTPError."""
+        # The wrapped RuntimeError doesn't carry the original; we
+        # parse the message for "OpenRouter 4xx" or "OpenRouter 5xx"
+        # patterns. The rotation loop doesn't depend on this being
+        # accurate -- the brain reads the message, not this.
+        text = str(exc)
+        import re as _re
+        m = _re.search(r"OpenRouter (\d{3})", text)
+        if m:
+            try:
+                return int(m.group(1))
+            except (ValueError, TypeError):
+                return None
+        return None
+
+    def is_configured(self) -> bool:
+        return bool(self.api_key)
+
+
 class AssistantLLM:
     def __init__(
         self,
@@ -611,6 +998,10 @@ class AssistantLLM:
         elif self.provider == "openai":
             self.client = OpenAIClient(model=model)
             self.base_url = "openai"
+            self.model = self.client.model
+        elif self.provider == "openrouter":
+            self.client = OpenRouterClient(model=model)
+            self.base_url = "openrouter"
             self.model = self.client.model
         else:
             self.client = OllamaClient(timeout=300, model=model, num_predict=num_predict, keep_alive=keep_alive)
@@ -680,6 +1071,18 @@ class AssistantLLM:
                 if response_text:
                     yield response_text
                 return
+            if self.provider == "openrouter":
+                response_text = _run_cloud_call(
+                    lambda: self.client.generate_text(
+                        prompt=prompt,
+                        system_context=system_context,
+                        history=history,
+                        images=images,
+                    )
+                )
+                if response_text:
+                    yield response_text
+                return
             yield from self.client.generate_response(
                 prompt=prompt,
                 system_context=system_context,
@@ -691,7 +1094,7 @@ class AssistantLLM:
             if isinstance(exc, GenerationInterrupted):
                 raise
             # If cloud provider fails and fallback is enabled, try local Ollama
-            if fallback_to_local and self.provider in ("openai", "gemini"):
+            if fallback_to_local and self.provider in ("openai", "gemini", "openrouter"):
                 print(f"[AssistantLLM] Cloud provider {self.provider} failed: {exc}. Falling back to local Ollama.")
                 local_client = OllamaClient(timeout=120)
                 yield from local_client.generate_response(
@@ -704,21 +1107,44 @@ class AssistantLLM:
             else:
                 raise
 
-    def generate_text(self, prompt: str, system_context: Optional[str] = None, history: Optional[List[Dict[str, str]]] = None, fallback_to_local: bool = True) -> str:
+    def generate_text(
+        self,
+        prompt: str,
+        system_context: Optional[str] = None,
+        history: Optional[List[Dict[str, str]]] = None,
+        fallback_to_local: bool = True,
+        response_schema: Optional[Dict[str, Any]] = None,
+    ) -> str:
         """Helper to get full response text as a single string."""
         try:
             if hasattr(self.client, "generate_text"):
                 if self.provider == "openai":
                     return self.client.generate_text(prompt=prompt, system_context=system_context, history=history)
+                if self.provider == "gemini":
+                    return self.client.generate_text(
+                        prompt=prompt,
+                        system_context=system_context,
+                        response_schema=response_schema,
+                    )
+                if self.provider == "openrouter":
+                    # OpenRouter takes the same response_schema the brain
+                    # passes to Gemini; the client translates it to the
+                    # OpenAI-style response_format envelope.
+                    return self.client.generate_text(
+                        prompt=prompt,
+                        system_context=system_context,
+                        history=history,
+                        response_schema=response_schema,
+                    )
                 return self.client.generate_text(prompt=prompt, system_context=system_context)
-            
+
             # Fallback for clients that only support streaming
             chunks = []
             for chunk in self.generate_response(prompt=prompt, system_context=system_context, history=history, fallback_to_local=False):
                 chunks.append(chunk)
             return "".join(chunks).strip()
         except Exception as exc:
-            if fallback_to_local and self.provider in ("openai", "gemini"):
+            if fallback_to_local and self.provider in ("openai", "gemini", "openrouter"):
                 print(f"[AssistantLLM] Cloud provider {self.provider} failed: {exc}. Falling back to local Ollama.")
                 local_client = OllamaClient(timeout=120)
                 chunks = []
@@ -735,5 +1161,7 @@ class AssistantLLM:
         if self.provider == "gemini":
             return bool(getattr(self.client, "api_key", "").strip())
         if self.provider == "openai":
+            return bool(getattr(self.client, "api_key", "").strip())
+        if self.provider == "openrouter":
             return bool(getattr(self.client, "api_key", "").strip())
         return True

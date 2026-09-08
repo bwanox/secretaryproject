@@ -268,6 +268,13 @@ class SecretaryService:
             provider=self._assistant_cloud_provider,
             model=os.getenv("ASSISTANT_LLM_CLOUD_STRONG_MODEL", default_strong_cloud_model),
         )
+        # Cross-provider fallback tier (OpenRouter). Optional -- only
+        # constructed if OPENROUTER_API_KEY is set AND the kill-switch
+        # ASSISTANT_LLM_CLOUD_FALLBACK_ENABLED is not explicitly "false".
+        # The brain uses this ONLY as a parallel fallback after both
+        # Gemini tiers fail with a transient provider error, never on
+        # validation failures.
+        self.cloud_fallback_llm = self._build_cloud_fallback_llm()
         # Dedicated local models for plain conversation and codegen requests
         # specifically -- benchmarked this session against the single
         # default local_llm model and found real wins (faster chat, no
@@ -379,6 +386,7 @@ class SecretaryService:
             self,
             fast_cloud=self.cloud_llm,
             strong_cloud=self.cloud_strong_llm,
+            fallback_cloud=self.cloud_fallback_llm,
             execute_action=self._execute_brain_action,
         )
         self._assistant_generation_flow = AssistantGenerationFlow(self)
@@ -702,6 +710,27 @@ class SecretaryService:
         except Exception:
             return None
         return parsed if parsed > 0 else None
+
+    def _build_cloud_fallback_llm(self) -> Optional[AssistantLLM]:
+        """Construct the cross-provider fallback tier (OpenRouter) or return None.
+
+        Conditions for the fallback to be active:
+          - OPENROUTER_API_KEY is set in the environment
+          - ASSISTANT_LLM_CLOUD_FALLBACK_ENABLED is not explicitly "false"
+            (defaults to enabled when the key is set)
+
+        If either condition fails, returns None. The brain treats None
+        as "no fallback configured" and behaves exactly as before.
+        """
+        try:
+            kill_switch = self._env_bool("ASSISTANT_LLM_CLOUD_FALLBACK_ENABLED", True)
+        except Exception:
+            kill_switch = True
+        if not kill_switch:
+            return None
+        if not (os.getenv("OPENROUTER_API_KEY", "").strip()):
+            return None
+        return AssistantLLM(provider="openrouter")
 
     @staticmethod
     def _now_local() -> datetime:

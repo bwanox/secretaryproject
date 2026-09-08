@@ -129,7 +129,8 @@ def get_database_url() -> str:
 def create_db_engine(echo: bool = False):
     url = get_database_url()
     connect_timeout = int(os.getenv("POSTGRES_CONNECT_TIMEOUT_SECONDS", "5"))
-    return create_engine(url, echo=echo, future=True, connect_args={"connect_timeout": connect_timeout})
+    connect_args = {"connect_timeout": connect_timeout} if "postgres" in url else {}
+    return create_engine(url, echo=echo, future=True, connect_args=connect_args)
 
 
 def create_session_factory(echo: bool = False):
