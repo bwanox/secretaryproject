@@ -1,0 +1,13 @@
+# Desktop dependency security status
+
+The desktop dependency upgrade was evaluated in an isolated copy with npm lifecycle scripts disabled. `npm ci --ignore-scripts` and `npm run build` passed with Node 26.5.0 / npm 11.17.0. Electron 42.11.18 requires Node >=22.12.0 for installation; Vite 7.3.8 requires Node ^20.19.0 or >=22.12.0. These major upgrades require a desktop compatibility review before release.
+
+The full npm audit moved from 20 findings (1 critical, 10 high, 9 moderate) to 12 (0 critical, 1 high, 11 moderate). The production-only npm audit returned zero. Audit classifications concern dependency graphs and do not prove exploitability or runtime safety. Electron is a dev dependency but is also the runtime shipped in packaged applications; production-only audit alone is not sufficient.
+
+## Remaining release blockers
+
+- **High: `tar@7.5.24`**, used by `electron-builder` → `app-builder-lib` and by `@electron/rebuild` → `node-gyp`. The original critical unbounded-decompression advisory is no longer reported, but several high-severity extraction/path traversal and denial-of-service advisories remain, e.g. [GHSA-mhqm-9wj8-w7r4](https://github.com/advisories/GHSA-mhqm-9wj8-w7r4) and [GHSA-7c32-79xj-j3jp](https://github.com/advisories/GHSA-7c32-79xj-j3jp). The relevant parent dependencies request tar 7; forcing tar 8 would cross a major-version boundary, change the Node requirement, and has not been validated for packaging. Track an upstream compatible update or validate a major override end-to-end; avoid processing untrusted archives in the meantime. `npm audit fix` does not remove this finding despite suggesting a fix.
+- **Eleven moderate findings** remain in the packaging tool graph, including glob and minimatch. npm's suggested forced electron-builder downgrade is not established as a safe fix; review upstream fixes rather than blindly forcing it.
+- **Desktop GUI, bridge and installers are unverified.** No GUI automation or user account was used. The environment lacked the project's `.venv/bin/pyinstaller` and a prebuilt bridge, so the full `npm run dist` flow was not run. Verify the Electron app's window, preload/IPC, bridge and widget interactions, then build and exercise installers on each supported platform before release.
+
+The tested isolated install suppressed all lifecycle scripts; in particular, it does not verify Electron's binary download/install or native rebuilds. The source checkout's existing `node_modules`, if present, was not updated and may not match the new lockfile. Review dependency lifecycle scripts before a normal install, then install in the intended build environment.

@@ -200,7 +200,9 @@ class SecretaryBridge:
         request_id = str(request.get("id", ""))
         method = str(request.get("method", "")).strip()
         canonical_method = self.method_aliases.get(method, method)
-        params = request.get("params") or {}
+        params = request.get("params")
+        if params is None:
+            params = {}
         if not isinstance(params, dict):
             self._write_response(request_id, ok=False, error="params must be a JSON object")
             return
@@ -711,7 +713,9 @@ class SecretaryBridge:
             method = str(request.get("method", "")).strip()
             if method == "shutdown":
                 self._handle_request(request)
-                break
+                if self._stop_event.is_set():
+                    break
+                continue
 
             thread = threading.Thread(target=self._handle_request, args=(request,), daemon=True)
             thread.start()

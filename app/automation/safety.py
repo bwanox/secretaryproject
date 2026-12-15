@@ -34,6 +34,11 @@ def is_dangerous_text(text: Optional[str]) -> bool:
     return any(k.lower() in lowered for k in DANGEROUS_KEYWORDS)
 
 
+def path_blocked(path: pathlib.Path) -> bool:
+    """Check resolved system roots independently of any allowlist."""
+    return any(path.is_relative_to(blocked.resolve()) for blocked in _BLOCKED_PATH_PREFIXES)
+
+
 def path_allowed(p: Optional[str]) -> bool:
     """True if the path is under the user's home directory and not a blocked system root."""
     if not p:
@@ -41,8 +46,8 @@ def path_allowed(p: Optional[str]) -> bool:
     try:
         home = pathlib.Path(os.path.expanduser("~")).resolve()
         path = pathlib.Path(p).expanduser().resolve()
-        if any(str(path).startswith(str(b)) for b in _BLOCKED_PATH_PREFIXES):
+        if path_blocked(path):
             return False
-        return str(path).startswith(str(home))
+        return path == home or home in path.parents
     except Exception:
         return False

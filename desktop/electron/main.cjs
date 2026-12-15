@@ -3,11 +3,17 @@ const path = require("path");
 const readline = require("readline");
 const { spawn } = require("child_process");
 const { app, BrowserWindow, dialog, ipcMain, shell, screen } = require("electron");
+const { validDevUrl, isTrustedRendererUrl, isAllowedExternalUrl, isTrustedSender } = require("./security.cjs");
+
+const rendererOptions = {
+  distIndex: path.resolve(__dirname, "..", "dist", "index.html"),
+  devUrl: !app.isPackaged && validDevUrl(process.env.ELECTRON_RENDERER_URL) ? process.env.ELECTRON_RENDERER_URL : null,
+  packaged: app.isPackaged,
+};
 
 app.disableHardwareAcceleration();
 app.commandLine.appendSwitch("disable-gpu");
 app.commandLine.appendSwitch("enable-logging");
-app.commandLine.appendSwitch("no-sandbox");
 
 let mainWindow = null;
 let widgetWindow = null;
@@ -66,8 +72,8 @@ function resolveBridgeCommand() {
 }
 
 function broadcastBridgeEvent(event, data) {
-  for (const window of BrowserWindow.getAllWindows()) {
-    if (!window.isDestroyed()) {
+  for (const window of [mainWindow, widgetWindow]) {
+    if (window && !window.isDestroyed() && isTrustedRendererUrl(window.webContents.getURL(), rendererOptions)) {
       window.webContents.send("secretary:event", { event, data });
     }
   }
@@ -266,8 +272,15 @@ async function stopBridgeProcess() {
 }
 
 function loadRenderer(window, query = "") {
-  const devServerUrl = process.env.ELECTRON_RENDERER_URL;
-  const distIndex = path.resolve(__dirname, "..", "dist", "index.html");
+  const devServerUrl = rendererOptions.devUrl;
+  const distIndex = rendererOptions.distIndex;
+  window.webContents.on("will-navigate", (event, url) => {
+    if (!isTrustedRendererUrl(url, rendererOptions)) event.preventDefault();
+  });
+  window.webContents.on("will-redirect", (event, url) => {
+    if (!isTrustedRendererUrl(url, rendererOptions)) event.preventDefault();
+  });
+  window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   const search = query ? `?${query}` : "";
 
   window.webContents.on("did-fail-load", (_event, errorCode, errorDesc, _validatedURL) => {
@@ -307,7 +320,7 @@ function loadRenderer(window, query = "") {
     return;
   }
 
-  window.loadURL(`http://127.0.0.1:5173${search}`);
+  console.error("No built renderer or valid local development URL is available.");
 }
 
 function createWindow() {
@@ -374,7 +387,23 @@ function positionWidgetWindow() {
   widgetWindow.setPosition(left, top, false);
 }
 
-ipcMain.handle("secretary:invoke", async (_event, payload) => {
+function secureHandle(channel, handler) {
+  ipcMain.handle(channel, (event, ...args) => {
+    assertTrustedSender(event);
+    return handler(event, ...args);
+  });
+}
+
+function assertTrustedSender(event) {
+  const contents = [mainWindow, widgetWindow]
+    .filter((window) => window && !window.isDestroyed())
+    .map((window) => window.webContents);
+  if (!isTrustedSender(event, contents, rendererOptions)) {
+    throw new Error("Untrusted IPC sender");
+  }
+}
+
+secureHandle("secretary:invoke", async (_event, payload) => {
   const method = payload?.method;
   const params = payload?.params || {};
   if (!method || typeof method !== "string") {
@@ -383,16 +412,19 @@ ipcMain.handle("secretary:invoke", async (_event, payload) => {
   return invokeBridge(method, params);
 });
 
-ipcMain.handle("secretary:openExternal", async (_event, payload) => {
+secureHandle("secretary:openExternal", async (_event, payload) => {
   const url = String(payload?.url || "").trim();
   if (!url) {
     throw new Error("url is required");
+  }
+  if (!isAllowedExternalUrl(url)) {
+    throw new Error("External URL must be an allowed HTTP(S) URL");
   }
   await shell.openExternal(url);
   return { opened: true };
 });
 
-ipcMain.handle("secretary:pickLocalPath", async (event, payload) => {
+secureHandle("secretary:pickLocalPath", async (event, payload) => {
   const kind = String(payload?.kind || "file").trim().toLowerCase();
   const properties = [];
   if (kind === "directory" || kind === "dir" || kind === "folder") {
@@ -414,7 +446,7 @@ ipcMain.handle("secretary:pickLocalPath", async (event, payload) => {
   };
 });
 
-ipcMain.handle("secretary:isAppFocused", async () => {
+secureHandle("secretary:isAppFocused", async () => {
   const focused = BrowserWindow.getFocusedWindow();
   if (!focused) {
     return { focused: false };
@@ -422,20 +454,20 @@ ipcMain.handle("secretary:isAppFocused", async () => {
   return { focused: focused.id === (mainWindow && !mainWindow.isDestroyed() ? mainWindow.id : focused.id) };
 });
 
-ipcMain.handle("secretary:openWidget", async () => {
+secureHandle("secretary:openWidget", async () => {
   createWidgetWindow();
   positionWidgetWindow();
   return { opened: true };
 });
 
-ipcMain.handle("secretary:closeWidget", async () => {
+secureHandle("secretary:closeWidget", async () => {
   if (widgetWindow && !widgetWindow.isDestroyed()) {
     widgetWindow.close();
   }
   return { closed: true };
 });
 
-ipcMain.handle("secretary:showMainWindow", async () => {
+secureHandle("secretary:showMainWindow", async () => {
   if (!mainWindow || mainWindow.isDestroyed()) {
     createWindow();
   }

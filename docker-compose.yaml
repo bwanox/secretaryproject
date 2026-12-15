@@ -6,7 +6,7 @@ services:
     container_name: ollama
     restart: unless-stopped
     ports:
-      - "11435:11434"
+      - "127.0.0.1:11435:11434"
     environment:
       OLLAMA_HOST: 0.0.0.0
       OLLAMA_NUM_GPU: 1
@@ -22,7 +22,7 @@ services:
       POSTGRES_PASSWORD: ai_password
       POSTGRES_DB: ai_db
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
@@ -32,8 +32,8 @@ services:
     container_name: qdrant
     restart: unless-stopped
     ports:
-      - "6333:6333"
-      - "6334:6334"
+      - "127.0.0.1:6333:6333"
+      - "127.0.0.1:6334:6334"
     volumes:
       - qdrant_data:/qdrant/storage
 

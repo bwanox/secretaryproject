@@ -1,6 +1,8 @@
 # Secretary Project
 
-A powerful, local-first AI executive assistant that lives on your desktop. The Secretary Project combines a modern Electron GUI, voice interaction, and intelligent desktop automation to help manage your digital life.
+A local-first AI desktop assistant with optional cloud services, voice features and desktop automation. This is experimental software: automation can operate with your user permissions, and model-generated actions and safety checks can fail. See [Security](SECURITY.md) before granting permissions or starting services; see [Contributing](CONTRIBUTING.md) for offline development checks.
+
+**Important:** The example Compose ports bind to loopback by default but use development-only database credentials. Do not use them with sensitive data or expose them to untrusted networks. Renderer code has access to privileged assistant operations; use only trusted local development servers and content. Cloud providers may receive prompt or context data when configured.
 
 **Key Capabilities:**
 - 🖥️ **Modern Electron + React GUI** with real-time streaming, event monitoring, and persona controls
@@ -27,7 +29,7 @@ A powerful, local-first AI executive assistant that lives on your desktop. The S
 
 1. **Clone the repository**
    ```bash
-   git clone <your-repo-url>
+   git clone https://github.com/bwanox/secretaryproject.git
    cd secretaryproject
    ```
 
@@ -66,7 +68,7 @@ If you prefer containerized infrastructure:
 
 1. **Clone and start full stack**
    ```bash
-   git clone <your-repo-url>
+   git clone https://github.com/bwanox/secretaryproject.git
    cd secretaryproject
    docker compose up -d
    ```
@@ -81,8 +83,8 @@ If you prefer containerized infrastructure:
 ## 📋 Prerequisites
 
 ### System Requirements
-- **Python**: 3.10 or higher
-- **Node.js**: 18+ (for the GUI)
+- **Python**: 3.10 or higher (CI uses 3.11)
+- **Node.js**: 22.12 or newer (required by the locked Electron and Vite GUI dependencies)
 - **Docker**: For running database services
 - **Ollama**: Either local (`http://localhost:11434`) or via Docker Compose (`http://localhost:11435`)
 - **OS**: macOS (primary support), Linux/Windows (partial support)
@@ -99,7 +101,7 @@ If you prefer containerized infrastructure:
 
 ### Windows Permissions
 - **Administrator rights**: For some automation features
-- **Windows Defender exclusions**: May be needed for automation
+- Do not disable security protections or add antivirus exclusions without understanding the risks.
 
 ## 🔧 Configuration Reference
 
@@ -1067,7 +1069,7 @@ The Qdrant client (`app/vector_store.py`, used by the optional semantic-search `
 
 1. **Clone and Setup**
    ```bash
-   git clone <your-repo-url>
+   git clone https://github.com/bwanox/secretaryproject.git
    cd secretaryproject
    ```
 

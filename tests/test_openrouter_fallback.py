@@ -23,10 +23,9 @@ parsing will fail the test, same lesson as the Gemini envelope bug.
 from __future__ import annotations
 
 import json
-import os
 import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict
 
 import pytest
 
@@ -450,7 +449,7 @@ class TestFixtureResponseParses:
         """End-to-end: parse the captured raw response through the
         brain's _validated_action_decision (the full validation path)
         and assert the action validates and is normalized."""
-        from app.brain import SecretaryBrain, BrainRequest
+        from app.brain import SecretaryBrain
         host = _FakeHost()
         brain = SecretaryBrain(host, fast_cloud=None, strong_cloud=None, fallback_cloud=None)
         raw = fixture["raw_response"]

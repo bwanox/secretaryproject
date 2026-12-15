@@ -20,7 +20,7 @@ except Exception as exc:  # pragma: no cover - runtime environment dependent
 from app.automation.desktop import DesktopController
 from app.automation.governor import SafetyGovernor
 from app.automation.registry import evaluate, get_threshold
-from app.automation.safety import is_dangerous_text, path_allowed
+from app.automation.safety import is_dangerous_text, path_allowed, path_blocked
 from app.automation.telemetry import record
 import time
 
@@ -59,6 +59,7 @@ except Exception:
 
 # Environment flag to enable/disable smart fallback
 SMART_FALLBACK_ENABLED = os.getenv("SMART_FALLBACK_ENABLED", "true").lower() in ("true", "1", "yes", "on")
+_REPORT_TEMP_ROOT = pathlib.Path('/tmp')
 
 
 class ActionDispatcher:
@@ -1537,26 +1538,25 @@ class ActionDispatcher:
                     out = str((out_dir / f"{safe_name}_{ts}{ext}").resolve())
                 p = pathlib.Path(out).expanduser().resolve()
                 if p.suffix.lower() != ext:
-                    p = p.with_suffix(ext)
+                    p = p.with_suffix(ext).resolve()
                 home = pathlib.Path(os.path.expanduser("~")).resolve()
-                # Report-writing is intentionally more permissive than path_allowed()
-                # alone: cwd and /tmp are fine destinations for a freshly generated
-                # report even though they're not under home. The blocked-system-root
-                # check itself still goes through the shared path_allowed() so it
-                # can't silently drift from the rest of the hazard checks.
+                # Report destinations may also be under cwd or /tmp, but neither
+                # allowance overrides reserved system paths or permits all of /.
                 extra_roots = []
                 try:
-                    extra_roots.append(pathlib.Path.cwd().resolve())
+                    cwd = pathlib.Path.cwd().resolve()
+                    if cwd != pathlib.Path(cwd.anchor):
+                        extra_roots.append(cwd)
                 except Exception:
                     pass
                 try:
-                    extra_roots.append(pathlib.Path("/tmp").resolve())
+                    extra_roots.append(_REPORT_TEMP_ROOT.resolve())
                 except Exception:
                     pass
-                if not (path_allowed(str(p)) or any(str(p).startswith(str(root)) for root in extra_roots)):
-                    p = home / "Documents" / p.name
-                    if p.suffix.lower() != ext:
-                        p = p.with_suffix(ext)
+                if path_blocked(p) or not (path_allowed(str(p)) or any(p.is_relative_to(root) for root in extra_roots)):
+                    p = (home / "Documents" / p.name).resolve()
+                    if not path_allowed(str(p)):
+                        raise ValueError("default report path is not allowed")
                 p.parent.mkdir(parents=True, exist_ok=True)
                 rendered = self._render_report_document(md, format_name)
                 

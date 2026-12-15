@@ -101,11 +101,6 @@ except Exception:
     TASK_AGENT_AVAILABLE = False
 
 try:
-    WAIT_CONDITIONS_AVAILABLE = True
-except Exception:
-    WAIT_CONDITIONS_AVAILABLE = False
-
-try:
     from app.automation.procedure_memory import ProcedureMemory, ReplayResult
     PROCEDURE_MEMORY_AVAILABLE = True
 except Exception:
