@@ -1,0 +1,10 @@
+# Third-party components and release review
+
+The repository's MIT license applies to project code for which its copyright holders grant those rights. It does not relicense dependencies, hosted services, model weights, fonts, or any third-party material. This file is a review aid, not a complete third-party notices file or legal clearance.
+
+- The desktop lockfile records license metadata for its npm dependency graph. For example, `caniuse-lite` is recorded as CC-BY-4.0 and `truncate-utf8-bytes` as WTFPL; many other packages have MIT, BSD, ISC, Apache-2.0 or other terms. License metadata is not a substitute for reviewing package license texts, attribution obligations and the actual distributed dependency tree. Produce and include the appropriate notices and license texts for each release artifact.
+- `desktop/index.html` requests Instrument Serif, JetBrains Mono and Lora from Google Fonts. These are hosted assets, not font files committed in the current source tree. Review each font's upstream license and applicable notices before bundling or redistributing it. These requests contact Google; see `SECURITY.md`.
+- Optional vision code can download OpenCLIP weights and the configurable OWL-ViT model (default `google/owlvit-base-patch32`). Review the exact model revision, model card, weight license, restrictions and provider terms before use or redistribution. Other user-selected models and providers have their own terms; none are relicensed by this project.
+- Python requirements are not locked, and installers may contain additional native libraries, Electron/Chromium, or bundled Python packages. Inventory the exact resolved artifacts and preserve required license texts and notices when distributing binaries.
+
+Before publication, a maintainer must verify the right to release contributed code and any historical third-party or private material, review dependency and model licenses and complete the artifact-specific notices. Filename and secret scans do not establish copyright ownership or prove that material is safe to publish.
