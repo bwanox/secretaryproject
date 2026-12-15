@@ -1,0 +1,32 @@
+cff-version: 1.2.0
+title: Secretary Project
+message: >-
+  If you use Secretary Project in your research or teaching, please cite the
+  repository below.
+type: software
+authors:
+  - given-names: Bilal
+    family-names: Sahili
+    affiliation: ENSA Kénitra
+    email: 48102606+bwanox@users.noreply.github.com
+    orcid: null
+repository-code: https://github.com/bwanox/secretaryproject
+url: https://github.com/bwanox/secretaryproject
+license: MIT
+version: 0.1.0
+date-released: 2026-12-15
+keywords:
+  - desktop-assistant
+  - automation
+  - electron
+  - python
+  - fastapi
+  - postgres
+  - qdrant
+abstract: >-
+  Secretary Project is a desktop AI assistant prototype with an Electron
+  frontend, a Python automation bridge, and integrations for event bus, persona
+  engine, memory, procedures and voice.
+identifiers:
+  - type: url
+    value: https://github.com/bwanox/secretaryproject
